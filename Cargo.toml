@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zerocast-protocol",
+    "crates/zerocast-net",
+    "crates/zerocast-media",
+    "crates/zerocast-input",
+    "crates/zerocast-daemon",
+    "crates/zerocast-app",
+    "crates/zerocast-obs",
+    "crates/zerocast-sync",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+mdns-sd = "0.13"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+hmac = "0.12"
+sha2 = "0.10"
+subtle = "2"
+blake3 = "1"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+bytes = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+hex = "0.4"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+bytemuck = { version = "1", features = ["derive"] }
+opus-pure = "0.2"
+winit = "0.30"
+egui = "0.38.1"
+egui-winit = { version = "0.38.1", default-features = false, features = ["links", "clipboard"] }
+egui_extras = { version = "0.38.1", default-features = false }
+shadcn-egui = { version = "0.10.1", features = ["font-jetbrains-mono"] }
+rfd = "0.18"
+winresource = "0.1"
+raw-window-handle = "0.6"
+notify = "8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+ignore = "0.4"
+chrono = "0.4"
+tray-icon = { version = "0.24", default-features = false }
+tempfile = "3"
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+zerocast-protocol = { path = "crates/zerocast-protocol" }
+zerocast-net = { path = "crates/zerocast-net" }
+zerocast-media = { path = "crates/zerocast-media" }
+zerocast-input = { path = "crates/zerocast-input" }
+zerocast-sync = { path = "crates/zerocast-sync" }

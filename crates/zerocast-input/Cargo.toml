@@ -1,0 +1,14 @@
+[package]
+name = "zerocast-input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+zerocast-protocol.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows.workspace = true

@@ -1,0 +1,130 @@
+use argon2::{Algorithm, Argon2, Params, Version};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+use crate::{ClientRole, ProtocolError};
+
+/// TLS 1.3 `export_keying_material` label for deriving UDP AEAD keys.
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-zerocast-udp-v1";
+/// Domain separator for PSK challenge-response HMACs.
+pub const AUTH_DOMAIN_SEP: &[u8] = b"zerocast-auth-v1";
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Directional 256-bit AEAD keys derived from QUIC TLS 1.3 exporter keying material.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UdpSessionKeys {
+    pub host_to_client_key: [u8; 32],
+    pub client_to_host_key: [u8; 32],
+}
+
+impl std::fmt::Debug for UdpSessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpSessionKeys")
+            .field("host_to_client_key", &"[REDACTED]")
+            .field("client_to_host_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl UdpSessionKeys {
+    /// Splits 64 bytes of TLS 1.3 exporter keying material into directional keys.
+    pub fn from_exporter_material(material: &[u8; 64]) -> Self {
+        let mut host_to_client_key = [0u8; 32];
+        let mut client_to_host_key = [0u8; 32];
+        host_to_client_key.copy_from_slice(&material[..32]);
+        client_to_host_key.copy_from_slice(&material[32..]);
+        Self {
+            host_to_client_key,
+            client_to_host_key,
+        }
+    }
+}
+
+/// Derives a 32-byte PSK key from the host password and per-challenge salt using Argon2id.
+pub fn derive_psk_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], ProtocolError> {
+    let params = Params::new(19_456, 2, 1, Some(32))
+        .map_err(|e| ProtocolError::CryptoError(e.to_string()))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    argon2
+        .hash_password_into(password.as_bytes(), salt, &mut out)
+        .map_err(|e| ProtocolError::CryptoError(e.to_string()))?;
+    Ok(out)
+}
+
+/// Computes the HMAC-SHA256 authentication proof bound to both nonces and the requested role.
+pub fn compute_auth_hmac(
+    psk_key: &[u8; 32],
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+    role: ClientRole,
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(psk_key).expect("HMAC accepts 32-byte key");
+    mac.update(AUTH_DOMAIN_SEP);
+    mac.update(client_nonce);
+    mac.update(server_nonce);
+    mac.update(&[role.as_u8()]);
+    mac.finalize().into_bytes().into()
+}
+
+/// Verifies a peer's HMAC proof in constant time.
+pub fn verify_auth_hmac(
+    psk_key: &[u8; 32],
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+    role: ClientRole,
+    proof: &[u8; 32],
+) -> bool {
+    let expected = compute_auth_hmac(psk_key, client_nonce, server_nonce, role);
+    bool::from(expected.ct_eq(proof))
+}
+
+/// Computes the full SHA-256 fingerprint of a DER-encoded X.509 certificate.
+pub fn cert_fingerprint_sha256(cert_der: &[u8]) -> [u8; 32] {
+    Sha256::digest(cert_der).into()
+}
+
+/// Returns the 16-character lowercase hex prefix (first 8 bytes) advertised in mDNS TXT records.
+pub fn cert_fingerprint_prefix_hex(cert_der: &[u8]) -> String {
+    let full = cert_fingerprint_sha256(cert_der);
+    hex::encode(&full[..8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psk_and_hmac_verification() {
+        let salt = [7u8; 16];
+        let c_nonce = [1u8; 32];
+        let s_nonce = [2u8; 32];
+        let key_ok = derive_psk_key("super-secret", &salt).unwrap();
+        let key_bad = derive_psk_key("wrong-secret", &salt).unwrap();
+
+        let proof = compute_auth_hmac(&key_ok, &c_nonce, &s_nonce, ClientRole::Control);
+        assert!(verify_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &proof
+        ));
+        assert!(!verify_auth_hmac(
+            &key_bad,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &proof
+        ));
+        assert!(!verify_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::ObsViewOnly,
+            &proof
+        ));
+    }
+}

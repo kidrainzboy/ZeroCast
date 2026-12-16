@@ -1,0 +1,41 @@
+[package]
+name = "zerocast-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zerocast"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+egui.workspace = true
+egui-winit.workspace = true
+egui_extras.workspace = true
+zerocast-input.workspace = true
+zerocast-media.workspace = true
+zerocast-net.workspace = true
+zerocast-protocol.workspace = true
+zerocast-sync.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+raw-window-handle.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shadcn-egui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+winit.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

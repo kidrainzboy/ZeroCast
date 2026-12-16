@@ -1,0 +1,12 @@
+/target
+/dist/*.exe
+/dist/*.zip
+/dist/portable/
+tests/snapshots/*.old.png
+tests/snapshots/*.new.png
+tests/snapshots/*.diff.png
+**/*.rs.bk
+*.log
+.env
+.DS_Store
+Thumbs.db

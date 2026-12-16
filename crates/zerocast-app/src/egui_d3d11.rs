@@ -1,0 +1,504 @@
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use bytemuck::{Pod, Zeroable};
+use windows::Win32::{
+    Foundation::RECT,
+    Graphics::{
+        Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+        Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
+        Direct3D11::{
+            D3D11_APPEND_ALIGNED_ELEMENT, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
+            D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
+            D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+            D3D11_DEPTH_STENCIL_DESC, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+            D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_DYNAMIC, ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState,
+            ID3D11Device, ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader,
+            ID3D11RasterizerState, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+            ID3D11VertexShader,
+        },
+        Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT,
+            DXGI_SAMPLE_DESC,
+        },
+    },
+};
+use windows_core::PCSTR;
+
+use crate::renderer::{blob_slice, compile_hlsl_pair};
+
+const EGUI_HLSL: &str = r#"
+cbuffer ScreenSize : register(b0) {
+    float2 screen_size_points;
+    float2 _pad;
+};
+
+struct VSIn {
+    float2 pos   : POSITION;
+    float2 uv    : TEXCOORD0;
+    uint   color : COLOR0;
+};
+
+struct VSOut {
+    float4 pos   : SV_Position;
+    float2 uv    : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+float4 unpack_srgba(uint c) {
+    float r = float((c >>  0) & 0xFF) / 255.0;
+    float g = float((c >>  8) & 0xFF) / 255.0;
+    float b = float((c >> 16) & 0xFF) / 255.0;
+    float a = float((c >> 24) & 0xFF) / 255.0;
+    return float4(r, g, b, a);
+}
+
+VSOut vs_main(VSIn input) {
+    VSOut o;
+    float2 ndc = float2(
+        2.0 * input.pos.x / screen_size_points.x - 1.0,
+        1.0 - 2.0 * input.pos.y / screen_size_points.y
+    );
+    o.pos = float4(ndc, 0.0, 1.0);
+    o.uv = input.uv;
+    o.color = unpack_srgba(input.color);
+    return o;
+}
+
+Texture2D    tex0  : register(t0);
+SamplerState samp0 : register(s0);
+
+float4 ps_main(VSOut input) : SV_Target {
+    float4 tex_col = tex0.Sample(samp0, input.uv);
+    return tex_col * input.color;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EguiVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: u32,
+}
+
+struct GpuTexture {
+    _tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    width: u32,
+    height: u32,
+}
+
+/// Native Direct3D 11 `egui` painter sharing the main SwapChain without `wgpu`.
+pub struct EguiD3D11Painter {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    input_layout: ID3D11InputLayout,
+    cb_screen: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    blend_state: ID3D11BlendState,
+    rasterizer: ID3D11RasterizerState,
+    depth_stencil: ID3D11DepthStencilState,
+    vb: Option<(ID3D11Buffer, usize)>,
+    ib: Option<(ID3D11Buffer, usize)>,
+    textures: HashMap<egui::TextureId, GpuTexture>,
+}
+
+impl EguiD3D11Painter {
+    pub fn new(device: &ID3D11Device) -> Result<Self> {
+        unsafe {
+            let (vs_blob, ps_blob) = compile_hlsl_pair(EGUI_HLSL, "vs_main", "ps_main")?;
+            let mut vs = None;
+            device.CreateVertexShader(blob_slice(&vs_blob), None, Some(&mut vs))?;
+            let vs = vs.context("egui VS")?;
+
+            let mut ps = None;
+            device.CreatePixelShader(blob_slice(&ps_blob), None, Some(&mut ps))?;
+            let ps = ps.context("egui PS")?;
+
+            let elems = [
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR(c"POSITION".as_ptr().cast()),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: 0,
+                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: D3D11_APPEND_ALIGNED_ELEMENT,
+                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR(c"COLOR".as_ptr().cast()),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    InputSlot: 0,
+                    AlignedByteOffset: D3D11_APPEND_ALIGNED_ELEMENT,
+                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
+            ];
+            let mut input_layout = None;
+            device.CreateInputLayout(&elems, blob_slice(&vs_blob), Some(&mut input_layout))?;
+            let input_layout = input_layout.context("egui input layout")?;
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut cb_screen = None;
+            device.CreateBuffer(&cb_desc, None, Some(&mut cb_screen))?;
+            let cb_screen = cb_screen.context("egui cb_screen")?;
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+                ..Default::default()
+            };
+            let mut sampler = None;
+            device.CreateSamplerState(&samp_desc, Some(&mut sampler))?;
+            let sampler = sampler.context("egui sampler")?;
+
+            let blend_desc = D3D11_BLEND_DESC {
+                RenderTarget: [
+                    D3D11_RENDER_TARGET_BLEND_DESC {
+                        BlendEnable: true.into(),
+                        SrcBlend: D3D11_BLEND_ONE,
+                        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                        BlendOp: D3D11_BLEND_OP_ADD,
+                        SrcBlendAlpha: D3D11_BLEND_ONE,
+                        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                        RenderTargetWriteMask: 0x0F,
+                    },
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                ],
+                ..Default::default()
+            };
+            let mut blend_state = None;
+            device.CreateBlendState(&blend_desc, Some(&mut blend_state))?;
+            let blend_state = blend_state.context("egui blend")?;
+
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ScissorEnable: true.into(),
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let mut rasterizer = None;
+            device.CreateRasterizerState(&rast_desc, Some(&mut rasterizer))?;
+            let rasterizer = rasterizer.context("egui rasterizer")?;
+
+            let ds_desc = D3D11_DEPTH_STENCIL_DESC {
+                DepthEnable: false.into(),
+                StencilEnable: false.into(),
+                ..Default::default()
+            };
+            let mut depth_stencil = None;
+            device.CreateDepthStencilState(&ds_desc, Some(&mut depth_stencil))?;
+            let depth_stencil = depth_stencil.context("egui depth stencil")?;
+
+            Ok(Self {
+                vs,
+                ps,
+                input_layout,
+                cb_screen,
+                sampler,
+                blend_state,
+                rasterizer,
+                depth_stencil,
+                vb: None,
+                ib: None,
+                textures: HashMap::new(),
+            })
+        }
+    }
+
+    pub fn upload_textures(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        delta: &egui::TexturesDelta,
+    ) -> Result<()> {
+        for (id, deltas) in &delta.set {
+            for image_delta in deltas {
+                self.set_texture(device, context, *id, image_delta)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn free_textures(&mut self, delta: &egui::TexturesDelta) {
+        for id in &delta.free {
+            self.textures.remove(id);
+        }
+    }
+
+    fn set_texture(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        id: egui::TextureId,
+        delta: &egui::epaint::ImageDelta,
+    ) -> Result<()> {
+        let [w, h] = delta.image.resolution();
+        let rgba_bytes: Vec<u8> = match &delta.image {
+            egui::ImageData::Color(c) => c.pixels().iter().flat_map(|p| p.to_array()).collect(),
+        };
+
+        unsafe {
+            if let Some([ox, oy]) = delta.pos
+                && let Some(existing) = self.textures.get(&id)
+                && ox + w <= existing.width as usize
+                && oy + h <= existing.height as usize
+            {
+                let box_region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
+                    left: ox as u32,
+                    top: oy as u32,
+                    front: 0,
+                    right: (ox + w) as u32,
+                    bottom: (oy + h) as u32,
+                    back: 1,
+                };
+                context.UpdateSubresource(
+                    &existing._tex,
+                    0,
+                    Some(&box_region),
+                    rgba_bytes.as_ptr().cast(),
+                    (w * 4) as u32,
+                    0,
+                );
+                return Ok(());
+            }
+
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w as u32,
+                Height: h as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let sub = D3D11_SUBRESOURCE_DATA {
+                pSysMem: rgba_bytes.as_ptr().cast(),
+                SysMemPitch: (w * 4) as u32,
+                SysMemSlicePitch: (w * h * 4) as u32,
+            };
+            let mut tex = None;
+            device.CreateTexture2D(&desc, Some(&sub), Some(&mut tex))?;
+            let tex = tex.context("egui CreateTexture2D")?;
+
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            let mut srv = None;
+            device.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))?;
+            let srv = srv.context("egui SRV")?;
+
+            self.textures.insert(
+                id,
+                GpuTexture {
+                    _tex: tex,
+                    srv,
+                    width: w as u32,
+                    height: h as u32,
+                },
+            );
+            Ok(())
+        }
+    }
+
+    pub fn paint(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        screen_px: (u32, u32),
+        pixels_per_point: f32,
+        primitives: &[egui::ClippedPrimitive],
+    ) -> Result<()> {
+        if primitives.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let screen_pts = [
+                screen_px.0 as f32 / pixels_per_point,
+                screen_px.1 as f32 / pixels_per_point,
+                0.0f32,
+                0.0f32,
+            ];
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&self.cb_screen, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+            std::ptr::copy_nonoverlapping(screen_pts.as_ptr(), mapped.pData.cast::<f32>(), 4);
+            context.Unmap(&self.cb_screen, 0);
+
+            context.IASetInputLayout(&self.input_layout);
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vs, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(self.cb_screen.clone())]));
+            context.PSSetShader(&self.ps, None);
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.RSSetState(&self.rasterizer);
+            context.OMSetDepthStencilState(&self.depth_stencil, 0);
+            context.OMSetBlendState(&self.blend_state, None, 0xFFFF_FFFF);
+
+            for clipped in primitives {
+                let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive else {
+                    continue;
+                };
+                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                    continue;
+                }
+
+                let vertices: Vec<EguiVertex> = mesh
+                    .vertices
+                    .iter()
+                    .map(|v| EguiVertex {
+                        pos: [v.pos.x, v.pos.y],
+                        uv: [v.uv.x, v.uv.y],
+                        color: u32::from_le_bytes(v.color.to_array()),
+                    })
+                    .collect();
+
+                let vb_bytes = vertices.len() * std::mem::size_of::<EguiVertex>();
+                let ib_bytes = mesh.indices.len() * std::mem::size_of::<u32>();
+                let vb = self.ensure_dynamic_vb(device, vb_bytes)?;
+                let ib = self.ensure_dynamic_ib(device, ib_bytes)?;
+
+                let mut m_vb = D3D11_MAPPED_SUBRESOURCE::default();
+                context.Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_vb))?;
+                std::ptr::copy_nonoverlapping(
+                    vertices.as_ptr().cast::<u8>(),
+                    m_vb.pData.cast::<u8>(),
+                    vb_bytes,
+                );
+                context.Unmap(&vb, 0);
+
+                let mut m_ib = D3D11_MAPPED_SUBRESOURCE::default();
+                context.Map(&ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_ib))?;
+                std::ptr::copy_nonoverlapping(
+                    mesh.indices.as_ptr().cast::<u8>(),
+                    m_ib.pData.cast::<u8>(),
+                    ib_bytes,
+                );
+                context.Unmap(&ib, 0);
+
+                let stride = std::mem::size_of::<EguiVertex>() as u32;
+                let offset = 0u32;
+                context.IASetVertexBuffers(0, 1, Some(&Some(vb)), Some(&stride), Some(&offset));
+                context.IASetIndexBuffer(&ib, DXGI_FORMAT_R32_UINT, 0);
+
+                let clip = clipped.clip_rect;
+                let scissor = RECT {
+                    left: (clip.min.x * pixels_per_point).floor().max(0.0) as i32,
+                    top: (clip.min.y * pixels_per_point).floor().max(0.0) as i32,
+                    right: (clip.max.x * pixels_per_point)
+                        .ceil()
+                        .min(screen_px.0 as f32) as i32,
+                    bottom: (clip.max.y * pixels_per_point)
+                        .ceil()
+                        .min(screen_px.1 as f32) as i32,
+                };
+                if scissor.right <= scissor.left || scissor.bottom <= scissor.top {
+                    continue;
+                }
+                context.RSSetScissorRects(Some(&[scissor]));
+
+                if let Some(tex) = self.textures.get(&mesh.texture_id) {
+                    context
+                        .PSSetShaderResources(0, Some(&[Some(tex.srv.clone())]));
+                } else {
+                    context.PSSetShaderResources(0, Some(&[None]));
+                }
+                context.DrawIndexed(mesh.indices.len() as u32, 0, 0);
+            }
+
+            context.PSSetShaderResources(0, Some(&[None]));
+            Ok(())
+        }
+    }
+
+    fn ensure_dynamic_vb(&mut self, device: &ID3D11Device, needed: usize) -> Result<ID3D11Buffer> {
+        let alloc = needed.next_power_of_two().max(4096);
+        let recreate = match &self.vb {
+            Some((_, cap)) => *cap < needed,
+            None => true,
+        };
+        if recreate {
+            unsafe {
+                let desc = D3D11_BUFFER_DESC {
+                    ByteWidth: alloc as u32,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                let mut buf = None;
+                device.CreateBuffer(&desc, None, Some(&mut buf))?;
+                self.vb = Some((buf.context("egui VB")?, alloc));
+            }
+        }
+        Ok(self.vb.as_ref().expect("vb").0.clone())
+    }
+
+    fn ensure_dynamic_ib(&mut self, device: &ID3D11Device, needed: usize) -> Result<ID3D11Buffer> {
+        let alloc = needed.next_power_of_two().max(4096);
+        let recreate = match &self.ib {
+            Some((_, cap)) => *cap < needed,
+            None => true,
+        };
+        if recreate {
+            unsafe {
+                let desc = D3D11_BUFFER_DESC {
+                    ByteWidth: alloc as u32,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                };
+                let mut buf = None;
+                device.CreateBuffer(&desc, None, Some(&mut buf))?;
+                self.ib = Some((buf.context("egui IB")?, alloc));
+            }
+        }
+        Ok(self.ib.as_ref().expect("ib").0.clone())
+    }
+}

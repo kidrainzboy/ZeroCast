@@ -1,0 +1,10 @@
+{
+  "entries": [
+    {
+      "path": "~/.gemini/plugin-vault",
+      "include_only": [
+        "context7"
+      ]
+    }
+  ]
+}

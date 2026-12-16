@@ -1,0 +1,61 @@
+#define MyAppName "ZeroCast"
+#define MyAppVersion "0.1.0"
+#define MyAppPublisher "ZeroCast"
+#define MyAppExeName "zerocast.exe"
+
+[Setup]
+AppId={{8E9A2F63-3D4A-4B61-9B9A-6E1F40B2D901}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+AllowNoIcons=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
+OutputDir=..\dist
+OutputBaseFilename=ZeroCast-Setup-{#MyAppVersion}-x64
+SetupIconFile=..\assets\zerocast.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon} (ZeroCast)"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "install_obs"; Description: "Install OBS Studio 64-bit Source Plugin (zerocast_obs.dll)"; GroupDescription: "Plugins & Network:"
+Name: "firewall_rules"; Description: "Add Windows Firewall rules (UDP 27800, 27801, 5353)"; GroupDescription: "Plugins & Network:"
+Name: "autostart_daemon"; Description: "Start ZeroCast Host Daemon automatically at Windows logon"; GroupDescription: "Background Service:"; Flags: unchecked
+
+[Files]
+Source: "..\target\release\zerocast.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\zerocast-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\zerocast_obs.dll"; DestDir: "{app}\obs-plugin"; Flags: ignoreversion
+Source: "..\target\release\zerocast_obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\zerocast-obs\bin\64bit"; Tasks: install_obs; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\scripts\install-obs-plugin.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\ZeroCast Host Daemon"; Filename: "{app}\zerocast-daemon.exe"; Parameters: "host"
+Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Registry]
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ZeroCastDaemon"; ValueData: """{app}\zerocast-daemon.exe"" --user-daemon"; Flags: uninsdeletevalue; Tasks: autostart_daemon
+
+[Run]
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""ZeroCast QUIC/UDP"" dir=in action=allow protocol=UDP localport=27800-27801"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""ZeroCast mDNS"" dir=in action=allow protocol=UDP localport=5353"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "taskkill"; Parameters: "/F /IM zerocast.exe"; Flags: runhidden; RunOnceId: "KillZeroCastApp"
+Filename: "taskkill"; Parameters: "/F /IM zerocast-daemon.exe"; Flags: runhidden; RunOnceId: "KillZeroCastDaemon"
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""ZeroCast QUIC/UDP"""; Flags: runhidden; RunOnceId: "DelZeroCastFwUdp"
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""ZeroCast mDNS"""; Flags: runhidden; RunOnceId: "DelZeroCastFwMdns"

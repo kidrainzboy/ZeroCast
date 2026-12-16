@@ -1,0 +1,21 @@
+[package]
+name = "zerocast-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+zerocast-protocol.workspace = true
+opus-pure.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+
+[dev-dependencies]
+zerocast-net.workspace = true
+rand.workspace = true

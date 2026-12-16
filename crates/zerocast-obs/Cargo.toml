@@ -1,0 +1,26 @@
+[package]
+name = "zerocast-obs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "zerocast_obs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zerocast-media.workspace = true
+zerocast-net.workspace = true
+zerocast-protocol.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

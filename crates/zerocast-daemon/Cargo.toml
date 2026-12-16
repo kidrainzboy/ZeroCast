@@ -1,0 +1,26 @@
+[package]
+name = "zerocast-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+zerocast-input.workspace = true
+zerocast-media.workspace = true
+zerocast-net.workspace = true
+zerocast-protocol.workspace = true
+zerocast-sync.workspace = true
+parking_lot.workspace = true
+postcard.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
