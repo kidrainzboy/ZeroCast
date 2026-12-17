@@ -45,13 +45,14 @@ use windows::{
 use zerocast_protocol::{AGENT_PIPE_NAME, DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT};
 
 pub const SERVICE_NAME: &str = "ZeroCastService";
-pub const SERVICE_DISPLAY_NAME: &str = "ZeroCast Background Host & Sync Service";
+pub const SERVICE_DISPLAY_NAME: &str = "ZeroCast Background Server & Sync Service";
 
 #[derive(Debug, Clone)]
 pub struct ServiceLaunchConfig {
     pub bind: SocketAddr,
     pub udp_port: u16,
     pub password: String,
+    pub sync_password: String,
     pub name: Option<String>,
     pub no_mdns: bool,
 }
@@ -71,23 +72,34 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 pub fn format_service_bin_path(
     exe_path: &Path,
     password: &str,
+    sync_password: Option<&str>,
     quic_port: u16,
     udp_port: u16,
 ) -> String {
     let escaped_pw = password.replace('"', "\\\"");
-    format!(
-        "\"{}\" --service host --bind 0.0.0.0:{} --udp-port {} --password \"{}\"",
+    let mut cmd = format!(
+        "\"{}\" --service server --bind 0.0.0.0:{} --udp-port {} --password \"{}\"",
         exe_path.display(),
         quic_port,
         udp_port,
         escaped_pw
-    )
+    );
+    if let Some(sp) = sync_password {
+        let escaped_sync_pw = sp.replace('"', "\\\"");
+        cmd.push_str(&format!(" --sync-password \"{escaped_sync_pw}\""));
+    }
+    cmd
 }
 
 /// Installs `ZeroCastService` into the Windows Service Control Manager (requires Administrator).
-pub fn install_service(password: &str, quic_port: u16, udp_port: u16) -> Result<()> {
+pub fn install_service(
+    password: &str,
+    sync_password: Option<&str>,
+    quic_port: u16,
+    udp_port: u16,
+) -> Result<()> {
     let exe = std::env::current_exe().context("resolve zerocast-daemon executable path")?;
-    let bin_cmd = format_service_bin_path(&exe, password, quic_port, udp_port);
+    let bin_cmd = format_service_bin_path(&exe, password, sync_password, quic_port, udp_port);
     let svc_name = to_wide_null(SERVICE_NAME);
     let disp_name = to_wide_null(SERVICE_DISPLAY_NAME);
     let bin_wide = to_wide_null(&bin_cmd);
@@ -256,6 +268,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
         udp_port: DEFAULT_UDP_PORT,
         password: "zerocast".to_string(),
+        sync_password: "zerocast".to_string(),
         name: None,
         no_mdns: false,
     });
@@ -281,19 +294,22 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let exit_code = rt.block_on(async move {
         let agent_cancel = cancel.clone();
         let agent_supervisor = tokio::spawn(run_session_agent_supervisor(agent_cancel));
-        let host_res = crate::run_host_with_cancel(
+        let server_res = crate::run_server_with_cancel(
             cfg.bind,
             cfg.udp_port,
             cfg.password,
+            cfg.sync_password,
             cfg.name,
             cfg.no_mdns,
             None,
+            true,
+            true,
             cancel.clone(),
         )
         .await;
         cancel.cancel();
         let _ = agent_supervisor.await;
-        if host_res.is_err() { 1u32 } else { 0u32 }
+        if server_res.is_err() { 1u32 } else { 0u32 }
     });
 
     report_service_status(SERVICE_STOPPED.0, exit_code, 0);
@@ -523,10 +539,20 @@ mod tests {
     #[test]
     fn service_bin_path_quotes_exe_and_password() {
         let p = PathBuf::from(r"C:\Program Files\ZeroCast\zerocast-daemon.exe");
-        let cmd = format_service_bin_path(&p, "my-secret", 27800, 27801);
+        let cmd = format_service_bin_path(&p, "my-secret", None, 27800, 27801);
         assert_eq!(
             cmd,
-            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service host --bind 0.0.0.0:27800 --udp-port 27801 --password "my-secret""#
+            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service server --bind 0.0.0.0:27800 --udp-port 27801 --password "my-secret""#
+        );
+    }
+
+    #[test]
+    fn service_bin_path_includes_sync_password_when_provided() {
+        let p = PathBuf::from(r"C:\Program Files\ZeroCast\zerocast-daemon.exe");
+        let cmd = format_service_bin_path(&p, "screen-pw", Some("sync-pw"), 27800, 27801);
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service server --bind 0.0.0.0:27800 --udp-port 27801 --password "screen-pw" --sync-password "sync-pw""#
         );
     }
 }

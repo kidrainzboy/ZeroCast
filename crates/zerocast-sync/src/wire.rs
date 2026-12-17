@@ -90,6 +90,10 @@ pub enum SyncMessage {
     ApplyComplete {
         converged: Vec<(String, [u8; 32])>,
     },
+    Error {
+        folder_id: String,
+        reason: String,
+    },
 }
 
 /// Serializes and sends one sync/transfer frame over QUIC, throttled by [`BandwidthGovernor`].

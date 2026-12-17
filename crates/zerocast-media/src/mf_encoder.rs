@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{collections::VecDeque, sync::atomic::{AtomicBool, Ordering}};
 
 use bytes::Bytes;
 use zerocast_protocol::VideoCodec;
@@ -9,8 +9,9 @@ use windows::Win32::{
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, IMFActivate,
         IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MEError,
-        METransformHaveOutput, METransformNeedInput, MF_E_NOTACCEPTING,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
         MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
         MFCreateDXGISurfaceBuffer, MFCreateMemoryBuffer, MFCreateMediaType, MFCreateSample,
@@ -29,8 +30,8 @@ use windows::Win32::{
 use windows_core::{GUID, Interface, VARIANT};
 
 use crate::{
-    D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, Nv12StagingReader, VideoEncoder,
-    ensure_com_mta, ensure_mf_started,
+    CpuNv12Frame, D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, Nv12StagingReader,
+    VideoEncoder, ensure_com_mta, ensure_mf_started,
 };
 
 /// Encoder initialization strategy used by [`MfVideoEncoder::new_with_mode`].
@@ -184,6 +185,9 @@ pub struct MfVideoEncoder {
     frame_seq: u32,
     idr_pending: AtomicBool,
     cached_param_sets: Vec<u8>,
+    stall_timeouts: u32,
+    logged_first_frame: bool,
+    pending_outputs: VecDeque<EncodedVideoFrame>,
 }
 
 unsafe impl Send for MfVideoEncoder {}
@@ -195,6 +199,19 @@ impl MfVideoEncoder {
 
     pub fn new_with_mode(
         ctx: &D3D11Context,
+        config: MfEncoderConfig,
+        mode: EncoderMode,
+    ) -> Result<Self, MediaError> {
+        Self::init_internal(Some(ctx), config, mode)
+    }
+
+    /// Initializes a software Media Foundation encoder without requiring a D3D11 hardware device.
+    pub fn new_software_cpu_only(config: MfEncoderConfig) -> Result<Self, MediaError> {
+        Self::init_internal(None, config, EncoderMode::Software)
+    }
+
+    fn init_internal(
+        ctx: Option<&D3D11Context>,
         config: MfEncoderConfig,
         mode: EncoderMode,
     ) -> Result<Self, MediaError> {
@@ -230,14 +247,23 @@ impl MfVideoEncoder {
 
         // Try D3D-aware HW encoder on the capture adapter first, then CPU-backed HW, then SW fallback.
         let attempts: Vec<(u32, bool, bool)> = match mode {
-            EncoderMode::Auto => vec![
+            EncoderMode::Auto if ctx.is_some() => vec![
                 (hw_flags, true, true),
                 (hw_flags, false, false),
                 (sw_flags, false, false),
             ],
-            EncoderMode::HardwareZeroCopy => vec![(hw_flags, true, true)],
-            EncoderMode::HardwareCpuStaged => vec![(hw_flags, false, false)],
-            EncoderMode::Software => vec![(sw_sync_only_flags, false, false), (sw_flags, false, false)],
+            EncoderMode::HardwareZeroCopy if ctx.is_some() => vec![(hw_flags, true, true)],
+            EncoderMode::HardwareCpuStaged | EncoderMode::Auto | EncoderMode::HardwareZeroCopy
+                if ctx.is_some() =>
+            {
+                vec![(hw_flags, false, false)]
+            }
+            EncoderMode::Software
+            | EncoderMode::Auto
+            | EncoderMode::HardwareZeroCopy
+            | EncoderMode::HardwareCpuStaged => {
+                vec![(sw_sync_only_flags, false, false), (sw_flags, false, false)]
+            }
         };
 
         let mut last_err = MediaError::EncoderInit("no matching encoder MFT found".into());
@@ -262,7 +288,7 @@ impl MfVideoEncoder {
     }
 
     fn try_init_with_flags(
-        ctx: &D3D11Context,
+        ctx: Option<&D3D11Context>,
         cfg: &MfEncoderConfig,
         in_info: &MFT_REGISTER_TYPE_INFO,
         out_info: &MFT_REGISTER_TYPE_INFO,
@@ -288,7 +314,11 @@ impl MfVideoEncoder {
             }
 
             let activates = std::slice::from_raw_parts(activates_ptr, count as usize);
-            let target_luid = if allow_d3d { ctx.adapter_luid_u64() } else { None };
+            let target_luid = if allow_d3d {
+                ctx.and_then(D3D11Context::adapter_luid_u64)
+            } else {
+                None
+            };
             let mut ordered: Vec<&IMFActivate> = activates.iter().flatten().collect();
             if let Some(luid) = target_luid {
                 ordered.sort_by_key(|act| {
@@ -301,6 +331,18 @@ impl MfVideoEncoder {
             }
 
             for act in ordered {
+                if require_d3d
+                    && let Some(luid) = target_luid
+                    && let Ok(act_luid) = act.GetUINT64(&MFT_ENUM_ADAPTER_LUID)
+                    && act_luid != luid
+                {
+                    debug!(
+                        expected_luid = luid,
+                        actual_luid = act_luid,
+                        "skipping zero-copy HW encoder MFT on different GPU adapter"
+                    );
+                    continue;
+                }
                 if let Ok(mft) = act.ActivateObject::<IMFTransform>()
                     && let Ok(enc) = Self::configure_mft(
                         ctx,
@@ -325,7 +367,7 @@ impl MfVideoEncoder {
     }
 
     fn configure_mft(
-        ctx: &D3D11Context,
+        ctx: Option<&D3D11Context>,
         cfg: &MfEncoderConfig,
         transform: IMFTransform,
         out_subtype: GUID,
@@ -344,8 +386,10 @@ impl MfVideoEncoder {
             }
 
             // Bind D3D11 device manager for zero-copy GPU texture encoding (skip when CPU-staged).
-            let d3d_aware = if allow_d3d {
-                let raw_mgr = Interface::as_raw(&ctx.dxgi_manager) as usize;
+            let d3d_aware = if allow_d3d
+                && let Some(d3d_ctx) = ctx
+            {
+                let raw_mgr = Interface::as_raw(&d3d_ctx.dxgi_manager) as usize;
                 let ok = transform
                     .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_mgr)
                     .is_ok();
@@ -359,6 +403,11 @@ impl MfVideoEncoder {
                 }
                 ok
             } else {
+                if require_d3d {
+                    return Err(MediaError::EncoderInit(
+                        "D3D11 context required for zero-copy HW encoder".into(),
+                    ));
+                }
                 false
             };
 
@@ -456,7 +505,11 @@ impl MfVideoEncoder {
                 "Media Foundation video encoder initialized"
             );
 
-            let staging_reader = (!d3d_aware).then(|| Nv12StagingReader::new(ctx));
+            let staging_reader = if d3d_aware {
+                None
+            } else {
+                ctx.map(Nv12StagingReader::new)
+            };
             Ok(Self {
                 transform,
                 event_gen,
@@ -470,6 +523,9 @@ impl MfVideoEncoder {
                 frame_seq: 0,
                 idr_pending: AtomicBool::new(true),
                 cached_param_sets,
+                stall_timeouts: 0,
+                logged_first_frame: false,
+                pending_outputs: VecDeque::new(),
             })
         }
     }
@@ -490,15 +546,6 @@ impl MfVideoEncoder {
         force_idr: bool,
     ) -> Result<Option<EncodedVideoFrame>, MediaError> {
         unsafe {
-            let want_idr = force_idr || self.idr_pending.swap(false, Ordering::AcqRel);
-            if want_idr
-                && let Ok(codec_api) =
-                    self.transform
-                        .cast::<windows::Win32::Media::MediaFoundation::ICodecAPI>()
-            {
-                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
-            }
-
             let buffer: IMFMediaBuffer = if self.d3d_aware {
                 let buf: IMFMediaBuffer =
                     MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
@@ -514,33 +561,83 @@ impl MfVideoEncoder {
                     .as_mut()
                     .ok_or_else(|| MediaError::CodecError("missing Nv12StagingReader".into()))?;
                 let cpu = reader.read_nv12(nv12_tex, 0, pts_us)?;
-                let w = cpu.width as usize;
-                let h = cpu.height as usize;
-                let total_len = (w * h * 3) / 2;
-                let buf = MFCreateMemoryBuffer(total_len as u32)?;
-                let mut dst_ptr: *mut u8 = std::ptr::null_mut();
-                buf.Lock(&mut dst_ptr, None, None)?;
-                for row in 0..h {
-                    let src_off = row * cpu.y_stride;
-                    std::ptr::copy_nonoverlapping(
-                        cpu.y_plane.as_ptr().add(src_off),
-                        dst_ptr.add(row * w),
-                        w,
-                    );
-                }
-                let uv_dst = dst_ptr.add(w * h);
-                for row in 0..(h / 2) {
-                    let src_off = row * cpu.uv_stride;
-                    std::ptr::copy_nonoverlapping(
-                        cpu.uv_plane.as_ptr().add(src_off),
-                        uv_dst.add(row * w),
-                        w,
-                    );
-                }
-                buf.Unlock()?;
-                buf.SetCurrentLength(total_len as u32)?;
-                buf
+                self.build_cpu_nv12_buffer(&cpu)?
             };
+            self.encode_buffer(buffer, pts_us, force_idr)
+        }
+    }
+
+    /// Encodes a CPU-resident NV12 frame directly (used by pure-CPU GDI fallback).
+    pub fn encode_cpu_nv12(
+        &mut self,
+        cpu: &CpuNv12Frame,
+        force_idr: bool,
+    ) -> Result<Option<EncodedVideoFrame>, MediaError> {
+        let buffer = unsafe { self.build_cpu_nv12_buffer(cpu)? };
+        self.encode_buffer(buffer, cpu.pts_us, force_idr)
+    }
+
+    unsafe fn build_cpu_nv12_buffer(
+        &self,
+        cpu: &CpuNv12Frame,
+    ) -> Result<IMFMediaBuffer, MediaError> {
+        unsafe {
+            let w = self.config.width.min(cpu.width) as usize;
+            let h = self.config.height.min(cpu.height) as usize;
+            if w < 2 || h < 2 {
+                return Err(MediaError::CodecError("invalid CPU NV12 frame dimensions".into()));
+            }
+            let total_len = (w * h * 3) / 2;
+            let buf = MFCreateMemoryBuffer(total_len as u32)?;
+            let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+            buf.Lock(&mut dst_ptr, None, None)?;
+            for row in 0..h {
+                let src_off = row * cpu.y_stride;
+                std::ptr::copy_nonoverlapping(
+                    cpu.y_plane.as_ptr().add(src_off),
+                    dst_ptr.add(row * w),
+                    w,
+                );
+            }
+            let uv_dst = dst_ptr.add(w * h);
+            for row in 0..(h / 2) {
+                let src_off = row * cpu.uv_stride;
+                std::ptr::copy_nonoverlapping(
+                    cpu.uv_plane.as_ptr().add(src_off),
+                    uv_dst.add(row * w),
+                    w,
+                );
+            }
+            buf.Unlock()?;
+            buf.SetCurrentLength(total_len as u32)?;
+            Ok(buf)
+        }
+    }
+
+    fn encode_buffer(
+        &mut self,
+        buffer: IMFMediaBuffer,
+        pts_us: u64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedVideoFrame>, MediaError> {
+        unsafe {
+            if let Some(buffered) = self.pending_outputs.pop_front() {
+                // Keep caller drained without starving if MFT emitted multiple outputs on one tick.
+                if self.is_async && let Some(ev_gen) = self.event_gen.clone() {
+                    let no_wait = windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(1);
+                    let _ = self.drain_async_events(&ev_gen, no_wait);
+                }
+                return Ok(Some(buffered));
+            }
+
+            let want_idr = force_idr || self.idr_pending.swap(false, Ordering::AcqRel);
+            if want_idr
+                && let Ok(codec_api) =
+                    self.transform
+                        .cast::<windows::Win32::Media::MediaFoundation::ICodecAPI>()
+            {
+                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
+            }
 
             let sample: IMFSample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
@@ -556,59 +653,21 @@ impl MfVideoEncoder {
                     .clone();
                 let no_wait =
                     windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(1);
-                let wait_ev =
-                    windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0);
 
-                let mut pending_out: Option<EncodedVideoFrame> = None;
-                while let Ok(ev) = ev_gen.GetEvent(no_wait) {
-                    let ev_type = ev.GetType()?;
-                    if ev_type == MEError.0 as u32 {
-                        let st = ev.GetStatus().unwrap_or_default();
-                        return Err(MediaError::CodecError(format!("async encoder MEError: {st:?}")));
-                    }
-                    if let Ok(st) = ev.GetStatus()
-                        && st.is_err()
-                    {
-                        return Err(MediaError::CodecError(format!("async encoder event error: {st:?}")));
-                    }
-                    if ev_type == METransformNeedInput.0 as u32 {
-                        self.need_input_count += 1;
-                    } else if ev_type == METransformHaveOutput.0 as u32
-                        && let Some(out) = self.pull_output_sample()?
-                    {
-                        pending_out = Some(out);
-                    }
-                }
+                self.drain_async_events(&ev_gen, no_wait)?;
 
-                // Wait until encoder signals it wants input if our budget is 0 (bounded to prevent deadlock).
-                for _ in 0..64 {
-                    if self.need_input_count > 0 {
-                        break;
-                    }
-                    let ev = ev_gen
-                        .GetEvent(wait_ev)
-                        .map_err(|e| MediaError::CodecError(format!("GetEvent(need_input): {e}")))?;
-                    let ev_type = ev.GetType()?;
-                    if ev_type == MEError.0 as u32 {
-                        let st = ev.GetStatus().unwrap_or_default();
-                        return Err(MediaError::CodecError(format!("async encoder MEError: {st:?}")));
-                    }
-                    if let Ok(st) = ev.GetStatus()
-                        && st.is_err()
-                    {
-                        return Err(MediaError::CodecError(format!("async encoder event error: {st:?}")));
-                    }
-                    if ev_type == METransformNeedInput.0 as u32 {
-                        self.need_input_count += 1;
-                    } else if ev_type == METransformHaveOutput.0 as u32
-                        && let Some(out) = self.pull_output_sample()?
-                    {
-                        pending_out = Some(out);
+                // Poll non-blocking until encoder signals it wants input (bounded to prevent deadlock).
+                if self.need_input_count == 0 {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(250);
+                    while self.need_input_count == 0 && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        self.drain_async_events(&ev_gen, no_wait)?;
                     }
                 }
                 if self.need_input_count == 0 {
                     return Err(MediaError::CodecError(
-                        "async encoder stalled waiting for METransformNeedInput".into(),
+                        "async encoder timed out waiting for METransformNeedInput".into(),
                     ));
                 }
 
@@ -617,31 +676,36 @@ impl MfVideoEncoder {
                     .ProcessInput(0, &sample, 0)
                     .map_err(|e| MediaError::CodecError(format!("async ProcessInput: {e}")))?;
 
-                // Return as soon as output arrives OR encoder asks for the next priming frame (no deadlock).
-                for _ in 0..16 {
-                    let ev = ev_gen
-                        .GetEvent(wait_ev)
-                        .map_err(|e| MediaError::CodecError(format!("GetEvent(have_output): {e}")))?;
-                    let ev_type = ev.GetType()?;
-                    if ev_type == MEError.0 as u32 {
-                        let st = ev.GetStatus().unwrap_or_default();
-                        return Err(MediaError::CodecError(format!("async encoder MEError: {st:?}")));
+                // If MFT already gave multiple NeedInput tokens, return immediately so priming frames feed fast.
+                if self.need_input_count > 0 {
+                    self.drain_async_events(&ev_gen, no_wait)?;
+                    let out = self.pending_outputs.pop_front();
+                    if out.is_some() {
+                        self.stall_timeouts = 0;
                     }
-                    if let Ok(st) = ev.GetStatus()
-                        && st.is_err()
-                    {
-                        return Err(MediaError::CodecError(format!("async encoder event error: {st:?}")));
-                    }
-                    if ev_type == METransformHaveOutput.0 as u32 {
-                        if let Some(out) = self.pull_output_sample()? {
-                            return Ok(Some(out));
-                        }
-                    } else if ev_type == METransformNeedInput.0 as u32 {
-                        self.need_input_count += 1;
-                        return Ok(pending_out);
-                    }
+                    return Ok(out);
                 }
-                Ok(pending_out)
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+                while std::time::Instant::now() < deadline {
+                    self.drain_async_events(&ev_gen, no_wait)?;
+                    if let Some(out) = self.pending_outputs.pop_front() {
+                        self.stall_timeouts = 0;
+                        return Ok(Some(out));
+                    }
+                    if self.need_input_count > 0 {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+
+                self.stall_timeouts = self.stall_timeouts.saturating_add(1);
+                if self.stall_timeouts >= 4 {
+                    return Err(MediaError::CodecError(
+                        "async encoder stalled waiting for output".into(),
+                    ));
+                }
+                Ok(self.pending_outputs.pop_front())
             } else {
                 match self.transform.ProcessInput(0, &sample, 0) {
                     Ok(()) => {}
@@ -661,35 +725,97 @@ impl MfVideoEncoder {
         }
     }
 
+    unsafe fn drain_async_events(
+        &mut self,
+        ev_gen: &IMFMediaEventGenerator,
+        no_wait: windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+    ) -> Result<(), MediaError> {
+        unsafe {
+            loop {
+                let ev = match ev_gen.GetEvent(no_wait) {
+                    Ok(ev) => ev,
+                    Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(err) => {
+                        return Err(MediaError::CodecError(format!("GetEvent(no_wait): {err}")));
+                    }
+                };
+                let ev_type = ev.GetType()?;
+                if ev_type == MEError.0 as u32 {
+                    let st = ev.GetStatus().unwrap_or_default();
+                    return Err(MediaError::CodecError(format!("async encoder MEError: {st:?}")));
+                }
+                if let Ok(st) = ev.GetStatus()
+                    && st.is_err()
+                {
+                    return Err(MediaError::CodecError(format!(
+                        "async encoder event error: {st:?}"
+                    )));
+                }
+                if ev_type == METransformNeedInput.0 as u32 {
+                    self.need_input_count += 1;
+                } else if ev_type == METransformHaveOutput.0 as u32
+                    && let Some(out) = self.pull_output_sample()?
+                {
+                    self.pending_outputs.push_back(out);
+                }
+            }
+            Ok(())
+        }
+    }
+
     unsafe fn pull_output_sample(&mut self) -> Result<Option<EncodedVideoFrame>, MediaError> {
         unsafe {
-            let allocated_sample = if !self.provides_output_samples {
-                let s: IMFSample = MFCreateSample()?;
-                let buf = MFCreateMemoryBuffer(self.output_buf_size)?;
-                s.AddBuffer(&buf)?;
-                Some(s)
-            } else {
-                None
-            };
+            let mut out_sample: Option<IMFSample> = None;
+            for _attempt in 0..2 {
+                let allocated_sample = if !self.provides_output_samples {
+                    let s: IMFSample = MFCreateSample()?;
+                    let buf = MFCreateMemoryBuffer(self.output_buf_size)?;
+                    s.AddBuffer(&buf)?;
+                    Some(s)
+                } else {
+                    None
+                };
 
-            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(allocated_sample),
-                dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(None),
-            }];
+                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(allocated_sample),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
 
-            let mut status = 0u32;
-            let res = self.transform.ProcessOutput(0, &mut out_buf, &mut status);
+                let mut status = 0u32;
+                let res = self.transform.ProcessOutput(0, &mut out_buf, &mut status);
 
-            let out_sample = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
-            let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                let taken = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
 
-            match res {
-                Ok(()) => {}
-                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
-                Err(err) => {
-                    return Err(MediaError::CodecError(format!("ProcessOutput: {err}")));
+                match res {
+                    Ok(()) => {
+                        out_sample = taken;
+                        break;
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        if let Ok(cur_out) = self.transform.GetOutputCurrentType(0)
+                            && let Ok(blob_len) = cur_out.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
+                            && blob_len > 0
+                        {
+                            let mut hdr_bytes = vec![0u8; blob_len as usize];
+                            if cur_out
+                                .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut hdr_bytes, None)
+                                .is_ok()
+                            {
+                                let info = inspect_annex_b(self.config.codec, &hdr_bytes);
+                                if !info.param_sets_bytes.is_empty() {
+                                    self.cached_param_sets = info.param_sets_bytes;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(err) => {
+                        return Err(MediaError::CodecError(format!("ProcessOutput: {err}")));
+                    }
                 }
             }
 
@@ -732,6 +858,18 @@ impl MfVideoEncoder {
             };
 
             self.frame_seq = self.frame_seq.wrapping_add(1);
+            if !self.logged_first_frame {
+                self.logged_first_frame = true;
+                info!(
+                    frame_id = self.frame_seq,
+                    bytes = data.len(),
+                    is_keyframe,
+                    has_param_sets = info.has_param_sets,
+                    is_async = self.is_async,
+                    d3d_aware = self.d3d_aware,
+                    "encoded first video frame"
+                );
+            }
             Ok(Some(EncodedVideoFrame {
                 frame_id: self.frame_seq,
                 pts_us,

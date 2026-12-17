@@ -30,15 +30,15 @@ pub struct UdpSessionState {
 }
 
 impl UdpSessionState {
-    pub fn new_host(
+    pub fn new_server(
         session_token: u32,
         keys: &UdpSessionKeys,
         remote_addr: Option<SocketAddr>,
     ) -> Self {
         Self {
             session_token,
-            tx_cipher: UdpCipher::new(&keys.host_to_client_key),
-            rx_cipher: UdpCipher::new(&keys.client_to_host_key),
+            tx_cipher: UdpCipher::new(&keys.server_to_client_key),
+            rx_cipher: UdpCipher::new(&keys.client_to_server_key),
             tx_nonce: AtomicU64::new(1),
             tx_seq: AtomicU16::new(1),
             replay_window: Mutex::new(ReplayWindow::new()),
@@ -55,8 +55,8 @@ impl UdpSessionState {
     ) -> Self {
         Self {
             session_token,
-            tx_cipher: UdpCipher::new(&keys.client_to_host_key),
-            rx_cipher: UdpCipher::new(&keys.host_to_client_key),
+            tx_cipher: UdpCipher::new(&keys.client_to_server_key),
+            rx_cipher: UdpCipher::new(&keys.server_to_client_key),
             tx_nonce: AtomicU64::new(1),
             tx_seq: AtomicU16::new(1),
             replay_window: Mutex::new(ReplayWindow::new()),
@@ -204,17 +204,17 @@ impl UdpTransport {
             effective_fec,
         )?;
         let count = chunks.len();
-        let pace_large_frame = count > 24;
+        let pace_large_frame = count > 16;
         let frame_pace_start = std::time::Instant::now();
 
         let mut payload = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            if idx > 0 && idx % 16 == 0 {
+            if idx > 0 && idx % 8 == 0 {
                 if pace_large_frame
-                    && frame_pace_start.elapsed() < std::time::Duration::from_millis(3)
+                    && frame_pace_start.elapsed() < std::time::Duration::from_millis(12)
                 {
                     let burst_target =
-                        std::time::Instant::now() + std::time::Duration::from_micros(120);
+                        std::time::Instant::now() + std::time::Duration::from_micros(100);
                     while std::time::Instant::now() < burst_target {
                         tokio::task::yield_now().await;
                     }

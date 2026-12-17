@@ -1,5 +1,5 @@
 #define MyAppName "ZeroCast"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.2"
 #define MyAppPublisher "ZeroCast"
 #define MyAppExeName "zerocast.exe"
 
@@ -32,7 +32,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon} (ZeroCast)"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "install_obs"; Description: "Install OBS Studio 64-bit Source Plugin (zerocast-obs.dll)"; GroupDescription: "Plugins & Network:"
 Name: "firewall_rules"; Description: "Add Windows Firewall rules (UDP 27800, 27801, 5353)"; GroupDescription: "Plugins & Network:"
-Name: "autostart_daemon"; Description: "Start ZeroCast Host Daemon automatically at Windows logon"; GroupDescription: "Background Service:"; Flags: unchecked
+Name: "autostart_daemon"; Description: "Start ZeroCast Server Daemon automatically at Windows logon"; GroupDescription: "Background Service:"; Flags: unchecked
 
 [InstallDelete]
 Type: files; Name: "{commonappdata}\obs-studio\plugins\zerocast-obs\bin\64bit\zerocast_obs.dll"
@@ -49,7 +49,7 @@ Source: "..\scripts\install-obs-plugin.ps1"; DestDir: "{app}\scripts"; Flags: ig
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\ZeroCast Host Daemon"; Filename: "{app}\zerocast-daemon.exe"; Parameters: "host"
+Name: "{group}\ZeroCast Server Daemon"; Filename: "{app}\zerocast-daemon.exe"; Parameters: "server"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 

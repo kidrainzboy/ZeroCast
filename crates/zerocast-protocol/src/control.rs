@@ -25,7 +25,7 @@ pub enum VideoCodec {
     Hevc,
 }
 
-/// Host display output metadata advertised to connecting clients.
+/// Server display output metadata advertised to connecting clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorInfo {
     pub index: u32,
@@ -61,7 +61,7 @@ pub enum ControlMessage {
     AuthChallenge {
         server_nonce: [u8; 32],
         salt: [u8; 16],
-        host_name: String,
+        server_name: String,
         monitors: Vec<MonitorInfo>,
     },
     AuthProof {
@@ -131,7 +131,7 @@ mod tests {
             ControlMessage::AuthChallenge {
                 server_nonce: [0x22; 32],
                 salt: [0x33; 16],
-                host_name: "workstation".into(),
+                server_name: "workstation".into(),
                 monitors: vec![MonitorInfo {
                     index: 0,
                     name: "DISPLAY1".into(),

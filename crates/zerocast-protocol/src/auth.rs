@@ -15,15 +15,15 @@ type HmacSha256 = Hmac<Sha256>;
 /// Directional 256-bit AEAD keys derived from QUIC TLS 1.3 exporter keying material.
 #[derive(Clone, PartialEq, Eq)]
 pub struct UdpSessionKeys {
-    pub host_to_client_key: [u8; 32],
-    pub client_to_host_key: [u8; 32],
+    pub server_to_client_key: [u8; 32],
+    pub client_to_server_key: [u8; 32],
 }
 
 impl std::fmt::Debug for UdpSessionKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UdpSessionKeys")
-            .field("host_to_client_key", &"[REDACTED]")
-            .field("client_to_host_key", &"[REDACTED]")
+            .field("server_to_client_key", &"[REDACTED]")
+            .field("client_to_server_key", &"[REDACTED]")
             .finish()
     }
 }
@@ -31,18 +31,18 @@ impl std::fmt::Debug for UdpSessionKeys {
 impl UdpSessionKeys {
     /// Splits 64 bytes of TLS 1.3 exporter keying material into directional keys.
     pub fn from_exporter_material(material: &[u8; 64]) -> Self {
-        let mut host_to_client_key = [0u8; 32];
-        let mut client_to_host_key = [0u8; 32];
-        host_to_client_key.copy_from_slice(&material[..32]);
-        client_to_host_key.copy_from_slice(&material[32..]);
+        let mut server_to_client_key = [0u8; 32];
+        let mut client_to_server_key = [0u8; 32];
+        server_to_client_key.copy_from_slice(&material[..32]);
+        client_to_server_key.copy_from_slice(&material[32..]);
         Self {
-            host_to_client_key,
-            client_to_host_key,
+            server_to_client_key,
+            client_to_server_key,
         }
     }
 }
 
-/// Derives a 32-byte PSK key from the host password and per-challenge salt using Argon2id.
+/// Derives a 32-byte PSK key from the server password and per-challenge salt using Argon2id.
 pub fn derive_psk_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], ProtocolError> {
     let params = Params::new(19_456, 2, 1, Some(32))
         .map_err(|e| ProtocolError::CryptoError(e.to_string()))?;

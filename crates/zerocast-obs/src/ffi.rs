@@ -1,12 +1,21 @@
 //! Hand-audited OBS Studio 30+/31+/33+ C-ABI FFI bindings resolved dynamically from `obs.dll`.
 
-use std::ffi::{CStr, c_char, c_int, c_longlong, c_void};
+use std::{
+    any::Any,
+    ffi::{CStr, CString, c_char, c_int, c_longlong, c_void},
+};
 
 use parking_lot::RwLock;
+use tracing::{debug, error, info, warn};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_core::PCSTR;
 
 pub const LIBOBS_API_VER: u32 = 30 << 24;
+
+pub const OBS_LOG_ERROR: c_int = 100;
+pub const OBS_LOG_WARNING: c_int = 200;
+pub const OBS_LOG_INFO: c_int = 300;
+pub const OBS_LOG_DEBUG: c_int = 400;
 
 pub const OBS_SOURCE_TYPE_INPUT: u32 = 0;
 pub const OBS_SOURCE_VIDEO: u32 = 1 << 0;
@@ -14,7 +23,7 @@ pub const OBS_SOURCE_AUDIO: u32 = 1 << 1;
 pub const OBS_SOURCE_ASYNC: u32 = 1 << 4;
 pub const OBS_SOURCE_CUSTOM_DRAW: u32 = 1 << 6;
 pub const OBS_SOURCE_ASYNC_VIDEO: u32 = OBS_SOURCE_VIDEO | OBS_SOURCE_ASYNC;
-pub const OBS_ICON_TYPE_DESKTOP_CAPTURE: u32 = 3;
+pub const OBS_ICON_TYPE_DESKTOP_CAPTURE: u32 = 6;
 
 pub const VIDEO_FORMAT_NV12: u32 = 2;
 pub const VIDEO_CS_709: u32 = 2;
@@ -254,13 +263,50 @@ pub fn install_mock_obs_api(api: ObsApi) {
 }
 
 /// Returns the active [`ObsApi`], loading symbols from `obs.dll` if not already loaded.
-pub fn get_obs_api() -> Option<ObsApi> {
+pub fn try_get_obs_api() -> Result<ObsApi, String> {
     if let Some(api) = *OBS_API.read() {
-        return Some(api);
+        return Ok(api);
     }
-    let loaded = ObsApi::load_from_process().ok()?;
+    let loaded = ObsApi::load_from_process()?;
     *OBS_API.write() = Some(loaded);
-    Some(loaded)
+    Ok(loaded)
+}
+
+/// Returns the active [`ObsApi`], loading symbols from `obs.dll` if not already loaded.
+pub fn get_obs_api() -> Option<ObsApi> {
+    try_get_obs_api().ok()
+}
+
+/// Logs a message to both `zerocast-obs.log` (via `tracing`) and OBS Studio's `blog` if available.
+pub fn obs_blog(level: c_int, msg: &str) {
+    match level {
+        OBS_LOG_ERROR => error!("[zerocast-obs] {msg}"),
+        OBS_LOG_WARNING => warn!("[zerocast-obs] {msg}"),
+        OBS_LOG_INFO => info!("[zerocast-obs] {msg}"),
+        _ => debug!("[zerocast-obs] {msg}"),
+    }
+
+    if let Some(api) = get_obs_api()
+        && let Some(blog) = api.blog
+    {
+        let sanitized = msg.replace('\0', " ");
+        if let Ok(c_msg) = CString::new(sanitized) {
+            unsafe {
+                blog(level, c"[zerocast-obs] %s".as_ptr(), c_msg.as_ptr());
+            }
+        }
+    }
+}
+
+/// Formats a `std::panic::catch_unwind` payload for safe error logging across C-ABI boundaries.
+pub fn format_panic_payload(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
 }
 
 unsafe fn resolve_sym<T: Copy>(

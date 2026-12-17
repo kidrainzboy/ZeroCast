@@ -17,7 +17,7 @@ pub struct SystemTrayState {
     quit_item: MenuItem,
     show_id: MenuId,
     quit_id: MenuId,
-    host_online: bool,
+    server_online: bool,
 }
 
 impl SystemTrayState {
@@ -44,15 +44,15 @@ impl SystemTrayState {
             quit_item,
             show_id,
             quit_id,
-            host_online: false,
+            server_online: false,
         })
     }
 
-    pub fn set_host_online(&mut self, online: bool) {
-        if self.host_online == online {
+    pub fn set_server_online(&mut self, online: bool) {
+        if self.server_online == online {
             return;
         }
-        self.host_online = online;
+        self.server_online = online;
         if let Ok(icon) = Icon::from_rgba(crate::brand::render_app_icon_rgba(32, online), 32, 32) {
             let _ = self.tray.set_icon(Some(icon));
         }

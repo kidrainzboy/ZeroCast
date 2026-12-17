@@ -13,15 +13,15 @@ pub enum NetError {
     #[error("TLS/certificate error: {0}")]
     Tls(String),
 
-    #[error("certificate fingerprint mismatch for {host_key}: expected {expected}, got {actual}")]
+    #[error("certificate fingerprint mismatch for {server_key}: expected {expected}, got {actual}")]
     CertFingerprintMismatch {
-        host_key: String,
+        server_key: String,
         expected: String,
         actual: String,
     },
 
-    #[error("untrusted host certificate for {host_key} (fingerprint {actual})")]
-    UntrustedHost { host_key: String, actual: String },
+    #[error("untrusted server certificate for {server_key} (fingerprint {actual})")]
+    UntrustedServer { server_key: String, actual: String },
 
     #[error("QUIC connection error: {0}")]
     QuicConnect(String),

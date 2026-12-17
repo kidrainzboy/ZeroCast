@@ -13,7 +13,7 @@ use zerocast_media::{
     SharedGpuTexture,
 };
 use zerocast_net::{
-    HostIdentity, MdnsBrowser, QuicClient, TofuStore, UdpSessionState, UdpTransport,
+    MdnsBrowser, QuicClient, ServerIdentity, TofuStore, UdpSessionState, UdpTransport,
     send_control_frame,
 };
 use zerocast_protocol::{
@@ -23,18 +23,19 @@ use zerocast_protocol::{
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::debug;
 
 use crate::ffi::{
     AUDIO_FORMAT_FLOAT_PLANAR, OBS_COMBO_FORMAT_INT, OBS_COMBO_FORMAT_STRING,
-    OBS_COMBO_TYPE_EDITABLE, OBS_COMBO_TYPE_LIST, OBS_ICON_TYPE_DESKTOP_CAPTURE,
-    OBS_SOURCE_ASYNC_VIDEO, OBS_SOURCE_AUDIO, OBS_SOURCE_TYPE_INPUT, OBS_TEXT_PASSWORD, ObsApi,
-    ObsData, ObsProperties, ObsSource, ObsSourceAudio, ObsSourceFrame, ObsSourceInfo,
-    SPEAKERS_STEREO, VIDEO_CS_709, VIDEO_FORMAT_NV12, VIDEO_RANGE_PARTIAL, get_obs_api,
+    OBS_COMBO_TYPE_EDITABLE, OBS_COMBO_TYPE_LIST, OBS_ICON_TYPE_DESKTOP_CAPTURE, OBS_LOG_ERROR,
+    OBS_LOG_INFO, OBS_LOG_WARNING, OBS_SOURCE_ASYNC_VIDEO, OBS_SOURCE_AUDIO,
+    OBS_SOURCE_TYPE_INPUT, OBS_TEXT_PASSWORD, ObsApi, ObsData, ObsProperties, ObsSource,
+    ObsSourceAudio, ObsSourceFrame, ObsSourceInfo, SPEAKERS_STEREO, VIDEO_CS_709,
+    VIDEO_FORMAT_NV12, VIDEO_RANGE_PARTIAL, format_panic_payload, get_obs_api, obs_blog,
     read_obs_string,
 };
 
-const KEY_HOST: &CStr = c"host_addr";
+const KEY_SERVER: &CStr = c"server_addr";
 const KEY_PASSWORD: &CStr = c"password";
 const KEY_MONITOR: &CStr = c"monitor_index";
 const KEY_CODEC: &CStr = c"codec";
@@ -48,10 +49,18 @@ static SHARED_BROWSER: RwLock<Option<MdnsBrowser>> = RwLock::new(None);
 
 pub fn start_shared_mdns() {
     let mut guard = SHARED_BROWSER.write();
-    if guard.is_none()
-        && let Ok(browser) = MdnsBrowser::start()
-    {
-        *guard = Some(browser);
+    if guard.is_none() {
+        match MdnsBrowser::start() {
+            Ok(browser) => {
+                *guard = Some(browser);
+            }
+            Err(err) => {
+                obs_blog(
+                    OBS_LOG_WARNING,
+                    &format!("mDNS discovery unavailable (manual ip:port still works): {err}"),
+                );
+            }
+        }
     }
 }
 
@@ -63,7 +72,7 @@ pub fn stop_shared_mdns() {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObsSourceConfig {
-    pub host_addr: String,
+    pub server_addr: String,
     pub password: String,
     pub monitor_index: u32,
     pub codec: VideoCodec,
@@ -77,7 +86,7 @@ pub struct ObsSourceConfig {
 impl Default for ObsSourceConfig {
     fn default() -> Self {
         Self {
-            host_addr: format!("127.0.0.1:{DEFAULT_QUIC_PORT}"),
+            server_addr: format!("127.0.0.1:{DEFAULT_QUIC_PORT}"),
             password: "zerocast".to_string(),
             monitor_index: 0,
             codec: VideoCodec::H264,
@@ -96,11 +105,11 @@ impl ObsSourceConfig {
             return Self::default();
         }
         unsafe {
-            let host_raw = read_obs_string(api, settings, KEY_HOST);
-            let host_addr = if host_raw.trim().is_empty() {
+            let server_raw = read_obs_string(api, settings, KEY_SERVER);
+            let server_addr = if server_raw.trim().is_empty() {
                 format!("127.0.0.1:{DEFAULT_QUIC_PORT}")
             } else {
-                extract_host_addr(&host_raw)
+                extract_server_addr(&server_raw)
             };
             let password = read_obs_string(api, settings, KEY_PASSWORD);
             let monitor_index = (api.obs_data_get_int)(settings, KEY_MONITOR.as_ptr()).max(0) as u32;
@@ -118,7 +127,7 @@ impl ObsSourceConfig {
             let zero_copy_gpu = (api.obs_data_get_bool)(settings, KEY_ZERO_COPY.as_ptr());
 
             Self {
-                host_addr,
+                server_addr,
                 password,
                 monitor_index,
                 codec,
@@ -132,7 +141,7 @@ impl ObsSourceConfig {
     }
 }
 
-fn extract_host_addr(raw: &str) -> String {
+fn extract_server_addr(raw: &str) -> String {
     // Editable combo items can either be raw "192.168.1.10:27800" or "PC-NAME (192.168.1.10:27800)".
     let trimmed = raw.trim();
     if let (Some(open), Some(close)) = (trimmed.rfind('('), trimmed.rfind(')'))
@@ -145,7 +154,7 @@ fn extract_host_addr(raw: &str) -> String {
 
 /// Per-source OBS instance state (non-blocking create/update/destroy).
 pub struct ZeroCastObsSource {
-    source_ptr: usize,
+    source_ptr: Arc<Mutex<usize>>,
     config: Arc<RwLock<ObsSourceConfig>>,
     cancel: CancellationToken,
     reload_notify: Arc<Notify>,
@@ -156,36 +165,53 @@ pub struct ZeroCastObsSource {
 
 impl ZeroCastObsSource {
     fn spawn(source: *mut ObsSource, initial_cfg: ObsSourceConfig) -> Box<Self> {
-        let source_ptr = source as usize;
+        let source_ptr = Arc::new(Mutex::new(source as usize));
         let config = Arc::new(RwLock::new(initial_cfg));
         let cancel = CancellationToken::new();
         let reload_notify = Arc::new(Notify::new());
         let dims = Arc::new((AtomicU32::new(1920), AtomicU32::new(1080)));
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
+        let ptr_bg = source_ptr.clone();
         let cfg_bg = config.clone();
         let cancel_bg = cancel.clone();
         let reload_bg = reload_notify.clone();
         let dims_bg = dims.clone();
 
-        let worker = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("zerocast-obs-source".into())
             .spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    rt.block_on(run_obs_receiver_loop(
-                        source_ptr,
-                        cfg_bg,
-                        cancel_bg,
-                        reload_bg,
-                        dims_bg,
-                    ));
+                    Ok(rt) => {
+                        rt.block_on(run_obs_receiver_loop(
+                            ptr_bg,
+                            cfg_bg,
+                            cancel_bg,
+                            reload_bg,
+                            dims_bg,
+                        ));
+                    }
+                    Err(err) => {
+                        obs_blog(
+                            OBS_LOG_ERROR,
+                            &format!("failed to create Tokio runtime in OBS source worker: {err}"),
+                        );
+                    }
                 }
                 let _ = done_tx.send(());
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                obs_blog(
+                    OBS_LOG_ERROR,
+                    &format!("failed to spawn OBS source worker thread: {err}"),
+                );
+                None
+            }
+        };
 
         Box::new(Self {
             source_ptr,
@@ -200,26 +226,53 @@ impl ZeroCastObsSource {
 }
 
 async fn run_obs_receiver_loop(
-    source_ptr: usize,
+    source_ptr: Arc<Mutex<usize>>,
     config: Arc<RwLock<ObsSourceConfig>>,
     cancel: CancellationToken,
     reload_notify: Arc<Notify>,
     dims: Arc<(AtomicU32, AtomicU32)>,
 ) {
+    let mut last_err: Option<String> = None;
+    let mut same_err_count: u32 = 0;
+
     while !cancel.is_cancelled() {
         let cfg = config.read().clone();
-        let addr_res = resolve_host_addr(&cfg.host_addr);
+        let addr_res = resolve_server_addr(&cfg.server_addr);
         match addr_res {
             Ok(addr) => {
-                if let Err(err) =
-                    stream_single_session(source_ptr, addr, &cfg, &cancel, &reload_notify, &dims)
-                        .await
+                match stream_single_session(&source_ptr, addr, &cfg, &cancel, &reload_notify, &dims)
+                    .await
                 {
-                    warn!(?err, host = %cfg.host_addr, "OBS stream session ended");
+                    Ok(()) => {
+                        last_err = None;
+                        same_err_count = 0;
+                    }
+                    Err(err) => {
+                        let is_new = last_err.as_deref() != Some(err.as_str());
+                        if is_new {
+                            last_err = Some(err.clone());
+                            same_err_count = 1;
+                            obs_blog(
+                                OBS_LOG_WARNING,
+                                &format!("session ended ({}): {err}", cfg.server_addr),
+                            );
+                        } else {
+                            same_err_count = same_err_count.saturating_add(1);
+                            if same_err_count % 15 == 0 {
+                                obs_blog(
+                                    OBS_LOG_WARNING,
+                                    &format!(
+                                        "session still failing ({}, x{same_err_count}): {err}",
+                                        cfg.server_addr
+                                    ),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Err(err) => {
-                debug!(%err, host = %cfg.host_addr, "waiting for valid host_addr");
+                debug!(%err, server = %cfg.server_addr, "waiting for valid server_addr");
             }
         }
 
@@ -234,7 +287,7 @@ async fn run_obs_receiver_loop(
     }
 }
 
-fn resolve_host_addr(raw: &str) -> Result<SocketAddr, String> {
+fn resolve_server_addr(raw: &str) -> Result<SocketAddr, String> {
     if let Ok(addr) = raw.parse::<SocketAddr>() {
         return Ok(addr);
     }
@@ -244,38 +297,38 @@ fn resolve_host_addr(raw: &str) -> Result<SocketAddr, String> {
         return Ok(addr);
     }
     if let Some(browser) = SHARED_BROWSER.read().as_ref() {
-        for h in browser.snapshot() {
-            if h.host_name.eq_ignore_ascii_case(raw)
-                && let Some(ip) = h.addresses.first()
+        for srv in browser.snapshot() {
+            if srv.server_name.eq_ignore_ascii_case(raw)
+                && let Some(ip) = srv.addresses.first()
             {
-                return Ok(SocketAddr::new(*ip, h.port));
+                return Ok(SocketAddr::new(*ip, srv.port));
             }
         }
     }
-    Err(format!("invalid host address: {raw}"))
+    Err(format!("invalid server address: {raw}"))
 }
 
 async fn stream_single_session(
-    source_ptr: usize,
+    source_ptr: &Arc<Mutex<usize>>,
     addr: SocketAddr,
     cfg: &ObsSourceConfig,
     cancel: &CancellationToken,
     reload_notify: &Arc<Notify>,
     dims: &Arc<(AtomicU32, AtomicU32)>,
 ) -> Result<(), String> {
-    let tofu = match HostIdentity::default_config_dir() {
-        Ok(dir) => TofuStore::open(dir.join("known_hosts.json"))
+    let tofu = match ServerIdentity::default_config_dir() {
+        Ok(dir) => TofuStore::open(dir.join("known_servers.json"))
             .unwrap_or_else(|_| TofuStore::in_memory()),
         Err(_) => TofuStore::in_memory(),
     };
 
-    let host_key = addr.to_string();
+    let server_key = addr.to_string();
     let mut client = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
         _ = reload_notify.notified() => return Ok(()),
         res = QuicClient::connect_and_authenticate(
             addr,
-            &host_key,
+            &server_key,
             &cfg.password,
             ClientRole::ObsViewOnly,
             "OBS-ZeroCast",
@@ -285,11 +338,11 @@ async fn stream_single_session(
     };
 
     let token = client.session.session_token;
-    let udp_remote = SocketAddr::new(addr.ip(), client.session.host_udp_port);
+    let udp_remote = SocketAddr::new(addr.ip(), client.session.server_udp_port);
     let bind_addr: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().expect("valid v6")
+        SocketAddr::from(([0u16; 8], 0))
     } else {
-        "0.0.0.0:0".parse().expect("valid v4")
+        SocketAddr::from(([0, 0, 0, 0], 0))
     };
     let udp = UdpTransport::bind(bind_addr).await.map_err(|e| e.to_string())?;
     udp.register_session(Arc::new(UdpSessionState::new_client(
@@ -314,7 +367,13 @@ async fn stream_single_session(
         .await
         .map_err(|e| e.to_string())?;
 
-    info!(%addr, monitor = cfg.monitor_index, "OBS source connected to ZeroCast Host");
+    obs_blog(
+        OBS_LOG_INFO,
+        &format!(
+            "connected to ZeroCast Server {addr} (monitor={})",
+            cfg.monitor_index
+        ),
+    );
 
     let d3d11_ctx = D3D11Context::default_hardware().map_err(|e| e.to_string())?;
     let mut decoder = MfVideoDecoder::new(&d3d11_ctx, cfg.codec).map_err(|e| e.to_string())?;
@@ -396,10 +455,22 @@ async fn stream_single_session(
                                             );
                                             if !zero_copy_ok && !logged_zero_copy_fallback {
                                                 logged_zero_copy_fallback = true;
-                                                warn!("OBS zero-copy GPU shared texture unavailable; falling back to NV12 staging output");
+                                                obs_blog(
+                                                    OBS_LOG_WARNING,
+                                                    "zero-copy GPU shared texture unavailable; falling back to NV12 staging output",
+                                                );
                                             }
                                         }
                                         if let Ok(mut cpu) = staging_reader.read_nv12(&gpu.texture, 0, gpu.pts_us) {
+                                            if !received_frame {
+                                                obs_blog(
+                                                    OBS_LOG_INFO,
+                                                    &format!(
+                                                        "receiving video from {addr} ({}x{})",
+                                                        cpu.width, cpu.height
+                                                    ),
+                                                );
+                                            }
                                             received_frame = true;
                                             dims.0.store(cpu.width, Ordering::Relaxed);
                                             dims.1.store(cpu.height, Ordering::Relaxed);
@@ -419,8 +490,14 @@ async fn stream_single_session(
                                                 obs_frame.data[1] = cpu.uv_plane.as_mut_ptr();
                                                 obs_frame.linesize[0] = cpu.y_stride as u32;
                                                 obs_frame.linesize[1] = cpu.uv_stride as u32;
-                                                unsafe {
-                                                    (api.obs_source_output_video)(source_ptr as *mut ObsSource, &obs_frame);
+                                                let guard = source_ptr.lock();
+                                                if *guard != 0 && !cancel.is_cancelled() {
+                                                    unsafe {
+                                                        (api.obs_source_output_video)(
+                                                            *guard as *mut ObsSource,
+                                                            &obs_frame,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -453,8 +530,14 @@ async fn stream_single_session(
                                     };
                                     audio.data[0] = left_plane.as_ptr().cast();
                                     audio.data[1] = right_plane.as_ptr().cast();
-                                    unsafe {
-                                        (api.obs_source_output_audio)(source_ptr as *mut ObsSource, &audio);
+                                    let guard = source_ptr.lock();
+                                    if *guard != 0 && !cancel.is_cancelled() {
+                                        unsafe {
+                                            (api.obs_source_output_audio)(
+                                                *guard as *mut ObsSource,
+                                                &audio,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -556,171 +639,244 @@ unsafe extern "C" fn obs_get_name(_type_data: *mut c_void) -> *const std::ffi::c
 }
 
 unsafe extern "C" fn obs_create(settings: *mut ObsData, source: *mut ObsSource) -> *mut c_void {
-    let cfg = if let Some(api) = get_obs_api() {
-        unsafe { ObsSourceConfig::from_obs_data(&api, settings) }
-    } else {
-        ObsSourceConfig::default()
-    };
-    let boxed = ZeroCastObsSource::spawn(source, cfg);
-    Box::into_raw(boxed).cast()
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cfg = if let Some(api) = get_obs_api() {
+            unsafe { ObsSourceConfig::from_obs_data(&api, settings) }
+        } else {
+            ObsSourceConfig::default()
+        };
+        let boxed = ZeroCastObsSource::spawn(source, cfg);
+        Box::into_raw(boxed).cast()
+    })) {
+        Ok(ptr) => ptr,
+        Err(payload) => {
+            obs_blog(
+                OBS_LOG_ERROR,
+                &format!("panic in obs_create: {}", format_panic_payload(payload)),
+            );
+            std::ptr::null_mut()
+        }
+    }
 }
 
 unsafe extern "C" fn obs_destroy(data: *mut c_void) {
-    if data.is_null() {
-        return;
-    }
-    let mut boxed: Box<ZeroCastObsSource> = unsafe { Box::from_raw(data.cast()) };
-    boxed.cancel.cancel();
-    boxed.reload_notify.notify_waiters();
-    if let Some(rx) = boxed.done_rx.lock().take() {
-        let _ = rx.recv_timeout(Duration::from_millis(1500));
-    }
-    if let Some(handle) = boxed.worker_thread.take() {
-        // Only join synchronously if already finished to guarantee OBS UI never hangs.
-        if handle.is_finished() {
-            let _ = handle.join();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            return;
         }
+        let mut boxed: Box<ZeroCastObsSource> = unsafe { Box::from_raw(data.cast()) };
+        boxed.cancel.cancel();
+        boxed.reload_notify.notify_waiters();
+        if let Some(rx) = boxed.done_rx.lock().take() {
+            let _ = rx.recv_timeout(Duration::from_millis(1500));
+        }
+        *boxed.source_ptr.lock() = 0;
+        if let Some(handle) = boxed.worker_thread.take() {
+            // Only join synchronously if already finished to guarantee OBS UI never hangs.
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+    })) {
+        obs_blog(
+            OBS_LOG_ERROR,
+            &format!("panic in obs_destroy: {}", format_panic_payload(payload)),
+        );
     }
-    let _ = boxed.source_ptr;
 }
 
 unsafe extern "C" fn obs_get_width(data: *mut c_void) -> u32 {
-    if data.is_null() {
-        return 0;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            return 0;
+        }
+        let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
+        src.dims.0.load(Ordering::Relaxed)
+    })) {
+        Ok(w) => w,
+        Err(payload) => {
+            obs_blog(
+                OBS_LOG_ERROR,
+                &format!("panic in obs_get_width: {}", format_panic_payload(payload)),
+            );
+            0
+        }
     }
-    let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
-    src.dims.0.load(Ordering::Relaxed)
 }
 
 unsafe extern "C" fn obs_get_height(data: *mut c_void) -> u32 {
-    if data.is_null() {
-        return 0;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            return 0;
+        }
+        let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
+        src.dims.1.load(Ordering::Relaxed)
+    })) {
+        Ok(h) => h,
+        Err(payload) => {
+            obs_blog(
+                OBS_LOG_ERROR,
+                &format!("panic in obs_get_height: {}", format_panic_payload(payload)),
+            );
+            0
+        }
     }
-    let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
-    src.dims.1.load(Ordering::Relaxed)
 }
 
 unsafe extern "C" fn obs_update(data: *mut c_void, settings: *mut ObsData) {
-    if data.is_null() {
-        return;
-    }
-    let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
-    if let Some(api) = get_obs_api() {
-        let next = unsafe { ObsSourceConfig::from_obs_data(&api, settings) };
-        let changed = {
-            let mut guard = src.config.write();
-            if *guard != next {
-                *guard = next;
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            src.reload_notify.notify_one();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            return;
         }
+        let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
+        if let Some(api) = get_obs_api() {
+            let next = unsafe { ObsSourceConfig::from_obs_data(&api, settings) };
+            let changed = {
+                let mut guard = src.config.write();
+                if *guard != next {
+                    *guard = next;
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                src.reload_notify.notify_one();
+            }
+        }
+    })) {
+        obs_blog(
+            OBS_LOG_ERROR,
+            &format!("panic in obs_update: {}", format_panic_payload(payload)),
+        );
     }
 }
 
 unsafe extern "C" fn obs_get_defaults(settings: *mut ObsData) {
-    let Some(api) = get_obs_api() else {
-        return;
-    };
-    if settings.is_null() {
-        return;
-    }
-    let default_host = CString::new(format!("127.0.0.1:{DEFAULT_QUIC_PORT}")).unwrap();
-    unsafe {
-        (api.obs_data_set_default_string)(settings, KEY_HOST.as_ptr(), default_host.as_ptr());
-        (api.obs_data_set_default_string)(settings, KEY_PASSWORD.as_ptr(), c"zerocast".as_ptr());
-        (api.obs_data_set_default_int)(settings, KEY_MONITOR.as_ptr(), 0);
-        (api.obs_data_set_default_int)(settings, KEY_CODEC.as_ptr(), 0);
-        (api.obs_data_set_default_int)(settings, KEY_FEC.as_ptr(), 1);
-        (api.obs_data_set_default_bool)(settings, KEY_AUDIO.as_ptr(), true);
-        (api.obs_data_set_default_int)(settings, KEY_BITRATE.as_ptr(), 25_000);
-        (api.obs_data_set_default_int)(settings, KEY_FPS.as_ptr(), 60);
-        (api.obs_data_set_default_bool)(settings, KEY_ZERO_COPY.as_ptr(), false);
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(api) = get_obs_api() else {
+            return;
+        };
+        if settings.is_null() {
+            return;
+        }
+        unsafe {
+            if let Ok(default_server) = CString::new(format!("127.0.0.1:{DEFAULT_QUIC_PORT}")) {
+                (api.obs_data_set_default_string)(
+                    settings,
+                    KEY_SERVER.as_ptr(),
+                    default_server.as_ptr(),
+                );
+            }
+            (api.obs_data_set_default_string)(settings, KEY_PASSWORD.as_ptr(), c"zerocast".as_ptr());
+            (api.obs_data_set_default_int)(settings, KEY_MONITOR.as_ptr(), 0);
+            (api.obs_data_set_default_int)(settings, KEY_CODEC.as_ptr(), 0);
+            (api.obs_data_set_default_int)(settings, KEY_FEC.as_ptr(), 1);
+            (api.obs_data_set_default_bool)(settings, KEY_AUDIO.as_ptr(), true);
+            (api.obs_data_set_default_int)(settings, KEY_BITRATE.as_ptr(), 25_000);
+            (api.obs_data_set_default_int)(settings, KEY_FPS.as_ptr(), 60);
+            (api.obs_data_set_default_bool)(settings, KEY_ZERO_COPY.as_ptr(), false);
+        }
+    })) {
+        obs_blog(
+            OBS_LOG_ERROR,
+            &format!("panic in obs_get_defaults: {}", format_panic_payload(payload)),
+        );
     }
 }
 
 unsafe extern "C" fn obs_get_properties(_data: *mut c_void) -> *mut ObsProperties {
-    let Some(api) = get_obs_api() else {
-        return std::ptr::null_mut();
-    };
-    unsafe {
-        let props = (api.obs_properties_create)();
-        let host_list = (api.obs_properties_add_list)(
-            props,
-            KEY_HOST.as_ptr(),
-            c"Host (mDNS or ip:port)".as_ptr(),
-            OBS_COMBO_TYPE_EDITABLE,
-            OBS_COMBO_FORMAT_STRING,
-        );
-        if let Some(browser) = SHARED_BROWSER.read().as_ref() {
-            for host in browser.snapshot() {
-                if let Some(ip) = host.addresses.first() {
-                    let addr = format!("{ip}:{}", host.port);
-                    let label = format!("{} ({addr})", host.host_name);
-                    if let (Ok(c_lbl), Ok(c_val)) = (CString::new(label), CString::new(addr)) {
-                        (api.obs_property_list_add_string)(
-                            host_list,
-                            c_lbl.as_ptr(),
-                            c_val.as_ptr(),
-                        );
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(api) = get_obs_api() else {
+            return std::ptr::null_mut();
+        };
+        unsafe {
+            let props = (api.obs_properties_create)();
+            let server_list = (api.obs_properties_add_list)(
+                props,
+                KEY_SERVER.as_ptr(),
+                c"Server (mDNS or ip:port)".as_ptr(),
+                OBS_COMBO_TYPE_EDITABLE,
+                OBS_COMBO_FORMAT_STRING,
+            );
+            if let Some(browser) = SHARED_BROWSER.read().as_ref() {
+                for srv in browser.snapshot().into_iter().filter(|s| s.screen_sharing) {
+                    if let Some(ip) = srv.addresses.first() {
+                        let addr = format!("{ip}:{}", srv.port);
+                        let label = format!("{} ({addr})", srv.server_name);
+                        if let (Ok(c_lbl), Ok(c_val)) = (CString::new(label), CString::new(addr)) {
+                            (api.obs_property_list_add_string)(
+                                server_list,
+                                c_lbl.as_ptr(),
+                                c_val.as_ptr(),
+                            );
+                        }
                     }
                 }
             }
+
+            (api.obs_properties_add_text)(
+                props,
+                KEY_PASSWORD.as_ptr(),
+                c"Server Password".as_ptr(),
+                OBS_TEXT_PASSWORD,
+            );
+            (api.obs_properties_add_int)(props, KEY_MONITOR.as_ptr(), c"Monitor Index".as_ptr(), 0, 7, 1);
+
+            let codec_list = (api.obs_properties_add_list)(
+                props,
+                KEY_CODEC.as_ptr(),
+                c"Video Codec".as_ptr(),
+                OBS_COMBO_TYPE_LIST,
+                OBS_COMBO_FORMAT_INT,
+            );
+            (api.obs_property_list_add_int)(codec_list, c"H.264 (HW Low Latency)".as_ptr(), 0);
+            (api.obs_property_list_add_int)(codec_list, c"HEVC / H.265".as_ptr(), 1);
+
+            let fec_list = (api.obs_properties_add_list)(
+                props,
+                KEY_FEC.as_ptr(),
+                c"Latency / FEC Preset".as_ptr(),
+                OBS_COMBO_TYPE_LIST,
+                OBS_COMBO_FORMAT_INT,
+            );
+            (api.obs_property_list_add_int)(fec_list, c"Ultra-Low LAN (0 FEC)".as_ptr(), 0);
+            (api.obs_property_list_add_int)(fec_list, c"Balanced (1 FEC)".as_ptr(), 1);
+            (api.obs_property_list_add_int)(fec_list, c"Wi-Fi Resilient (2 FEC)".as_ptr(), 2);
+
+            (api.obs_properties_add_int)(
+                props,
+                KEY_BITRATE.as_ptr(),
+                c"Target Bitrate (kbps)".as_ptr(),
+                2_000,
+                100_000,
+                1_000,
+            );
+            (api.obs_properties_add_int)(props, KEY_FPS.as_ptr(), c"Target FPS".as_ptr(), 30, 144, 15);
+            (api.obs_properties_add_bool)(
+                props,
+                KEY_AUDIO.as_ptr(),
+                c"Capture Server Audio (WASAPI Opus)".as_ptr(),
+            );
+            (api.obs_properties_add_bool)(
+                props,
+                KEY_ZERO_COPY.as_ptr(),
+                c"Zero-Copy GPU Shared Texture (Same Adapter)".as_ptr(),
+            );
+            props
         }
-
-        (api.obs_properties_add_text)(
-            props,
-            KEY_PASSWORD.as_ptr(),
-            c"Host Password".as_ptr(),
-            OBS_TEXT_PASSWORD,
-        );
-        (api.obs_properties_add_int)(props, KEY_MONITOR.as_ptr(), c"Monitor Index".as_ptr(), 0, 7, 1);
-
-        let codec_list = (api.obs_properties_add_list)(
-            props,
-            KEY_CODEC.as_ptr(),
-            c"Video Codec".as_ptr(),
-            OBS_COMBO_TYPE_LIST,
-            OBS_COMBO_FORMAT_INT,
-        );
-        (api.obs_property_list_add_int)(codec_list, c"H.264 (HW Low Latency)".as_ptr(), 0);
-        (api.obs_property_list_add_int)(codec_list, c"HEVC / H.265".as_ptr(), 1);
-
-        let fec_list = (api.obs_properties_add_list)(
-            props,
-            KEY_FEC.as_ptr(),
-            c"Latency / FEC Preset".as_ptr(),
-            OBS_COMBO_TYPE_LIST,
-            OBS_COMBO_FORMAT_INT,
-        );
-        (api.obs_property_list_add_int)(fec_list, c"Ultra-Low LAN (0 FEC)".as_ptr(), 0);
-        (api.obs_property_list_add_int)(fec_list, c"Balanced (1 FEC)".as_ptr(), 1);
-        (api.obs_property_list_add_int)(fec_list, c"Wi-Fi Resilient (2 FEC)".as_ptr(), 2);
-
-        (api.obs_properties_add_int)(
-            props,
-            KEY_BITRATE.as_ptr(),
-            c"Target Bitrate (kbps)".as_ptr(),
-            2_000,
-            100_000,
-            1_000,
-        );
-        (api.obs_properties_add_int)(props, KEY_FPS.as_ptr(), c"Target FPS".as_ptr(), 30, 144, 15);
-        (api.obs_properties_add_bool)(
-            props,
-            KEY_AUDIO.as_ptr(),
-            c"Capture Host Audio (WASAPI Opus)".as_ptr(),
-        );
-        (api.obs_properties_add_bool)(
-            props,
-            KEY_ZERO_COPY.as_ptr(),
-            c"Zero-Copy GPU Shared Texture (Same Adapter)".as_ptr(),
-        );
-        props
+    })) {
+        Ok(props) => props,
+        Err(payload) => {
+            obs_blog(
+                OBS_LOG_ERROR,
+                &format!(
+                    "panic in obs_get_properties: {}",
+                    format_panic_payload(payload)
+                ),
+            );
+            std::ptr::null_mut()
+        }
     }
 }
 

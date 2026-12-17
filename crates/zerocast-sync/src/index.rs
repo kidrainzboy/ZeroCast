@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -56,7 +56,82 @@ impl SyncIndex {
                 synced_base_root BLOB,
                 PRIMARY KEY (folder_id, rel_path)
             );
+            CREATE TABLE IF NOT EXISTS peer_baselines (
+                folder_id TEXT NOT NULL,
+                peer_key TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                synced_base_root BLOB NOT NULL,
+                PRIMARY KEY (folder_id, peer_key, rel_path)
+            );
             ",
+        )?;
+        Ok(())
+    }
+
+    pub fn list_peer_baselines(
+        &self,
+        folder_id: &str,
+        peer_key: &str,
+    ) -> Result<HashMap<String, [u8; 32]>, SyncError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, synced_base_root FROM peer_baselines WHERE folder_id = ?1 AND peer_key = ?2",
+        )?;
+        let rows = stmt.query_map(params![folder_id, peer_key], |r| {
+            let rel_path: String = r.get(0)?;
+            let vec: Vec<u8> = r.get(1)?;
+            Ok((rel_path, vec))
+        })?;
+        let mut out = HashMap::new();
+        for item in rows {
+            let (rel_path, vec) = item?;
+            if vec.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&vec);
+                out.insert(rel_path, arr);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_peer_baseline(
+        &self,
+        folder_id: &str,
+        peer_key: &str,
+        rel_path: &str,
+        root: [u8; 32],
+    ) -> Result<(), SyncError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO peer_baselines (folder_id, peer_key, rel_path, synced_base_root)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(folder_id, peer_key, rel_path) DO UPDATE SET
+               synced_base_root = excluded.synced_base_root",
+            params![folder_id, peer_key, rel_path, root.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_peer_baseline(
+        &self,
+        folder_id: &str,
+        peer_key: &str,
+        rel_path: &str,
+    ) -> Result<(), SyncError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM peer_baselines WHERE folder_id = ?1 AND peer_key = ?2 AND rel_path = ?3",
+            params![folder_id, peer_key, rel_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) -> Result<(), SyncError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM files WHERE folder_id = ?1", params![folder_id])?;
+        conn.execute(
+            "DELETE FROM peer_baselines WHERE folder_id = ?1",
+            params![folder_id],
         )?;
         Ok(())
     }

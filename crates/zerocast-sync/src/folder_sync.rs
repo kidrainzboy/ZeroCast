@@ -194,6 +194,17 @@ impl FolderSyncEngine {
         conn: &quinn::Connection,
         governor: &Arc<BandwidthGovernor>,
     ) -> Result<SyncStats, SyncError> {
+        self.sync_as_initiator_for_peer(conn, "default", governor)
+            .await
+    }
+
+    /// Initiates a full folder sync reconciliation session over QUIC against a specific `peer_key`.
+    pub async fn sync_as_initiator_for_peer(
+        &self,
+        conn: &quinn::Connection,
+        peer_key: &str,
+        governor: &Arc<BandwidthGovernor>,
+    ) -> Result<SyncStats, SyncError> {
         let local_entries = self.scan_local()?;
         let (mut send, mut recv) = conn
             .open_bi()
@@ -216,6 +227,9 @@ impl FolderSyncEngine {
 
         let remote_entries = match recv_sync_frame::<SyncMessage>(&mut recv).await? {
             SyncMessage::IndexSnapshot { entries, .. } => entries,
+            SyncMessage::Error { reason, .. } => {
+                return Err(SyncError::TransferFailed(reason));
+            }
             other => {
                 return Err(SyncError::TransferFailed(format!(
                     "expected IndexSnapshot, got {other:?}"
@@ -235,13 +249,20 @@ impl FolderSyncEngine {
 
         let can_receive = self.config.mode != SyncMode::SendOnly;
         let (mut stats, converged) = self
-            .apply_remote_snapshot(&mut send, &mut recv, &remote_entries, can_receive, governor)
+            .apply_remote_snapshot(
+                &mut send,
+                &mut recv,
+                &remote_entries,
+                peer_key,
+                can_receive,
+                governor,
+            )
             .await?;
 
         send_sync_frame(&mut send, &SyncMessage::ApplyComplete { converged }, governor).await?;
         let (uploaded, peer_converged) =
             self.serve_chunk_requests(&mut send, &mut recv, governor).await?;
-        self.apply_peer_converged(peer_converged);
+        self.apply_peer_converged(peer_key, peer_converged);
         stats.uploaded_files = uploaded;
         let _ = send.finish();
 
@@ -254,6 +275,27 @@ impl FolderSyncEngine {
         send: &mut quinn::SendStream,
         recv: &mut quinn::RecvStream,
         remote_peer_name: &str,
+        initiator_mode: SyncMode,
+        governor: &Arc<BandwidthGovernor>,
+    ) -> Result<SyncStats, SyncError> {
+        self.handle_sync_responder_for_peer(
+            send,
+            recv,
+            remote_peer_name,
+            remote_peer_name,
+            initiator_mode,
+            governor,
+        )
+        .await
+    }
+
+    /// Handles an incoming folder sync session opened by a peer with an explicit `peer_key`.
+    pub async fn handle_sync_responder_for_peer(
+        &self,
+        send: &mut quinn::SendStream,
+        recv: &mut quinn::RecvStream,
+        remote_peer_name: &str,
+        peer_key: &str,
         initiator_mode: SyncMode,
         governor: &Arc<BandwidthGovernor>,
     ) -> Result<SyncStats, SyncError> {
@@ -270,6 +312,9 @@ impl FolderSyncEngine {
 
         let remote_entries = match recv_sync_frame::<SyncMessage>(recv).await? {
             SyncMessage::IndexSnapshot { entries, .. } => entries,
+            SyncMessage::Error { reason, .. } => {
+                return Err(SyncError::TransferFailed(reason));
+            }
             other => {
                 return Err(SyncError::TransferFailed(format!(
                     "expected IndexSnapshot, got {other:?}"
@@ -296,26 +341,31 @@ impl FolderSyncEngine {
                 send,
                 recv,
                 &remote_entries,
+                peer_key,
                 responder_can_receive,
                 governor,
             )
             .await?;
-        self.apply_peer_converged(peer_converged);
+        self.apply_peer_converged(peer_key, peer_converged);
         stats.uploaded_files = uploaded;
         send_sync_frame(send, &SyncMessage::ApplyComplete { converged }, governor).await?;
         Ok(stats)
     }
 
-    fn apply_peer_converged(&self, converged: Vec<(String, [u8; 32])>) {
+    fn apply_peer_converged(&self, peer_key: &str, converged: Vec<(String, [u8; 32])>) {
         for (rel_path, root) in converged {
             if let Ok(Some(cur)) = self.index.get_file(&self.config.folder_id, &rel_path)
                 && !cur.manifest.deleted
                 && cur.manifest.blake3_root == root
-                && cur.synced_base_root != Some(root)
             {
                 let _ = self
                     .index
-                    .upsert_file(&self.config.folder_id, &cur.manifest, Some(root));
+                    .set_peer_baseline(&self.config.folder_id, peer_key, &rel_path, root);
+                if cur.synced_base_root != Some(root) {
+                    let _ =
+                        self.index
+                            .upsert_file(&self.config.folder_id, &cur.manifest, Some(root));
+                }
             }
         }
     }
@@ -373,6 +423,7 @@ impl FolderSyncEngine {
         send: &mut quinn::SendStream,
         recv: &mut quinn::RecvStream,
         remote_entries: &[FileManifest],
+        peer_key: &str,
         can_receive: bool,
         governor: &Arc<BandwidthGovernor>,
     ) -> Result<(SyncStats, Vec<(String, [u8; 32])>), SyncError> {
@@ -387,16 +438,25 @@ impl FolderSyncEngine {
             .into_iter()
             .map(|e| (e.manifest.rel_path.clone(), e))
             .collect();
+        let peer_baselines = self
+            .index
+            .list_peer_baselines(&self.config.folder_id, peer_key)?;
 
         for remote in remote_entries {
             let local_opt = local_map.get(&remote.rel_path);
+            let peer_base = peer_baselines.get(&remote.rel_path).copied().or_else(|| {
+                if peer_key == "default" {
+                    local_opt.and_then(|l| l.synced_base_root)
+                } else {
+                    None
+                }
+            });
 
             if remote.deleted {
                 if let Some(local) = local_opt
                     && !local.manifest.deleted
                 {
-                    let local_dirty =
-                        local.synced_base_root != Some(local.manifest.blake3_root);
+                    let local_dirty = peer_base != Some(local.manifest.blake3_root);
                     if !local_dirty {
                         let abs = resolve_rel_path(&self.config.root_dir, &remote.rel_path)?;
                         self.in_flight.mark(&abs);
@@ -406,6 +466,11 @@ impl FolderSyncEngine {
                         self.in_flight.unmark(&abs);
                         self.index
                             .upsert_file(&self.config.folder_id, remote, None)?;
+                        let _ = self.index.clear_peer_baseline(
+                            &self.config.folder_id,
+                            peer_key,
+                            &remote.rel_path,
+                        );
                         stats.deleted_files += 1;
                     }
                 }
@@ -416,6 +481,14 @@ impl FolderSyncEngine {
                 && !local.manifest.deleted
                 && local.manifest.blake3_root == remote.blake3_root
             {
+                if peer_base != Some(remote.blake3_root) {
+                    self.index.set_peer_baseline(
+                        &self.config.folder_id,
+                        peer_key,
+                        &remote.rel_path,
+                        remote.blake3_root,
+                    )?;
+                }
                 if local.synced_base_root != Some(remote.blake3_root) {
                     self.index.upsert_file(
                         &self.config.folder_id,
@@ -428,11 +501,11 @@ impl FolderSyncEngine {
 
             let (local_dirty, remote_dirty) = if let Some(local) = local_opt {
                 let ld = if local.manifest.deleted {
-                    local.synced_base_root.is_some()
+                    peer_base.is_some()
                 } else {
-                    local.synced_base_root != Some(local.manifest.blake3_root)
+                    peer_base != Some(local.manifest.blake3_root)
                 };
-                let rd = local.synced_base_root != Some(remote.blake3_root);
+                let rd = peer_base != Some(remote.blake3_root);
                 (ld, rd)
             } else {
                 (false, true)
@@ -465,7 +538,14 @@ impl FolderSyncEngine {
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let tmp_path = target_path.with_extension("zerocast.tmp");
+            let tmp_name = format!(
+                "{}.zerocast.tmp",
+                target_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+            );
+            let tmp_path = target_path.with_file_name(tmp_name);
             self.in_flight.mark(&target_path);
             self.in_flight.mark(&tmp_path);
 
@@ -555,6 +635,12 @@ impl FolderSyncEngine {
                         &local.manifest,
                         Some(local.manifest.blake3_root),
                     )?;
+                    self.index.set_peer_baseline(
+                        &self.config.folder_id,
+                        peer_key,
+                        &remote.rel_path,
+                        local.manifest.blake3_root,
+                    )?;
                 }
             } else {
                 let updated = hash_file_chunks(&target_path, &remote.rel_path, remote.revision)?;
@@ -562,6 +648,12 @@ impl FolderSyncEngine {
                     &self.config.folder_id,
                     &updated,
                     Some(remote.blake3_root),
+                )?;
+                self.index.set_peer_baseline(
+                    &self.config.folder_id,
+                    peer_key,
+                    &remote.rel_path,
+                    remote.blake3_root,
                 )?;
                 converged.push((remote.rel_path.clone(), remote.blake3_root));
                 stats.downloaded_files += 1;

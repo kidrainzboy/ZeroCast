@@ -17,7 +17,7 @@ use windows::Win32::Graphics::{
 };
 use windows_core::Interface;
 
-use crate::{D3D11Context, MediaError, enumerate_monitors};
+use crate::{D3D11Context, MediaError, enumerate_monitors, monitor_physical_dimensions};
 
 /// Outcome of polling DXGI Desktop Duplication for the next desktop frame.
 pub enum CaptureOutcome {
@@ -101,10 +101,9 @@ impl DxgiCapturer {
 
     /// Returns `true` if the monitor's current desktop dimensions differ from this capturer's mode.
     pub fn dimensions_changed(&self, monitor_index: u32) -> bool {
-        if let Ok(monitors) = crate::enumerate_monitors()
-            && let Some(mon) = monitors.into_iter().find(|m| m.index == monitor_index)
-        {
-            return mon.width != self.width || mon.height != self.height;
+        if let Some((pw, ph)) = monitor_physical_dimensions(monitor_index) {
+            return (pw & !1).max(2) != (self.width & !1).max(2)
+                || (ph & !1).max(2) != (self.height & !1).max(2);
         }
         false
     }
@@ -218,7 +217,7 @@ fn create_staging_gpu_tex(
 
 /// Fallback Win32 GDI BitBlt desktop capturer for static screens, Optimus conflicts, or UAC/RDP.
 pub struct GdiDesktopCapturer {
-    ctx: D3D11Context,
+    ctx: Option<D3D11Context>,
     origin_x: i32,
     origin_y: i32,
     width: u32,
@@ -227,7 +226,7 @@ pub struct GdiDesktopCapturer {
     bitmap: HBITMAP,
     prev_obj: HGDIOBJ,
     bits_ptr: *const u8,
-    gpu_tex: ID3D11Texture2D,
+    gpu_tex: Option<ID3D11Texture2D>,
     epoch: Instant,
 }
 
@@ -235,6 +234,15 @@ unsafe impl Send for GdiDesktopCapturer {}
 
 impl GdiDesktopCapturer {
     pub fn open(ctx: D3D11Context, monitor_index: u32) -> Result<Self, MediaError> {
+        Self::open_internal(Some(ctx), monitor_index)
+    }
+
+    /// Opens a pure-CPU GDI BitBlt capturer without creating a D3D11 texture.
+    pub fn open_cpu_only(monitor_index: u32) -> Result<Self, MediaError> {
+        Self::open_internal(None, monitor_index)
+    }
+
+    fn open_internal(ctx: Option<D3D11Context>, monitor_index: u32) -> Result<Self, MediaError> {
         let monitors = enumerate_monitors()?;
         let mon = monitors
             .into_iter()
@@ -282,14 +290,17 @@ impl GdiDesktopCapturer {
             }
             let prev_obj = SelectObject(mem_dc, bitmap);
 
-            let gpu_tex = create_staging_gpu_tex(
-                &ctx.device,
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            )?;
+            let gpu_tex = match &ctx {
+                Some(c) => Some(create_staging_gpu_tex(
+                    &c.device,
+                    width,
+                    height,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                )?),
+                None => None,
+            };
 
-            debug!(monitor_index, width, height, "GDI BitBlt desktop capturer opened");
+            debug!(monitor_index, width, height, gpu = ctx.is_some(), "GDI BitBlt desktop capturer opened");
             Ok(Self {
                 ctx,
                 origin_x: mon.origin_x,
@@ -314,7 +325,8 @@ impl GdiDesktopCapturer {
         self.height
     }
 
-    pub fn capture_frame(&mut self) -> Result<(ID3D11Texture2D, u32, u32, u64), MediaError> {
+    /// Captures a desktop frame into the CPU-accessible BGRA DIB buffer.
+    pub fn capture_bgra_cpu(&mut self) -> Result<(&[u8], u32, u32, u64), MediaError> {
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
@@ -333,9 +345,25 @@ impl GdiDesktopCapturer {
             );
             let _ = ReleaseDC(None, screen_dc);
             blt?;
+            let byte_len = (self.width as usize) * (self.height as usize) * 4;
+            let slice = std::slice::from_raw_parts(self.bits_ptr, byte_len);
+            Ok((
+                slice,
+                self.width,
+                self.height,
+                self.epoch.elapsed().as_micros() as u64,
+            ))
+        }
+    }
 
-            self.ctx.context.UpdateSubresource(
-                &self.gpu_tex,
+    pub fn capture_frame(&mut self) -> Result<(ID3D11Texture2D, u32, u32, u64), MediaError> {
+        self.capture_bgra_cpu()?;
+        let (Some(ctx), Some(gpu_tex)) = (&self.ctx, &self.gpu_tex) else {
+            return Err(MediaError::Win32("GdiDesktopCapturer opened in CPU-only mode".into()));
+        };
+        unsafe {
+            ctx.context.UpdateSubresource(
+                gpu_tex,
                 0,
                 None,
                 self.bits_ptr.cast(),
@@ -343,7 +371,7 @@ impl GdiDesktopCapturer {
                 0,
             );
             Ok((
-                self.gpu_tex.clone(),
+                gpu_tex.clone(),
                 self.width,
                 self.height,
                 self.epoch.elapsed().as_micros() as u64,

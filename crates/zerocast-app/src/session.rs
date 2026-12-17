@@ -21,13 +21,13 @@ use zerocast_media::{
     WasapiAudioPlayer,
 };
 use zerocast_net::{
-    BandwidthGovernor, DiscoveredHost, HostIdentity, MdnsBrowser, QuicClient, TofuStore,
+    BandwidthGovernor, DiscoveredServer, MdnsBrowser, QuicClient, ServerIdentity, TofuStore,
     UdpSessionState, UdpTransport, recv_control_frame, send_control_frame, send_ipc_request,
 };
 use zerocast_protocol::{
-    AudioOpusHeader, ClientRole, ControlMessage, FeedbackPayload, IPC_PIPE_NAME, InputEventPayload,
-    IpcRequest, IpcResponse, MonitorInfo, StreamConfig, SyncFolderSummary, UdpPacketType,
-    VideoChunkHeader, VideoCodec, VideoReassembler,
+    AudioOpusHeader, ClientRole, ControlMessage, DaemonTransferSummary, FeedbackPayload,
+    IPC_PIPE_NAME, InputEventPayload, IpcRequest, IpcResponse, MonitorInfo, StreamConfig,
+    SyncFolderSummary, UdpPacketType, VideoChunkHeader, VideoCodec, VideoReassembler,
 };
 use zerocast_sync::send_file_resumable;
 
@@ -52,12 +52,12 @@ pub enum ConnectionState {
     Disconnected,
     Connecting,
     Reconnecting {
-        host_name: String,
+        server_name: String,
         attempt: u32,
         last_error: String,
     },
     Connected {
-        host_name: String,
+        server_name: String,
     },
     Error(String),
 }
@@ -66,8 +66,13 @@ pub enum ConnectionState {
 pub struct DaemonStatusInfo {
     pub queried: bool,
     pub online: bool,
-    pub host_name: String,
+    pub server_name: String,
     pub quic_port: u16,
+    #[allow(dead_code)]
+    pub udp_port: u16,
+    pub screen_sharing_enabled: bool,
+    pub file_sync_enabled: bool,
+    pub recv_dir: String,
     pub active_streams: u32,
     pub qos_limit_bps: Option<u64>,
     pub sync_folders: usize,
@@ -85,6 +90,8 @@ pub struct SessionMetrics {
     pub monitors: Vec<MonitorInfo>,
     pub active_monitor: u32,
     pub video_packets_rx: u64,
+    pub reassembled_frames: u64,
+    pub loss_evictions: u64,
     pub video_frames_rx: u64,
     pub last_video_error: Option<String>,
 }
@@ -102,7 +109,7 @@ pub struct TransferStatus {
 #[derive(Debug, Clone)]
 pub struct ConnectRequest {
     pub addr: SocketAddr,
-    pub host_key: String,
+    pub server_key: String,
     pub password: String,
     pub config: StreamConfig,
     pub auto_reconnect: bool,
@@ -120,7 +127,7 @@ enum RemoteSessionCmd {
 pub struct RemoteSessionHandle {
     pub id: SessionId,
     pub addr: SocketAddr,
-    pub _host_key: String,
+    pub _server_key: String,
     pub display_name: RwLock<String>,
     pub state: Arc<RwLock<ConnectionState>>,
     pub metrics: Arc<RwLock<SessionMetrics>>,
@@ -168,12 +175,23 @@ enum SupervisorCmd {
     StopAllSessions,
     RefreshIpc,
     SendIpc(IpcRequest),
-    StartLocalHost {
-        password: String,
+    SendIpcEnsuringSync {
+        req: IpcRequest,
+        screen_password: String,
+        sync_password: String,
         quic_port: u16,
         udp_port: u16,
+        recv_dir: String,
     },
-    StopLocalHost,
+    ApplyCapabilities {
+        screen_sharing: bool,
+        file_sync: bool,
+        screen_password: String,
+        sync_password: String,
+        quic_port: u16,
+        udp_port: u16,
+        recv_dir: String,
+    },
 }
 
 /// Shared handle between the Hub/Remote windows and the background Tokio network/media runtime.
@@ -181,9 +199,10 @@ pub struct SessionBridge {
     cmd_tx: mpsc::UnboundedSender<SupervisorCmd>,
     next_session_id: AtomicU64,
     pub sessions: Arc<RwLock<HashMap<SessionId, Arc<RemoteSessionHandle>>>>,
-    pub discovered: Arc<RwLock<Vec<DiscoveredHost>>>,
+    pub discovered: Arc<RwLock<Vec<DiscoveredServer>>>,
     pub daemon_info: Arc<RwLock<DaemonStatusInfo>>,
     pub sync_folders: Arc<RwLock<Vec<SyncFolderSummary>>>,
+    pub daemon_transfers: Arc<RwLock<Vec<DaemonTransferSummary>>>,
     pub stop_flag: Arc<AtomicBool>,
 }
 
@@ -194,11 +213,13 @@ impl SessionBridge {
         let discovered = Arc::new(RwLock::new(Vec::new()));
         let daemon_info = Arc::new(RwLock::new(DaemonStatusInfo::default()));
         let sync_folders = Arc::new(RwLock::new(Vec::new()));
+        let daemon_transfers = Arc::new(RwLock::new(Vec::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let disc_bg = discovered.clone();
         let status_bg = daemon_info.clone();
         let folders_bg = sync_folders.clone();
+        let transfers_bg = daemon_transfers.clone();
         let stop_bg = stop_flag.clone();
 
         std::thread::Builder::new()
@@ -209,7 +230,14 @@ impl SessionBridge {
                     .build()
                     .expect("tokio runtime");
                 rt.block_on(run_session_supervisor(
-                    d3d11_ctx, proxy, cmd_rx, disc_bg, status_bg, folders_bg, stop_bg,
+                    d3d11_ctx,
+                    proxy,
+                    cmd_rx,
+                    disc_bg,
+                    status_bg,
+                    folders_bg,
+                    transfers_bg,
+                    stop_bg,
                 ));
             })
             .expect("spawn session thread");
@@ -221,6 +249,7 @@ impl SessionBridge {
             discovered,
             daemon_info,
             sync_folders,
+            daemon_transfers,
             stop_flag,
         };
         bridge.refresh_ipc();
@@ -237,7 +266,7 @@ impl SessionBridge {
         let handle = Arc::new(RemoteSessionHandle {
             id,
             addr: req.addr,
-            _host_key: req.host_key.clone(),
+            _server_key: req.server_key.clone(),
             display_name: RwLock::new(display_name),
             state: Arc::new(RwLock::new(ConnectionState::Connecting)),
             metrics: Arc::new(RwLock::new(SessionMetrics::default())),
@@ -294,16 +323,45 @@ impl SessionBridge {
         let _ = self.cmd_tx.send(SupervisorCmd::SendIpc(req));
     }
 
-    pub fn start_local_host(&self, password: String, quic_port: u16, udp_port: u16) {
-        let _ = self.cmd_tx.send(SupervisorCmd::StartLocalHost {
-            password,
+    pub fn send_ipc_ensuring_sync(
+        &self,
+        req: IpcRequest,
+        screen_password: String,
+        sync_password: String,
+        quic_port: u16,
+        udp_port: u16,
+        recv_dir: String,
+    ) {
+        let _ = self.cmd_tx.send(SupervisorCmd::SendIpcEnsuringSync {
+            req,
+            screen_password,
+            sync_password,
             quic_port,
             udp_port,
+            recv_dir,
         });
     }
 
-    pub fn stop_local_host(&self) {
-        let _ = self.cmd_tx.send(SupervisorCmd::StopLocalHost);
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_capabilities(
+        &self,
+        screen_sharing: bool,
+        file_sync: bool,
+        screen_password: String,
+        sync_password: String,
+        quic_port: u16,
+        udp_port: u16,
+        recv_dir: String,
+    ) {
+        let _ = self.cmd_tx.send(SupervisorCmd::ApplyCapabilities {
+            screen_sharing,
+            file_sync,
+            screen_password,
+            sync_password,
+            quic_port,
+            udp_port,
+            recv_dir,
+        });
     }
 
     pub fn shutdown(&self) {
@@ -321,6 +379,7 @@ impl SessionBridge {
             discovered: Arc::new(RwLock::new(Vec::new())),
             daemon_info: Arc::new(RwLock::new(DaemonStatusInfo::default())),
             sync_folders: Arc::new(RwLock::new(Vec::new())),
+            daemon_transfers: Arc::new(RwLock::new(Vec::new())),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -337,7 +396,7 @@ impl SessionBridge {
         let handle = Arc::new(RemoteSessionHandle {
             id,
             addr,
-            _host_key: addr.to_string(),
+            _server_key: addr.to_string(),
             display_name: RwLock::new(display_name.to_string()),
             state: Arc::new(RwLock::new(state)),
             metrics: Arc::new(RwLock::new(SessionMetrics::default())),
@@ -473,15 +532,69 @@ pub fn install_obs_plugin_from_app() -> Result<PathBuf, String> {
     }
 }
 
+pub fn open_in_explorer(path: &Path) {
+    let target = if path.is_file() {
+        path.parent().unwrap_or(path)
+    } else {
+        let _ = std::fs::create_dir_all(path);
+        path
+    };
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+fn spawn_daemon_process(
+    screen_password: &str,
+    sync_password: &str,
+    quic_port: u16,
+    udp_port: u16,
+    recv_dir: &str,
+    screen_sharing: bool,
+    file_sync: bool,
+) -> Result<Child, String> {
+    let exe = find_sibling_daemon_exe()
+        .ok_or_else(|| "zerocast-daemon.exe not found next to zerocast.exe".to_string())?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "server",
+        "--bind",
+        &format!("0.0.0.0:{quic_port}"),
+        "--udp-port",
+        &udp_port.to_string(),
+        "--password",
+        screen_password,
+        "--sync-password",
+        sync_password,
+        "--screen-sharing",
+        if screen_sharing { "true" } else { "false" },
+        "--file-sync",
+        if file_sync { "true" } else { "false" },
+    ]);
+    let trimmed_recv = recv_dir.trim();
+    if !trimmed_recv.is_empty() {
+        cmd.args(["--recv-dir", trimmed_recv]);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|err| format!("Failed to start zerocast-daemon: {err}"))
+}
+
 async fn query_ipc_into(
     daemon_info: &Arc<RwLock<DaemonStatusInfo>>,
     sync_folders: &Arc<RwLock<Vec<SyncFolderSummary>>>,
+    daemon_transfers: &Arc<RwLock<Vec<DaemonTransferSummary>>>,
     proxy: &EventLoopProxy<AppWakeup>,
 ) {
     match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus).await {
         Ok(IpcResponse::Status {
-            host_name,
+            server_name,
             quic_port,
+            udp_port,
+            screen_sharing_enabled,
+            file_sync_enabled,
+            recv_dir,
             active_streams,
             qos_limit_bps,
             sync_folders: folder_count,
@@ -489,8 +602,12 @@ async fn query_ipc_into(
             *daemon_info.write() = DaemonStatusInfo {
                 queried: true,
                 online: true,
-                host_name,
+                server_name,
                 quic_port,
+                udp_port,
+                screen_sharing_enabled,
+                file_sync_enabled,
+                recv_dir,
                 active_streams,
                 qos_limit_bps,
                 sync_folders: folder_count,
@@ -501,6 +618,8 @@ async fn query_ipc_into(
             let mut d = daemon_info.write();
             d.queried = true;
             d.online = false;
+            d.screen_sharing_enabled = false;
+            d.file_sync_enabled = false;
             d.last_error = Some(message);
         }
         Ok(_) => {}
@@ -508,29 +627,40 @@ async fn query_ipc_into(
             let mut d = daemon_info.write();
             d.queried = true;
             d.online = false;
+            d.screen_sharing_enabled = false;
+            d.file_sync_enabled = false;
             d.active_streams = 0;
             d.qos_limit_bps = None;
             d.sync_folders = 0;
             d.last_error = Some(err.to_string());
         }
     }
-    if let Ok(IpcResponse::SyncFolders(list)) =
-        send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ListSyncFolders).await
-    {
-        *sync_folders.write() = list;
-    } else if !daemon_info.read().online {
+    if daemon_info.read().online {
+        if let Ok(IpcResponse::SyncFolders(list)) =
+            send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ListSyncFolders).await
+        {
+            *sync_folders.write() = list;
+        }
+        if let Ok(IpcResponse::Transfers(list)) =
+            send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ListTransfers).await
+        {
+            *daemon_transfers.write() = list;
+        }
+    } else {
         sync_folders.write().clear();
     }
     let _ = proxy.send_event(AppWakeup::HubStateChanged);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session_supervisor(
     d3d11_ctx: D3D11Context,
     proxy: EventLoopProxy<AppWakeup>,
     mut cmd_rx: mpsc::UnboundedReceiver<SupervisorCmd>,
-    discovered: Arc<RwLock<Vec<DiscoveredHost>>>,
+    discovered: Arc<RwLock<Vec<DiscoveredServer>>>,
     daemon_info: Arc<RwLock<DaemonStatusInfo>>,
     sync_folders: Arc<RwLock<Vec<SyncFolderSummary>>>,
+    daemon_transfers: Arc<RwLock<Vec<DaemonTransferSummary>>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let browser = MdnsBrowser::start().ok();
@@ -549,119 +679,244 @@ async fn run_session_supervisor(
     let governor = Arc::new(BandwidthGovernor::default());
     let mut active_tasks: HashMap<SessionId, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut owned_daemon_child: Option<Child> = None;
+    let mut ipc_tick = tokio::time::interval(Duration::from_secs(2));
+    ipc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !stop_flag.load(Ordering::Acquire) {
-        let Some(cmd) = cmd_rx.recv().await else {
-            break;
-        };
-        match cmd {
-            SupervisorCmd::StartSession {
-                id,
-                req,
-                handle,
-                cmd_rx: mut sess_rx,
-            } => {
-                if let Some(prev) = active_tasks.remove(&id) {
-                    prev.abort();
+        tokio::select! {
+            _ = ipc_tick.tick() => {
+                if daemon_info.read().online {
+                    let d_w = daemon_info.clone();
+                    let fl_w = sync_folders.clone();
+                    let tr_w = daemon_transfers.clone();
+                    let p = proxy.clone();
+                    tokio::spawn(async move {
+                        query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                    });
                 }
-                let ctx = d3d11_ctx.clone();
-                let proxy_c = proxy.clone();
-                let gov_c = governor.clone();
-                let task = tokio::spawn(async move {
-                    run_session_worker(ctx, id, req, handle, &mut sess_rx, proxy_c, gov_c).await;
-                });
-                active_tasks.insert(id, task);
             }
-            SupervisorCmd::StopSession(id) => {
-                if let Some(task) = active_tasks.remove(&id) {
-                    task.abort();
-                }
-                let _ = proxy.send_event(AppWakeup::HubStateChanged);
-            }
-            SupervisorCmd::StopAllSessions => {
-                for (_, task) in active_tasks.drain() {
-                    task.abort();
-                }
-                let _ = proxy.send_event(AppWakeup::HubStateChanged);
-            }
-            SupervisorCmd::RefreshIpc => {
-                let d_w = daemon_info.clone();
-                let fl_w = sync_folders.clone();
-                let p = proxy.clone();
-                tokio::spawn(async move {
-                    query_ipc_into(&d_w, &fl_w, &p).await;
-                });
-            }
-            SupervisorCmd::SendIpc(req) => {
-                let d_w = daemon_info.clone();
-                let fl_w = sync_folders.clone();
-                let p = proxy.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = send_ipc_request(IPC_PIPE_NAME, &req).await {
-                        d_w.write().last_error = Some(err.to_string());
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                match cmd {
+                    SupervisorCmd::StartSession {
+                        id,
+                        req,
+                        handle,
+                        cmd_rx: mut sess_rx,
+                    } => {
+                        if let Some(prev) = active_tasks.remove(&id) {
+                            prev.abort();
+                        }
+                        let ctx = d3d11_ctx.clone();
+                        let proxy_c = proxy.clone();
+                        let gov_c = governor.clone();
+                        let task = tokio::spawn(async move {
+                            run_session_worker(ctx, id, req, handle, &mut sess_rx, proxy_c, gov_c).await;
+                        });
+                        active_tasks.insert(id, task);
                     }
-                    query_ipc_into(&d_w, &fl_w, &p).await;
-                });
-            }
-            SupervisorCmd::StartLocalHost {
-                password,
-                quic_port,
-                udp_port,
-            } => {
-                if let Some(mut child) = owned_daemon_child.take()
-                    && child.try_wait().ok().flatten().is_none()
-                {
-                    owned_daemon_child = Some(child);
-                }
-                if owned_daemon_child.is_none() {
-                    if let Some(exe) = find_sibling_daemon_exe() {
-                        let res = std::process::Command::new(exe)
-                            .args([
-                                "host",
-                                "--bind",
-                                &format!("0.0.0.0:{quic_port}"),
-                                "--udp-port",
-                                &udp_port.to_string(),
-                                "--password",
-                                &password,
-                            ])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .spawn();
-                        match res {
-                            Ok(child) => owned_daemon_child = Some(child),
-                            Err(err) => {
-                                daemon_info.write().last_error =
-                                    Some(format!("Failed to start zerocast-daemon: {err}"));
+                    SupervisorCmd::StopSession(id) => {
+                        if let Some(task) = active_tasks.remove(&id) {
+                            task.abort();
+                        }
+                        let _ = proxy.send_event(AppWakeup::HubStateChanged);
+                    }
+                    SupervisorCmd::StopAllSessions => {
+                        for (_, task) in active_tasks.drain() {
+                            task.abort();
+                        }
+                        let _ = proxy.send_event(AppWakeup::HubStateChanged);
+                    }
+                    SupervisorCmd::RefreshIpc => {
+                        let d_w = daemon_info.clone();
+                        let fl_w = sync_folders.clone();
+                        let tr_w = daemon_transfers.clone();
+                        let p = proxy.clone();
+                        tokio::spawn(async move {
+                            query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                        });
+                    }
+                    SupervisorCmd::SendIpc(req) => {
+                        let d_w = daemon_info.clone();
+                        let fl_w = sync_folders.clone();
+                        let tr_w = daemon_transfers.clone();
+                        let p = proxy.clone();
+                        tokio::spawn(async move {
+                            match send_ipc_request(IPC_PIPE_NAME, &req).await {
+                                Ok(IpcResponse::Error { message }) => {
+                                    d_w.write().last_error = Some(message);
+                                }
+                                Err(err) => {
+                                    d_w.write().last_error = Some(err.to_string());
+                                }
+                                _ => {}
+                            }
+                            query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                        });
+                    }
+                    SupervisorCmd::SendIpcEnsuringSync {
+                        req,
+                        screen_password,
+                        sync_password,
+                        quic_port,
+                        udp_port,
+                        recv_dir,
+                    } => {
+                        if let Some(mut child) = owned_daemon_child.take()
+                            && child.try_wait().ok().flatten().is_none()
+                        {
+                            owned_daemon_child = Some(child);
+                        }
+                        let need_spawn = owned_daemon_child.is_none() && !daemon_info.read().online;
+                        if need_spawn {
+                            match spawn_daemon_process(
+                                &screen_password,
+                                &sync_password,
+                                quic_port,
+                                udp_port,
+                                &recv_dir,
+                                false,
+                                true,
+                            ) {
+                                Ok(child) => owned_daemon_child = Some(child),
+                                Err(err) => {
+                                    daemon_info.write().last_error = Some(err);
+                                }
                             }
                         }
-                    } else {
-                        daemon_info.write().last_error =
-                            Some("zerocast-daemon.exe not found next to zerocast.exe".into());
+                        let d_w = daemon_info.clone();
+                        let fl_w = sync_folders.clone();
+                        let tr_w = daemon_transfers.clone();
+                        let p = proxy.clone();
+                        tokio::spawn(async move {
+                            // Wait briefly if daemon was just spawned.
+                            for _ in 0..10 {
+                                if send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
+                                    .await
+                                    .is_ok()
+                                {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                            let _ = send_ipc_request(
+                                IPC_PIPE_NAME,
+                                &IpcRequest::SetPasswords {
+                                    screen_password: Some(screen_password),
+                                    sync_password: Some(sync_password),
+                                },
+                            )
+                            .await;
+                            if let Ok(IpcResponse::Status {
+                                screen_sharing_enabled,
+                                file_sync_enabled,
+                                ..
+                            }) = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus).await
+                                && !file_sync_enabled
+                            {
+                                let _ = send_ipc_request(
+                                    IPC_PIPE_NAME,
+                                    &IpcRequest::SetCapabilities {
+                                        screen_sharing_enabled,
+                                        file_sync_enabled: true,
+                                    },
+                                )
+                                .await;
+                            }
+                            match send_ipc_request(IPC_PIPE_NAME, &req).await {
+                                Ok(IpcResponse::Error { message }) => {
+                                    d_w.write().last_error = Some(message);
+                                }
+                                Err(err) => {
+                                    d_w.write().last_error = Some(err.to_string());
+                                }
+                                _ => {}
+                            }
+                            query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                        });
+                    }
+                    SupervisorCmd::ApplyCapabilities {
+                        screen_sharing,
+                        file_sync,
+                        screen_password,
+                        sync_password,
+                        quic_port,
+                        udp_port,
+                        recv_dir,
+                    } => {
+                        if let Some(mut child) = owned_daemon_child.take()
+                            && child.try_wait().ok().flatten().is_none()
+                        {
+                            owned_daemon_child = Some(child);
+                        }
+                        if !screen_sharing && !file_sync {
+                            let mut child_opt = owned_daemon_child.take();
+                            let d_w = daemon_info.clone();
+                            let fl_w = sync_folders.clone();
+                            let tr_w = daemon_transfers.clone();
+                            let p = proxy.clone();
+                            tokio::spawn(async move {
+                                let _ = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon)
+                                    .await;
+                                if let Some(mut c) = child_opt.take() {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    let _ = c.kill();
+                                    let _ = c.wait();
+                                }
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                            });
+                        } else {
+                            let is_running_locally =
+                                owned_daemon_child.is_some() || daemon_info.read().online;
+                            if !is_running_locally {
+                                match spawn_daemon_process(
+                                    &screen_password,
+                                    &sync_password,
+                                    quic_port,
+                                    udp_port,
+                                    &recv_dir,
+                                    screen_sharing,
+                                    file_sync,
+                                ) {
+                                    Ok(child) => owned_daemon_child = Some(child),
+                                    Err(err) => {
+                                        daemon_info.write().last_error = Some(err);
+                                    }
+                                }
+                            }
+                            let d_w = daemon_info.clone();
+                            let fl_w = sync_folders.clone();
+                            let tr_w = daemon_transfers.clone();
+                            let p = proxy.clone();
+                            tokio::spawn(async move {
+                                if !is_running_locally {
+                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                } else {
+                                    let _ = send_ipc_request(
+                                        IPC_PIPE_NAME,
+                                        &IpcRequest::SetPasswords {
+                                            screen_password: Some(screen_password),
+                                            sync_password: Some(sync_password),
+                                        },
+                                    )
+                                    .await;
+                                    let _ = send_ipc_request(
+                                        IPC_PIPE_NAME,
+                                        &IpcRequest::SetCapabilities {
+                                            screen_sharing_enabled: screen_sharing,
+                                            file_sync_enabled: file_sync,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                            });
+                        }
                     }
                 }
-                let d_w = daemon_info.clone();
-                let fl_w = sync_folders.clone();
-                let p = proxy.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
-                    query_ipc_into(&d_w, &fl_w, &p).await;
-                });
-            }
-            SupervisorCmd::StopLocalHost => {
-                let mut child_opt = owned_daemon_child.take();
-                let d_w = daemon_info.clone();
-                let fl_w = sync_folders.clone();
-                let p = proxy.clone();
-                tokio::spawn(async move {
-                    let _ = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon).await;
-                    if let Some(mut c) = child_opt.take() {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    query_ipc_into(&d_w, &fl_w, &p).await;
-                });
             }
         }
     }
@@ -731,7 +986,7 @@ async fn run_session_worker(
                     attempt = attempt.saturating_add(1);
                     *handle.latest_frame.lock() = None;
                     *handle.state.write() = ConnectionState::Reconnecting {
-                        host_name: handle.display_name.read().clone(),
+                        server_name: handle.display_name.read().clone(),
                         attempt,
                         last_error: err.to_string(),
                     };
@@ -809,13 +1064,13 @@ async fn run_active_session(
     proxy: EventLoopProxy<AppWakeup>,
     governor: Arc<BandwidthGovernor>,
 ) -> anyhow::Result<SessionOutcome> {
-    let config_dir = HostIdentity::default_config_dir()?;
-    let store = TofuStore::open(config_dir.join("known_hosts.json"))?;
+    let config_dir = ServerIdentity::default_config_dir()?;
+    let store = TofuStore::open(config_dir.join("known_servers.json"))?;
 
     let mut client = tokio::select! {
         res = QuicClient::connect_and_authenticate(
             req.addr,
-            &req.host_key,
+            &req.server_key,
             &req.password,
             ClientRole::Control,
             "ZeroCast-Client",
@@ -829,10 +1084,10 @@ async fn run_active_session(
         }
     };
 
-    let host_name = client.session.peer_name.clone();
-    *handle.display_name.write() = host_name.clone();
+    let server_name = client.session.peer_name.clone();
+    *handle.display_name.write() = server_name.clone();
     let token = client.session.session_token;
-    let udp_remote = SocketAddr::new(req.addr.ip(), client.session.host_udp_port);
+    let udp_remote = SocketAddr::new(req.addr.ip(), client.session.server_udp_port);
 
     {
         let mut m = handle.metrics.write();
@@ -844,11 +1099,13 @@ async fn run_active_session(
         m.fps = 0.0;
         m.decode_ms = 0.0;
         m.video_packets_rx = 0;
+        m.reassembled_frames = 0;
+        m.loss_evictions = 0;
         m.video_frames_rx = 0;
         m.last_video_error = None;
     }
     *handle.state.write() = ConnectionState::Connected {
-        host_name: host_name.clone(),
+        server_name: server_name.clone(),
     };
     let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
     let _ = proxy.send_event(AppWakeup::HubStateChanged);
@@ -874,7 +1131,7 @@ async fn run_active_session(
     .await?;
 
     governor.add_active_stream();
-    info!(session_id, %host_name, %udp_remote, "connected and streaming");
+    info!(session_id, %server_name, %udp_remote, "connected and streaming");
 
     let (vid_tx, mut vid_rx) = mpsc::unbounded_channel::<EncodedVideoFrame>();
     let frame_slot = handle.latest_frame.clone();
@@ -905,6 +1162,7 @@ async fn run_active_session(
             let mut fps_frames = 0u32;
             let mut fps_window = Instant::now();
             let mut consecutive_decode_errors = 0u32;
+            let mut logged_first_decoded = false;
 
             while let Some(frame) = vid_rx.blocking_recv() {
                 let t0 = Instant::now();
@@ -916,6 +1174,16 @@ async fn run_active_session(
                             fps_frames += 1;
                             let w = gpu_frame.width;
                             let h = gpu_frame.height;
+                            if !logged_first_decoded {
+                                logged_first_decoded = true;
+                                info!(
+                                    session_id,
+                                    width = w,
+                                    height = h,
+                                    decode_ms,
+                                    "decoded first video frame on client"
+                                );
+                            }
                             received_dec.store(true, Ordering::Release);
                             *frame_slot.lock() = Some(gpu_frame);
                             let _ = proxy_dec.send_event(AppWakeup::SessionFrame(session_id));
@@ -968,6 +1236,10 @@ async fn run_active_session(
 
     let mut reassembler = VideoReassembler::new();
     let mut video_pkt_count = 0u64;
+    let mut reassembled_count = 0u64;
+    let mut loss_eviction_count = 0u64;
+    let mut logged_first_pkt = false;
+    let mut ping_ticks = 0u64;
     let epoch = Instant::now();
     let mut ping_tick = tokio::time::interval(Duration::from_millis(500));
     let mut clip_tick = tokio::time::interval(Duration::from_millis(300));
@@ -1077,6 +1349,16 @@ async fn run_active_session(
                         if payload.len() >= VideoChunkHeader::SIZE {
                             let chunk_res = VideoChunkHeader::decode(&payload[..VideoChunkHeader::SIZE])
                                 .and_then(|chunk_hdr| {
+                                    if !logged_first_pkt {
+                                        logged_first_pkt = true;
+                                        info!(
+                                            session_id,
+                                            frame_id = chunk_hdr.frame_id,
+                                            frag_total = chunk_hdr.frag_total,
+                                            fec_total = chunk_hdr.fec_total,
+                                            "received first encrypted UDP video packet"
+                                        );
+                                    }
                                     let is_parity = hdr.packet_type == UdpPacketType::VideoFecParity;
                                     reassembler.push_chunk(
                                         is_parity,
@@ -1087,6 +1369,18 @@ async fn run_active_session(
                             match chunk_res {
                                 Ok(out) => {
                                     if let Some(last_good) = out.unrecoverable_loss {
+                                        loss_eviction_count = loss_eviction_count.saturating_add(1);
+                                        handle.metrics.write().loss_evictions = loss_eviction_count;
+                                        if loss_eviction_count == 1
+                                            || loss_eviction_count.is_multiple_of(20)
+                                        {
+                                            warn!(
+                                                session_id,
+                                                last_good,
+                                                loss_evictions = loss_eviction_count,
+                                                "unrecoverable UDP video loss; requesting IDR"
+                                            );
+                                        }
                                         let _ = udp
                                             .send_feedback(
                                                 token,
@@ -1097,6 +1391,22 @@ async fn run_active_session(
                                             .await;
                                     }
                                     if let Some(frame) = out.completed {
+                                        reassembled_count = reassembled_count.saturating_add(1);
+                                        if reassembled_count == 1
+                                            || reassembled_count.is_multiple_of(15)
+                                        {
+                                            handle.metrics.write().reassembled_frames =
+                                                reassembled_count;
+                                        }
+                                        if reassembled_count == 1 {
+                                            info!(
+                                                session_id,
+                                                frame_id = frame.frame_id,
+                                                bytes = frame.data.len(),
+                                                is_keyframe = frame.is_keyframe,
+                                                "reassembled first video frame on client"
+                                            );
+                                        }
                                         let _ = vid_tx.send(EncodedVideoFrame {
                                             frame_id: frame.frame_id,
                                             pts_us: frame.pts_us,
@@ -1144,9 +1454,30 @@ async fn run_active_session(
                 }
             }
             _ = ping_tick.tick() => {
+                ping_ticks = ping_ticks.saturating_add(1);
                 let sent_us = epoch.elapsed().as_micros() as u64;
                 let _ = udp.send_feedback(token, &FeedbackPayload::Ping { sent_us }).await;
                 if !received_video_frame.load(Ordering::Acquire) {
+                    {
+                        let mut m = handle.metrics.write();
+                        m.video_packets_rx = video_pkt_count;
+                        m.reassembled_frames = reassembled_count;
+                        m.loss_evictions = loss_eviction_count;
+                    }
+                    let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+                    if ping_ticks.is_multiple_of(6) {
+                        let m = handle.metrics.read().clone();
+                        warn!(
+                            session_id,
+                            rtt_ms = m.rtt_ms,
+                            video_packets_rx = m.video_packets_rx,
+                            reassembled_frames = m.reassembled_frames,
+                            loss_evictions = m.loss_evictions,
+                            video_frames_rx = m.video_frames_rx,
+                            last_video_error = ?m.last_video_error,
+                            "still waiting for first video frame"
+                        );
+                    }
                     let _ = udp.send_feedback(token, &FeedbackPayload::ClientHelloHolePunch).await;
                     let _ = udp.send_feedback(token, &FeedbackPayload::RequestIdr { last_good_frame: 0 }).await;
                     let _ = send_control_frame(&mut client.control_send, &ControlMessage::RequestIdr { last_good_frame: 0 }).await;

@@ -6,7 +6,7 @@ fn main() {
         res.set("ProductName", "ZeroCast");
         res.set(
             "FileDescription",
-            "ZeroCast Background Host Daemon (Media, Input, Sync & Service)",
+            "ZeroCast Background Server Daemon (Media, Input, Sync & Service)",
         );
         res.set("CompanyName", "ZeroCast");
         res.set("LegalCopyright", "Copyright (c) 2026 ZeroCast");

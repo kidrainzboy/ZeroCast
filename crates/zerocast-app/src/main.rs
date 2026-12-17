@@ -311,7 +311,7 @@ impl ZeroCastApp {
         match event {
             WindowEvent::CloseRequested => {
                 if self.tray.is_some() {
-                    // Hide Hub to System Tray so Host/Sync & open remote sessions stay active.
+                    // Hide Hub to System Tray so Server/Sync & open remote sessions stay active.
                     hub.window.set_visible(false);
                     return;
                 }
@@ -322,13 +322,22 @@ impl ZeroCastApp {
                 event_loop.exit();
             }
             WindowEvent::DroppedFile(path) => {
-                self.ui_state.adhoc_file_path = path.display().to_string();
+                if !self.ui_state.adhoc_files.contains(&path) {
+                    self.ui_state.adhoc_files.push(path);
+                }
                 hub.window.request_redraw();
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
                     let _ = hub.renderer.resize(new_size.width, new_size.height);
                 }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let new_size = hub.window.inner_size();
+                if new_size.width > 0 && new_size.height > 0 {
+                    let _ = hub.renderer.resize(new_size.width, new_size.height);
+                }
+                hub.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
                 let Some(bridge) = &self.bridge else {
@@ -357,7 +366,7 @@ impl ZeroCastApp {
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
 
-                let host_online = bridge.daemon_info.read().online;
+                let server_online = bridge.daemon_info.read().online;
                 let render_res = hub.renderer.render_frame(
                     None,
                     0.0,
@@ -397,7 +406,7 @@ impl ZeroCastApp {
                     if let Some(new_lang) = ui_actions.new_language {
                         tray.set_language(new_lang);
                     }
-                    tray.set_host_online(host_online);
+                    tray.set_server_online(server_online);
                 }
 
                 if ui_actions.new_language.is_some() || ui_actions.new_theme_mode.is_some() {
@@ -458,6 +467,13 @@ impl ZeroCastApp {
                     if new_size.width > 0 && new_size.height > 0 {
                         let _ = rw.renderer.resize(new_size.width, new_size.height);
                     }
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    let new_size = rw.window.inner_size();
+                    if new_size.width > 0 && new_size.height > 0 {
+                        let _ = rw.renderer.resize(new_size.width, new_size.height);
+                    }
+                    rw.window.request_redraw();
                 }
                 WindowEvent::ModifiersChanged(new_mods) => {
                     rw.modifiers = new_mods.state();
@@ -681,11 +697,22 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         }
         let window_icon =
             winit::window::Icon::from_rgba(brand::render_app_icon_rgba(64, false), 64, 64).ok();
+        let (init_w, init_h) = if let Some(mon) = event_loop.primary_monitor() {
+            let scale = mon.scale_factor().max(1.0);
+            let mon_w = mon.size().width as f64 / scale;
+            let mon_h = mon.size().height as f64 / scale;
+            (
+                (mon_w - 60.0).clamp(780.0, 1240.0),
+                (mon_h - 90.0).clamp(520.0, 760.0),
+            )
+        } else {
+            (1240.0, 760.0)
+        };
         let attrs = WindowAttributes::default()
             .with_title("ZeroCast")
             .with_window_icon(window_icon.clone())
-            .with_inner_size(LogicalSize::new(1280.0, 780.0))
-            .with_min_inner_size(LogicalSize::new(960.0, 640.0));
+            .with_inner_size(LogicalSize::new(init_w, init_h))
+            .with_min_inner_size(LogicalSize::new(780.0, 520.0));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -703,6 +730,17 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         let shared_d3d = renderer.ctx.clone();
         let painter = EguiD3D11Painter::new(&shared_d3d.device).expect("init egui D3D11 painter");
         let bridge = SessionBridge::start(shared_d3d.clone(), self.proxy.clone());
+        if self.ui_state.settings.sync_auto_start {
+            bridge.apply_capabilities(
+                false,
+                true,
+                self.ui_state.settings.server_password.clone(),
+                self.ui_state.settings.sync_server_password.clone(),
+                self.ui_state.settings.server_quic_port,
+                self.ui_state.settings.server_udp_port,
+                self.ui_state.settings.server_recv_dir.clone(),
+            );
+        }
 
         let tray = match SystemTrayState::create(self.ui_state.settings.language) {
             Ok(t) => Some(t),
@@ -747,7 +785,10 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         });
         self.bridge = Some(bridge);
         self.tray = tray;
-        info!("ZeroCast Multi-Host D3D11 + VNC Hub + Remote Windows ready");
+        info!(
+            version = env!("CARGO_PKG_VERSION"),
+            "ZeroCast Multi-Server D3D11 + VNC Hub + Remote Windows ready"
+        );
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -866,7 +907,7 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
 }
 
 fn open_rolling_log_file(file_name: &str) -> Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>> {
-    let dir = zerocast_net::HostIdentity::default_config_dir()
+    let dir = zerocast_net::ServerIdentity::default_config_dir()
         .ok()?
         .join("logs");
     std::fs::create_dir_all(&dir).ok()?;
@@ -909,6 +950,7 @@ impl std::io::Write for TeeLogWriter {
 }
 
 fn main() {
+    zerocast_media::enable_per_monitor_dpi_awareness();
     let log_file = open_rolling_log_file("zerocast-app.log");
     tracing_subscriber::fmt()
         .with_env_filter(

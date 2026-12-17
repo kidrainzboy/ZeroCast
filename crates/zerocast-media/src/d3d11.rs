@@ -33,6 +33,7 @@ use windows::Win32::{
         IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager, MFSTARTUP_NOSOCKET, MFStartup,
     },
     System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
+    UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
 };
 use windows_core::{Interface, PCWSTR};
 
@@ -64,6 +65,13 @@ pub fn ensure_mf_started() {
             warn!(?err, "MFStartup failed");
         }
     });
+}
+
+/// Enables Per-Monitor V2 DPI awareness so DXGI/GDI coordinates match physical monitor pixels.
+pub fn enable_per_monitor_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
 }
 
 /// CPU-accessible copy of an NV12 frame (used by tests and OBS staging output).
@@ -199,6 +207,33 @@ fn query_monitor_refresh_hz(device_name: &[u16; 32]) -> Option<u32> {
     }
 }
 
+/// Queries the physical pixel dimensions of `monitor_index` via `EnumDisplaySettingsW`.
+pub fn monitor_physical_dimensions(monitor_index: u32) -> Option<(u32, u32)> {
+    let matched = find_monitor_adapter_and_output(monitor_index).ok()?;
+    let out_desc = unsafe { matched.output.GetDesc().ok()? };
+    unsafe {
+        let mut devmode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(
+            PCWSTR(out_desc.DeviceName.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut devmode,
+        )
+        .as_bool()
+            && devmode.dmPelsWidth > 0
+            && devmode.dmPelsHeight > 0
+        {
+            return Some((devmode.dmPelsWidth, devmode.dmPelsHeight));
+        }
+    }
+    let rect = out_desc.DesktopCoordinates;
+    let w = (rect.right - rect.left).max(2) as u32;
+    let h = (rect.bottom - rect.top).max(2) as u32;
+    Some((w, h))
+}
+
 fn utf16_z_to_string(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])
@@ -323,7 +358,7 @@ pub struct BgraToNv12Converter {
     context: ID3D11DeviceContext,
     width: u32,
     height: u32,
-    nv12_ring: [ID3D11Texture2D; 3],
+    nv12_ring: [ID3D11Texture2D; 6],
     ring_idx: usize,
 }
 
@@ -382,6 +417,9 @@ impl BgraToNv12Converter {
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
 
             let nv12_ring = [
+                create_nv12_vp_output(&ctx.device, width, height)?,
+                create_nv12_vp_output(&ctx.device, width, height)?,
+                create_nv12_vp_output(&ctx.device, width, height)?,
                 create_nv12_vp_output(&ctx.device, width, height)?,
                 create_nv12_vp_output(&ctx.device, width, height)?,
                 create_nv12_vp_output(&ctx.device, width, height)?,
@@ -841,5 +879,119 @@ impl SharedGpuTexture {
             self.ctx.context.Flush();
             Ok(())
         }
+    }
+}
+
+/// Converts a top-down 32-bit BGRA buffer into studio-range BT.709 NV12 on CPU (pure-CPU fallback).
+pub fn convert_bgra_to_nv12_cpu(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    pts_us: u64,
+) -> CpuNv12Frame {
+    let w = (width & !1).max(2) as usize;
+    let h = (height & !1).max(2) as usize;
+    let src_stride = (width as usize) * 4;
+    let mut y_plane = vec![16u8; w * h];
+    let mut uv_plane = vec![128u8; w * (h / 2)];
+
+    let avail_h = (bgra.len() / src_stride.max(1)).min(h);
+    for y in 0..avail_h {
+        let row = &bgra[y * src_stride..y * src_stride + w * 4];
+        let y_row = &mut y_plane[y * w..(y + 1) * w];
+        for (x, px) in row.chunks_exact(4).take(w).enumerate() {
+            let b = px[0] as i32;
+            let g = px[1] as i32;
+            let r = px[2] as i32;
+            let y_val = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+            y_row[x] = y_val.clamp(16, 235) as u8;
+        }
+    }
+
+    let uv_rows = (avail_h / 2).min(h / 2);
+    for by in 0..uv_rows {
+        let r0 = &bgra[(by * 2) * src_stride..(by * 2) * src_stride + w * 4];
+        let r1 = &bgra[(by * 2 + 1) * src_stride..(by * 2 + 1) * src_stride + w * 4];
+        let uv_row = &mut uv_plane[by * w..(by + 1) * w];
+        for bx in 0..(w / 2) {
+            let o = bx * 8;
+            let b = (r0[o] as i32 + r0[o + 4] as i32 + r1[o] as i32 + r1[o + 4] as i32 + 2) >> 2;
+            let g = (r0[o + 1] as i32
+                + r0[o + 5] as i32
+                + r1[o + 1] as i32
+                + r1[o + 5] as i32
+                + 2)
+                >> 2;
+            let r = (r0[o + 2] as i32
+                + r0[o + 6] as i32
+                + r1[o + 2] as i32
+                + r1[o + 6] as i32
+                + 2)
+                >> 2;
+            let cb = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+            let cr = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+            uv_row[bx * 2] = cb.clamp(16, 240) as u8;
+            uv_row[bx * 2 + 1] = cr.clamp(16, 240) as u8;
+        }
+    }
+
+    CpuNv12Frame {
+        width: w as u32,
+        height: h as u32,
+        pts_us,
+        y_stride: w,
+        uv_stride: w,
+        y_plane,
+        uv_plane,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_bgra_to_nv12_bt709_colors_and_odd_truncation() {
+        // 5x5 odd dimensions -> truncated to 4x4 even NV12.
+        let w = 5u32;
+        let h = 5u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        // Fill top-left 2x2 white, top-right 2x2 black, bottom-left 2x2 red, bottom-right 2x2 blue.
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let (b, g, r) = match (x < 2, y < 2) {
+                    (true, true) => (255, 255, 255),  // white
+                    (false, true) => (0, 0, 0),       // black
+                    (true, false) => (0, 0, 255),     // red (BGRA)
+                    (false, false) => (255, 0, 0),    // blue (BGRA)
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+        let nv12 = convert_bgra_to_nv12_cpu(&bgra, w, h, 1234);
+        assert_eq!(nv12.width, 4);
+        assert_eq!(nv12.height, 4);
+        assert_eq!(nv12.pts_us, 1234);
+        assert_eq!(nv12.y_plane.len(), 16);
+        assert_eq!(nv12.uv_plane.len(), 8);
+
+        // White (0,0) -> Y ~ 235, UV ~ (128, 128)
+        assert!(nv12.y_plane[0] >= 230, "white Y={}", nv12.y_plane[0]);
+        assert!((nv12.uv_plane[0] as i32 - 128).abs() <= 2);
+        assert!((nv12.uv_plane[1] as i32 - 128).abs() <= 2);
+        // Black (2,0) -> Y ~ 16
+        assert!(nv12.y_plane[2] <= 18, "black Y={}", nv12.y_plane[2]);
+        // Red (0,2) -> Cr > 220, Cb < 110
+        let red_cb = nv12.uv_plane[4];
+        let red_cr = nv12.uv_plane[5];
+        assert!(red_cr >= 220 && red_cb <= 115, "red UV=({red_cb},{red_cr})");
+        // Blue (2,2) -> Cb >= 220, Cr <= 125
+        let blue_cb = nv12.uv_plane[6];
+        let blue_cr = nv12.uv_plane[7];
+        assert!(blue_cb >= 220 && blue_cr <= 125, "blue UV=({blue_cb},{blue_cr})");
     }
 }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use zerocast_net::{
-    BandwidthGovernor, HostIdentity, IpcPipeServer, QuicClient, QuicHost, TofuStore,
+    BandwidthGovernor, IpcPipeServer, QuicClient, QuicServer, ServerIdentity, TofuStore,
     send_ipc_request,
 };
 use zerocast_protocol::{ClientRole, IpcRequest, IpcResponse};
@@ -23,21 +23,21 @@ use tokio_util::sync::CancellationToken;
 async fn setup_quic_pair(
     role: ClientRole,
 ) -> (
-    Arc<QuicHost>,
-    zerocast_net::HostConnection,
+    Arc<QuicServer>,
+    zerocast_net::ServerConnection,
     zerocast_net::ClientConnection,
 ) {
-    let id = HostIdentity::generate("sync-test-host").unwrap();
+    let id = ServerIdentity::generate("sync-test-server").unwrap();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let host = Arc::new(QuicHost::bind(bind, &id, "sync-host", "sync-pw", 27801, vec![]).unwrap());
-    let addr = host.local_addr().unwrap();
+    let server = Arc::new(QuicServer::bind(bind, &id, "sync-server", "sync-pw", 27801, vec![]).unwrap());
+    let addr = server.local_addr().unwrap();
 
-    let host_c = host.clone();
-    let accept = tokio::spawn(async move { host_c.accept_authenticated().await.unwrap() });
+    let server_c = server.clone();
+    let accept = tokio::spawn(async move { server_c.accept_authenticated().await.unwrap() });
 
     let client = QuicClient::connect_and_authenticate(
         addr,
-        "sync-host",
+        "sync-server",
         "sync-pw",
         role,
         "sync-peer",
@@ -47,8 +47,8 @@ async fn setup_quic_pair(
     .await
     .unwrap();
 
-    let host_conn = accept.await.unwrap();
-    (host, host_conn, client)
+    let server_conn = accept.await.unwrap();
+    (server, server_conn, client)
 }
 
 async fn run_one_sync_round(
@@ -354,14 +354,139 @@ async fn qos_governor_throttles_sync_during_active_stream() {
 }
 
 #[tokio::test]
+async fn multi_folder_and_multi_peer_per_peer_baselines_and_conflict() {
+    let dir_a1 = TempDir::new().unwrap();
+    let dir_a2 = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let dir_c = TempDir::new().unwrap();
+    let idx_a = Arc::new(SyncIndex::open_in_memory().unwrap());
+    let idx_b = Arc::new(SyncIndex::open_in_memory().unwrap());
+    let idx_c = Arc::new(SyncIndex::open_in_memory().unwrap());
+
+    let eng_a1 = FolderSyncEngine::new(
+        SyncFolderConfig {
+            folder_id: "docs".into(),
+            root_dir: dir_a1.path().to_path_buf(),
+            mode: SyncMode::TwoWay,
+            peer_name: "node-a".into(),
+        },
+        idx_a.clone(),
+    )
+    .unwrap();
+    let eng_a2 = FolderSyncEngine::new(
+        SyncFolderConfig {
+            folder_id: "media".into(),
+            root_dir: dir_a2.path().to_path_buf(),
+            mode: SyncMode::TwoWay,
+            peer_name: "node-a".into(),
+        },
+        idx_a.clone(),
+    )
+    .unwrap();
+    let eng_b = Arc::new(
+        FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "docs".into(),
+                root_dir: dir_b.path().to_path_buf(),
+                mode: SyncMode::TwoWay,
+                peer_name: "node-b".into(),
+            },
+            idx_b,
+        )
+        .unwrap(),
+    );
+    let eng_c = Arc::new(
+        FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "docs".into(),
+                root_dir: dir_c.path().to_path_buf(),
+                mode: SyncMode::TwoWay,
+                peer_name: "node-c".into(),
+            },
+            idx_c,
+        )
+        .unwrap(),
+    );
+
+    let (srv_b, b_conn, a_to_b) = setup_quic_pair(ClientRole::FileSync).await;
+    let (srv_c, c_conn, a_to_c) = setup_quic_pair(ClientRole::FileSync).await;
+    let gov = Arc::new(BandwidthGovernor::default());
+
+    std::fs::write(dir_a1.path().join("shared.txt"), b"v1-base").unwrap();
+    std::fs::write(dir_a2.path().join("other.txt"), b"separate-folder").unwrap();
+    assert_eq!(eng_a2.scan_local().unwrap().len(), 1);
+
+    // Helper for per-peer round.
+    async fn round_peer(
+        init: &FolderSyncEngine,
+        resp: Arc<FolderSyncEngine>,
+        peer_key: &str,
+        sq: &quinn::Connection,
+        cq: &quinn::Connection,
+        gov: &Arc<BandwidthGovernor>,
+    ) -> zerocast_sync::SyncStats {
+        let q = sq.clone();
+        let g = gov.clone();
+        let t = tokio::spawn(async move {
+            let (mut s, mut r) = q.accept_bi().await.unwrap();
+            let mut magic = [0u8; 1];
+            r.read_exact(&mut magic).await.unwrap();
+            let SyncMessage::Hello { peer_name, mode, .. } =
+                recv_sync_frame::<SyncMessage>(&mut r).await.unwrap()
+            else {
+                panic!("expected Hello");
+            };
+            resp.handle_sync_responder_for_peer(&mut s, &mut r, &peer_name, "node-a", mode, &g)
+                .await
+                .unwrap()
+        });
+        let st = init
+            .sync_as_initiator_for_peer(cq, peer_key, gov)
+            .await
+            .unwrap();
+        let _ = t.await.unwrap();
+        st
+    }
+
+    // Converge A <-> B and A <-> C on "v1-base".
+    round_peer(&eng_a1, eng_b.clone(), "peer-b", &b_conn.connection, &a_to_b.connection, &gov).await;
+    round_peer(&eng_a1, eng_c.clone(), "peer-c", &c_conn.connection, &a_to_c.connection, &gov).await;
+    assert_eq!(std::fs::read(dir_b.path().join("shared.txt")).unwrap(), b"v1-base");
+    assert_eq!(std::fs::read(dir_c.path().join("shared.txt")).unwrap(), b"v1-base");
+    // Folder 2 ("media") remains isolated from "docs".
+    assert!(!dir_b.path().join("other.txt").exists());
+
+    // Now A edits shared.txt and syncs ONLY with B -> B gets v2-from-A.
+    std::fs::write(dir_a1.path().join("shared.txt"), b"v2-from-A").unwrap();
+    round_peer(&eng_a1, eng_b.clone(), "peer-b", &b_conn.connection, &a_to_b.connection, &gov).await;
+    assert_eq!(std::fs::read(dir_b.path().join("shared.txt")).unwrap(), b"v2-from-A");
+
+    // Meanwhile C independently edits shared.txt -> syncing A <-> C must detect conflict!
+    std::fs::write(dir_c.path().join("shared.txt"), b"v2-from-C").unwrap();
+    let st_c =
+        round_peer(&eng_a1, eng_c.clone(), "peer-c", &c_conn.connection, &a_to_c.connection, &gov).await;
+    assert_eq!(st_c.conflicts, 1, "per-peer baseline must catch concurrent edit on C");
+    assert_eq!(std::fs::read(dir_a1.path().join("shared.txt")).unwrap(), b"v2-from-A");
+
+    a_to_b.connection.close(0u32.into(), b"done");
+    a_to_c.connection.close(0u32.into(), b"done");
+    srv_b.close();
+    srv_c.close();
+}
+
+#[tokio::test]
 async fn named_pipe_ipc_roundtrip() {
     let pipe_name = format!(r"\\.\pipe\zerocast-ipc-test-{}", std::process::id());
     let cancel = CancellationToken::new();
     let handler = Arc::new(|req: IpcRequest| async move {
         match req {
             IpcRequest::GetStatus => IpcResponse::Status {
-                host_name: "TestHost".into(),
+                server_name: "TestServer".into(),
                 quic_port: 27800,
+                udp_port: 27801,
+                screen_sharing_enabled: true,
+                file_sync_enabled: true,
+                recv_dir: r"C:\Downloads\ZeroCast".into(),
                 active_streams: 2,
                 qos_limit_bps: Some(10_000_000),
                 sync_folders: 1,
@@ -386,8 +511,12 @@ async fn named_pipe_ipc_roundtrip() {
     assert_eq!(
         resp,
         IpcResponse::Status {
-            host_name: "TestHost".into(),
+            server_name: "TestServer".into(),
             quic_port: 27800,
+            udp_port: 27801,
+            screen_sharing_enabled: true,
+            file_sync_enabled: true,
+            recv_dir: r"C:\Downloads\ZeroCast".into(),
             active_streams: 2,
             qos_limit_bps: Some(10_000_000),
             sync_folders: 1,

@@ -15,7 +15,7 @@ use tracing::{error, info, warn};
 use crate::{
     BgraToNv12Converter, CaptureOutcome, D3D11Context, DxgiCapturer, EncodedAudioPacket,
     EncodedVideoFrame, EncoderMode, GdiDesktopCapturer, MediaError, MfEncoderConfig, MfVideoEncoder,
-    OpusAudioEncoder, WasapiLoopbackCapture, ensure_com_mta,
+    OpusAudioEncoder, WasapiLoopbackCapture, convert_bgra_to_nv12_cpu, ensure_com_mta,
 };
 
 /// Active subscriber handle from [`MediaFanoutBroker`].
@@ -52,7 +52,7 @@ struct AudioPipeline {
     capture: Mutex<Option<WasapiLoopbackCapture>>,
 }
 
-/// 1-Encode-to-N-Subscribers Host media fan-out broker.
+/// 1-Encode-to-N-Subscribers Server media fan-out broker.
 ///
 /// Multiple Clients and/or standalone OBS plugins watching the same monitor share
 /// a single DXGI capture + D3D11 NV12 conversion + Media Foundation HW MFT encode pipeline.
@@ -404,8 +404,12 @@ fn run_monitor_encode_loop(
 
         let mut consecutive_timeouts = 0u32;
         let mut has_sent_frame = false;
+        let mut pending_idr_output = true;
+        let mut idr_flush_ticks = 0u32;
+        let mut consecutive_convert_errors = 0u32;
         let mut consecutive_encode_errors = 0u32;
         let mut frames_fed_without_output = 0u32;
+        let mut logged_first_encoded = false;
         let mut gdi_kick_capturer: Option<GdiDesktopCapturer> = None;
         while !stop_flag.load(Ordering::Acquire) {
             let tick_start = std::time::Instant::now();
@@ -416,14 +420,20 @@ fn run_monitor_encode_loop(
                     height: fh,
                     pts_us,
                 }) => {
-                    if fw != converter.width() || fh != converter.height() {
+                    if (fw & !1).max(2) != converter.width() || (fh & !1).max(2) != converter.height() {
                         warn!(fw, fh, "DXGI frame size changed; reopening pipeline");
                         break;
                     }
                     backoff_ms = 150;
                     consecutive_timeouts = 0;
                     let force_idr = idr_flag.swap(false, Ordering::AcqRel) || !has_sent_frame;
+                    if force_idr {
+                        pending_idr_output = true;
+                        idr_flush_ticks = 0;
+                    }
                     if encode_and_broadcast(
+                        monitor_index,
+                        enc_mode,
                         &mut converter,
                         &mut encoder,
                         &texture,
@@ -431,57 +441,66 @@ fn run_monitor_encode_loop(
                         force_idr,
                         &tx,
                         &mut has_sent_frame,
+                        &mut pending_idr_output,
+                        &mut logged_first_encoded,
+                        &mut consecutive_convert_errors,
                         &mut consecutive_encode_errors,
                         &mut frames_fed_without_output,
                     ) {
-                        encoder_mode_idx = (encoder_mode_idx + 1).min(2);
+                        if consecutive_convert_errors >= 3 {
+                            dxgi_fail_count = dxgi_fail_count.saturating_add(2);
+                        } else {
+                            encoder_mode_idx = (encoder_mode_idx + 1).min(2);
+                        }
                         break;
                     }
                 }
                 Ok(CaptureOutcome::Timeout) => {
                     consecutive_timeouts = consecutive_timeouts.saturating_add(1);
-                    if idr_flag.load(Ordering::Acquire) || !has_sent_frame {
-                        if let Some((tex, _, _, pts_us)) = capturer.last_frame() {
-                            idr_flag.store(false, Ordering::Release);
-                            if encode_and_broadcast(
-                                &mut converter,
-                                &mut encoder,
-                                &tex,
-                                pts_us,
-                                true,
-                                &tx,
-                                &mut has_sent_frame,
-                                &mut consecutive_encode_errors,
-                                &mut frames_fed_without_output,
-                            ) {
-                                encoder_mode_idx = (encoder_mode_idx + 1).min(2);
-                                break;
-                            }
-                        } else if consecutive_timeouts >= 10 && !has_sent_frame {
+                    if idr_flag.load(Ordering::Acquire) || !has_sent_frame || pending_idr_output {
+                        if idr_flag.load(Ordering::Acquire) {
+                            pending_idr_output = true;
+                        }
+                        let mut kick_tex = capturer.last_frame();
+                        if kick_tex.is_none() && consecutive_timeouts >= 5 && !has_sent_frame {
                             if gdi_kick_capturer.is_none() {
                                 gdi_kick_capturer =
                                     GdiDesktopCapturer::open(ctx.clone(), monitor_index).ok();
                             }
                             if let Some(gdi) = gdi_kick_capturer.as_mut()
                                 && let Ok((tex, gw, gh, pts_us)) = gdi.capture_frame()
-                                && gw == converter.width()
-                                && gh == converter.height()
+                                && (gw & !1).max(2) == converter.width()
+                                && (gh & !1).max(2) == converter.height()
                             {
-                                idr_flag.store(false, Ordering::Release);
-                                if encode_and_broadcast(
-                                    &mut converter,
-                                    &mut encoder,
-                                    &tex,
-                                    pts_us,
-                                    true,
-                                    &tx,
-                                    &mut has_sent_frame,
-                                    &mut consecutive_encode_errors,
-                                    &mut frames_fed_without_output,
-                                ) {
+                                kick_tex = Some((tex, gw, gh, pts_us));
+                            }
+                        }
+                        if let Some((tex, _, _, pts_us)) = kick_tex {
+                            let force_idr = idr_flag.swap(false, Ordering::AcqRel)
+                                || (pending_idr_output && idr_flush_ticks.is_multiple_of(15));
+                            idr_flush_ticks = idr_flush_ticks.wrapping_add(1);
+                            if encode_and_broadcast(
+                                monitor_index,
+                                enc_mode,
+                                &mut converter,
+                                &mut encoder,
+                                &tex,
+                                pts_us,
+                                force_idr,
+                                &tx,
+                                &mut has_sent_frame,
+                                &mut pending_idr_output,
+                                &mut logged_first_encoded,
+                                &mut consecutive_convert_errors,
+                                &mut consecutive_encode_errors,
+                                &mut frames_fed_without_output,
+                            ) {
+                                if consecutive_convert_errors >= 3 {
+                                    dxgi_fail_count = dxgi_fail_count.saturating_add(2);
+                                } else {
                                     encoder_mode_idx = (encoder_mode_idx + 1).min(2);
-                                    break;
                                 }
+                                break;
                             }
                         }
                     }
@@ -532,7 +551,15 @@ fn run_gdi_fallback_loop(
     stop_flag: &Arc<AtomicBool>,
 ) -> (bool, bool) {
     let Ok(ctx) = D3D11Context::default_hardware() else {
-        return (false, false);
+        return run_pure_cpu_gdi_loop(
+            monitor_index,
+            codec,
+            fps,
+            bitrate_bps,
+            tx,
+            idr_flag,
+            stop_flag,
+        );
     };
     let mut gdi = match GdiDesktopCapturer::open(ctx.clone(), monitor_index) {
         Ok(g) => g,
@@ -544,10 +571,19 @@ fn run_gdi_fallback_loop(
     let w = gdi.width();
     let h = gdi.height();
     let Ok(mut converter) = BgraToNv12Converter::new(&ctx, w, h) else {
-        return (false, false);
+        drop(gdi);
+        return run_pure_cpu_gdi_loop(
+            monitor_index,
+            codec,
+            fps,
+            bitrate_bps,
+            tx,
+            idr_flag,
+            stop_flag,
+        );
     };
     let gdi_fps = fps.clamp(15, 30);
-    let Ok(mut encoder) = MfVideoEncoder::new_with_mode(
+    let mut encoder = match MfVideoEncoder::new_with_mode(
         &ctx,
         MfEncoderConfig {
             width: w,
@@ -557,8 +593,25 @@ fn run_gdi_fallback_loop(
             codec,
         },
         enc_mode,
-    ) else {
-        return (true, false);
+    ) {
+        Ok(e) => e,
+        Err(err) => {
+            if enc_mode == EncoderMode::Software {
+                warn!(?err, monitor_index, "D3D GDI software encoder failed; trying pure CPU GDI");
+                drop(converter);
+                drop(gdi);
+                return run_pure_cpu_gdi_loop(
+                    monitor_index,
+                    codec,
+                    fps,
+                    bitrate_bps,
+                    tx,
+                    idr_flag,
+                    stop_flag,
+                );
+            }
+            return (true, false);
+        }
     };
 
     warn!(
@@ -572,8 +625,11 @@ fn run_gdi_fallback_loop(
     );
     let frame_interval = Duration::from_micros(1_000_000 / gdi_fps as u64);
     let mut has_sent_frame = false;
+    let mut pending_idr_output = true;
+    let mut consecutive_convert_errors = 0u32;
     let mut consecutive_encode_errors = 0u32;
     let mut frames_fed_without_output = 0u32;
+    let mut logged_first_encoded = false;
     let mut ticks = 0u32;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -590,7 +646,12 @@ fn run_gdi_fallback_loop(
                     return (false, false);
                 }
                 let force_idr = idr_flag.swap(false, Ordering::AcqRel) || !has_sent_frame;
+                if force_idr {
+                    pending_idr_output = true;
+                }
                 if encode_and_broadcast(
+                    monitor_index,
+                    enc_mode,
                     &mut converter,
                     &mut encoder,
                     &tex,
@@ -598,9 +659,26 @@ fn run_gdi_fallback_loop(
                     force_idr,
                     tx,
                     &mut has_sent_frame,
+                    &mut pending_idr_output,
+                    &mut logged_first_encoded,
+                    &mut consecutive_convert_errors,
                     &mut consecutive_encode_errors,
                     &mut frames_fed_without_output,
                 ) {
+                    if consecutive_convert_errors >= 3 {
+                        drop(encoder);
+                        drop(converter);
+                        drop(gdi);
+                        return run_pure_cpu_gdi_loop(
+                            monitor_index,
+                            codec,
+                            fps,
+                            bitrate_bps,
+                            tx,
+                            idr_flag,
+                            stop_flag,
+                        );
+                    }
                     return (true, false);
                 }
             }
@@ -618,8 +696,124 @@ fn run_gdi_fallback_loop(
     (false, false)
 }
 
+fn run_pure_cpu_gdi_loop(
+    monitor_index: u32,
+    codec: VideoCodec,
+    fps: u32,
+    bitrate_bps: u32,
+    tx: &broadcast::Sender<EncodedVideoFrame>,
+    idr_flag: &Arc<AtomicBool>,
+    stop_flag: &Arc<AtomicBool>,
+) -> (bool, bool) {
+    let mut gdi = match GdiDesktopCapturer::open_cpu_only(monitor_index) {
+        Ok(g) => g,
+        Err(err) => {
+            warn!(?err, monitor_index, "pure-CPU GDI capture open failed");
+            return (false, false);
+        }
+    };
+    let w = gdi.width();
+    let h = gdi.height();
+    let cpu_fps = fps.clamp(15, 30);
+    let mut encoder = match MfVideoEncoder::new_software_cpu_only(MfEncoderConfig {
+        width: w,
+        height: h,
+        fps: cpu_fps,
+        bitrate_bps,
+        codec,
+    }) {
+        Ok(e) => e,
+        Err(err) => {
+            warn!(?err, monitor_index, "pure-CPU software encoder init failed");
+            return (false, false);
+        }
+    };
+
+    warn!(
+        monitor_index,
+        w,
+        h,
+        cpu_fps,
+        ?codec,
+        "running pure-CPU GDI + SW MFT encode pipeline"
+    );
+    let frame_interval = Duration::from_micros(1_000_000 / cpu_fps as u64);
+    let mut has_sent_frame = false;
+    let mut consecutive_encode_errors = 0u32;
+    let mut frames_fed_without_output = 0u32;
+    let mut logged_first_encoded = false;
+    let mut ticks = 0u32;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let tick_start = std::time::Instant::now();
+        ticks = ticks.wrapping_add(1);
+        if ticks.is_multiple_of(150) && DxgiCapturer::open(monitor_index).is_ok() {
+            info!(monitor_index, "DXGI Desktop Duplication available again; switching back");
+            return (false, true);
+        }
+
+        match gdi.capture_bgra_cpu() {
+            Ok((bgra, gw, gh, pts_us)) => {
+                if gw != w || gh != h {
+                    return (false, false);
+                }
+                let nv12_cpu = convert_bgra_to_nv12_cpu(bgra, gw, gh, pts_us);
+                let force_idr = idr_flag.swap(false, Ordering::AcqRel) || !has_sent_frame;
+                match encoder.encode_cpu_nv12(&nv12_cpu, force_idr) {
+                    Ok(Some(encoded)) => {
+                        consecutive_encode_errors = 0;
+                        frames_fed_without_output = 0;
+                        has_sent_frame = true;
+                        if !logged_first_encoded {
+                            logged_first_encoded = true;
+                            info!(
+                                monitor_index,
+                                frame_id = encoded.frame_id,
+                                bytes = encoded.data.len(),
+                                is_keyframe = encoded.is_keyframe,
+                                mode = "PureCpuSoftware",
+                                "encoded first video frame on server"
+                            );
+                        }
+                        let _ = tx.send(encoded);
+                    }
+                    Ok(None) => {
+                        consecutive_encode_errors = 0;
+                        frames_fed_without_output += 1;
+                    }
+                    Err(err) => {
+                        consecutive_encode_errors += 1;
+                        frames_fed_without_output += 1;
+                        warn!(?err, count = consecutive_encode_errors, "pure-CPU MF encode error");
+                    }
+                }
+                if consecutive_encode_errors >= 5 || frames_fed_without_output >= 25 {
+                    warn!(
+                        consecutive_encode_errors,
+                        frames_fed_without_output,
+                        "pure-CPU encoder error/stall threshold reached; restarting"
+                    );
+                    return (false, false);
+                }
+            }
+            Err(err) => {
+                warn!(?err, monitor_index, "pure-CPU GDI capture error");
+                return (false, false);
+            }
+        }
+
+        let elapsed = tick_start.elapsed();
+        if elapsed < frame_interval {
+            std::thread::sleep(frame_interval - elapsed);
+        }
+    }
+    (false, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_and_broadcast(
+    monitor_index: u32,
+    enc_mode: EncoderMode,
     converter: &mut BgraToNv12Converter,
     encoder: &mut MfVideoEncoder,
     texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
@@ -627,35 +821,59 @@ fn encode_and_broadcast(
     force_idr: bool,
     tx: &broadcast::Sender<EncodedVideoFrame>,
     has_sent_frame: &mut bool,
+    pending_idr_output: &mut bool,
+    logged_first_encoded: &mut bool,
+    consecutive_convert_errors: &mut u32,
     consecutive_encode_errors: &mut u32,
     frames_fed_without_output: &mut u32,
 ) -> bool {
     match converter.convert(texture) {
-        Ok(nv12_tex) => match encoder.encode_nv12(nv12_tex, pts_us, force_idr) {
-            Ok(Some(encoded)) => {
-                *consecutive_encode_errors = 0;
-                *frames_fed_without_output = 0;
-                *has_sent_frame = true;
-                let _ = tx.send(encoded);
+        Ok(nv12_tex) => {
+            *consecutive_convert_errors = 0;
+            match encoder.encode_nv12(nv12_tex, pts_us, force_idr) {
+                Ok(Some(encoded)) => {
+                    *consecutive_encode_errors = 0;
+                    *frames_fed_without_output = 0;
+                    *has_sent_frame = true;
+                    if encoded.is_keyframe {
+                        *pending_idr_output = false;
+                    }
+                    if !*logged_first_encoded {
+                        *logged_first_encoded = true;
+                        info!(
+                            monitor_index,
+                            frame_id = encoded.frame_id,
+                            bytes = encoded.data.len(),
+                            is_keyframe = encoded.is_keyframe,
+                            ?enc_mode,
+                            "encoded first video frame on server"
+                        );
+                    }
+                    let _ = tx.send(encoded);
+                }
+                Ok(None) => {
+                    *consecutive_encode_errors = 0;
+                    *frames_fed_without_output += 1;
+                }
+                Err(err) => {
+                    *consecutive_encode_errors += 1;
+                    *frames_fed_without_output += 1;
+                    warn!(?err, count = *consecutive_encode_errors, "MF encode error");
+                }
             }
-            Ok(None) => {
-                *consecutive_encode_errors = 0;
-                *frames_fed_without_output += 1;
-            }
-            Err(err) => {
-                *consecutive_encode_errors += 1;
-                *frames_fed_without_output += 1;
-                warn!(?err, count = *consecutive_encode_errors, "MF encode error");
-            }
-        },
+        }
         Err(err) => {
-            *consecutive_encode_errors += 1;
+            *consecutive_convert_errors += 1;
             *frames_fed_without_output += 1;
-            warn!(?err, count = *consecutive_encode_errors, "BGRA->NV12 conversion error");
+            warn!(?err, count = *consecutive_convert_errors, "BGRA->NV12 conversion error");
         }
     }
-    if *consecutive_encode_errors >= 5 || *frames_fed_without_output >= 25 {
+    if *consecutive_convert_errors >= 3
+        || *consecutive_encode_errors >= 5
+        || *frames_fed_without_output >= 25
+    {
         warn!(
+            consecutive_convert_errors = *consecutive_convert_errors,
             consecutive_encode_errors = *consecutive_encode_errors,
             frames_fed_without_output = *frames_fed_without_output,
             "encoder error/stall threshold reached; recreating capture + encoder"

@@ -1,17 +1,18 @@
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
-use zerocast_net::HostIdentity;
+use zerocast_net::ServerIdentity;
 use zerocast_protocol::{DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT, VideoCodec};
 
 use crate::i18n::Language;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SavedHost {
+pub struct SavedServer {
     pub name: String,
     pub addr: String,
     pub remember_password: bool,
@@ -31,6 +32,10 @@ pub enum ThemeMode {
     System,
 }
 
+fn default_sync_password() -> String {
+    "zerocast".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
@@ -38,9 +43,17 @@ pub struct UiSettings {
     pub theme_mode: ThemeMode,
     pub manual_addr: String,
     pub password: String,
-    pub host_password: String,
-    pub host_quic_port: u16,
-    pub host_udp_port: u16,
+    pub server_password: String,
+    #[serde(default = "default_sync_password")]
+    pub sync_server_password: String,
+    #[serde(default = "default_sync_password")]
+    pub sync_client_password: String,
+    #[serde(default)]
+    pub saved_sync_passwords: HashMap<String, String>,
+    pub server_quic_port: u16,
+    pub server_udp_port: u16,
+    pub server_recv_dir: String,
+    pub sync_auto_start: bool,
     pub codec: VideoCodec,
     pub target_fps: u32,
     pub target_bitrate_mbps: u32,
@@ -49,7 +62,7 @@ pub struct UiSettings {
     pub vsync: bool,
     pub auto_reconnect: bool,
     #[serde(default)]
-    pub saved_hosts: Vec<SavedHost>,
+    pub saved_servers: Vec<SavedServer>,
 }
 
 impl Default for UiSettings {
@@ -59,9 +72,14 @@ impl Default for UiSettings {
             theme_mode: ThemeMode::Dark,
             manual_addr: format!("127.0.0.1:{DEFAULT_QUIC_PORT}"),
             password: "zerocast".to_string(),
-            host_password: "zerocast".to_string(),
-            host_quic_port: DEFAULT_QUIC_PORT,
-            host_udp_port: DEFAULT_UDP_PORT,
+            server_password: "zerocast".to_string(),
+            sync_server_password: default_sync_password(),
+            sync_client_password: default_sync_password(),
+            saved_sync_passwords: HashMap::new(),
+            server_quic_port: DEFAULT_QUIC_PORT,
+            server_udp_port: DEFAULT_UDP_PORT,
+            server_recv_dir: String::new(),
+            sync_auto_start: false,
             codec: VideoCodec::H264,
             target_fps: 60,
             target_bitrate_mbps: 25,
@@ -69,13 +87,30 @@ impl Default for UiSettings {
             audio_enabled: true,
             vsync: false,
             auto_reconnect: true,
-            saved_hosts: Vec::new(),
+            saved_servers: Vec::new(),
         }
     }
 }
 
 impl UiSettings {
-    pub fn upsert_saved_host(
+    pub fn default_recv_dir_path() -> PathBuf {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Downloads")
+            .join("ZeroCast")
+    }
+
+    pub fn effective_recv_dir(&self) -> PathBuf {
+        let trimmed = self.server_recv_dir.trim();
+        if trimmed.is_empty() {
+            Self::default_recv_dir_path()
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+
+    pub fn upsert_saved_server_in_memory(
         &mut self,
         name: String,
         addr: String,
@@ -88,7 +123,7 @@ impl UiSettings {
             .unwrap_or_default()
             .as_secs();
         let addr_norm = addr.trim().to_string();
-        if let Some(existing) = self.saved_hosts.iter_mut().find(|h| h.addr == addr_norm) {
+        if let Some(existing) = self.saved_servers.iter_mut().find(|h| h.addr == addr_norm) {
             if !name.trim().is_empty() {
                 existing.name = name;
             }
@@ -99,7 +134,7 @@ impl UiSettings {
             }
             existing.last_connected_unix = now;
         } else {
-            self.saved_hosts.push(SavedHost {
+            self.saved_servers.push(SavedServer {
                 name,
                 addr: addr_norm,
                 remember_password,
@@ -108,18 +143,29 @@ impl UiSettings {
                 last_connected_unix: now,
             });
         }
-        self.saved_hosts
+        self.saved_servers
             .sort_by_key(|a| std::cmp::Reverse(a.last_connected_unix));
+    }
+
+    pub fn upsert_saved_server(
+        &mut self,
+        name: String,
+        addr: String,
+        remember_password: bool,
+        password: Option<String>,
+        monitors: u32,
+    ) {
+        self.upsert_saved_server_in_memory(name, addr, remember_password, password, monitors);
         self.save();
     }
 
-    pub fn remove_saved_host(&mut self, addr: &str) {
+    pub fn remove_saved_server(&mut self, addr: &str) {
         let addr_norm = addr.trim();
-        self.saved_hosts.retain(|h| h.addr != addr_norm);
+        self.saved_servers.retain(|h| h.addr != addr_norm);
         self.save();
     }
     pub fn settings_path() -> Option<PathBuf> {
-        HostIdentity::default_config_dir()
+        ServerIdentity::default_config_dir()
             .ok()
             .map(|dir| dir.join("ui_settings.json"))
     }
@@ -146,5 +192,53 @@ impl UiSettings {
         if let Ok(bytes) = serde_json::to_vec_pretty(self) {
             let _ = fs::write(path, bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_deserialize_with_default_sync_passwords() {
+        let legacy_json = r#"{
+            "manual_addr": "192.168.1.10:27800",
+            "password": "remote-only-pw",
+            "server_password": "screen-host-pw"
+        }"#;
+        let parsed: UiSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.password, "remote-only-pw");
+        assert_eq!(parsed.server_password, "screen-host-pw");
+        assert_eq!(parsed.sync_server_password, "zerocast");
+        assert_eq!(parsed.sync_client_password, "zerocast");
+        assert!(parsed.saved_sync_passwords.is_empty());
+    }
+
+    #[test]
+    fn upsert_saved_server_does_not_overwrite_sync_passwords() {
+        let mut s = UiSettings {
+            sync_client_password: "sync-client-pw".to_string(),
+            ..Default::default()
+        };
+        s.saved_sync_passwords
+            .insert("192.168.1.50:27800".to_string(), "sync-peer-pw".to_string());
+
+        s.upsert_saved_server_in_memory(
+            "Host50".to_string(),
+            "192.168.1.50:27800".to_string(),
+            true,
+            Some("screen-peer-pw".to_string()),
+            1,
+        );
+
+        assert_eq!(s.sync_client_password, "sync-client-pw");
+        assert_eq!(
+            s.saved_sync_passwords.get("192.168.1.50:27800").map(String::as_str),
+            Some("sync-peer-pw")
+        );
+        assert_eq!(
+            s.saved_servers[0].saved_password.as_deref(),
+            Some("screen-peer-pw")
+        );
     }
 }

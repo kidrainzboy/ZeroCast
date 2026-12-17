@@ -1,17 +1,24 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use zerocast_protocol::{
     ClientRole, ControlMessage, EXPORTER_LABEL, MAX_CONTROL_FRAME_SIZE, MonitorInfo,
     PROTOCOL_VERSION, ProtocolError, UdpSessionKeys, VideoCodec, compute_auth_hmac,
     decode_control_message, derive_psk_key, encode_control_message, verify_auth_hmac,
 };
+use parking_lot::RwLock;
 use rand::RngCore;
 use tracing::{debug, warn};
 
 use crate::{
     NetError,
     tls::{
-        CertRejectReason, HostIdentity, TofuCertVerifier, TofuStore, build_client_config,
+        CertRejectReason, ServerIdentity, TofuCertVerifier, TofuStore, build_client_config,
         build_server_config,
     },
 };
@@ -24,13 +31,13 @@ pub struct AuthenticatedSession {
     pub role: ClientRole,
     pub peer_name: String,
     pub udp_keys: UdpSessionKeys,
-    pub host_udp_port: u16,
+    pub server_udp_port: u16,
     pub monitors: Vec<MonitorInfo>,
     pub codecs: Vec<VideoCodec>,
 }
 
-/// Active authenticated QUIC connection held by the Host.
-pub struct HostConnection {
+/// Active authenticated QUIC connection held by the Server.
+pub struct ServerConnection {
     pub connection: quinn::Connection,
     pub control_send: quinn::SendStream,
     pub control_recv: quinn::RecvStream,
@@ -80,35 +87,89 @@ pub async fn recv_control_frame(recv: &mut quinn::RecvStream) -> Result<ControlM
     Ok(decode_control_message(&buf)?)
 }
 
-/// QUIC Host listener accepting TLS 1.3 + Argon2id PSK authenticated peers.
-pub struct QuicHost {
+/// QUIC Server listener accepting TLS 1.3 + Argon2id PSK authenticated peers.
+pub struct QuicServer {
     endpoint: quinn::Endpoint,
-    host_name: String,
-    password: String,
-    host_udp_port: u16,
+    server_name: String,
+    screen_password: Arc<RwLock<String>>,
+    sync_password: Arc<RwLock<String>>,
+    server_udp_port: u16,
     monitors: Vec<MonitorInfo>,
     codecs: Vec<VideoCodec>,
+    screen_sharing_enabled: Arc<AtomicBool>,
+    file_sync_enabled: Arc<AtomicBool>,
 }
 
-impl QuicHost {
+impl QuicServer {
     pub fn bind(
         bind_addr: SocketAddr,
-        identity: &HostIdentity,
-        host_name: impl Into<String>,
+        identity: &ServerIdentity,
+        server_name: impl Into<String>,
         password: impl Into<String>,
-        host_udp_port: u16,
+        server_udp_port: u16,
+        monitors: Vec<MonitorInfo>,
+    ) -> Result<Self, NetError> {
+        let pw = password.into();
+        Self::bind_with_passwords(
+            bind_addr,
+            identity,
+            server_name,
+            pw.clone(),
+            pw,
+            server_udp_port,
+            monitors,
+        )
+    }
+
+    pub fn bind_with_passwords(
+        bind_addr: SocketAddr,
+        identity: &ServerIdentity,
+        server_name: impl Into<String>,
+        screen_password: impl Into<String>,
+        sync_password: impl Into<String>,
+        server_udp_port: u16,
         monitors: Vec<MonitorInfo>,
     ) -> Result<Self, NetError> {
         let server_config = build_server_config(identity)?;
         let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
         Ok(Self {
             endpoint,
-            host_name: host_name.into(),
-            password: password.into(),
-            host_udp_port,
+            server_name: server_name.into(),
+            screen_password: Arc::new(RwLock::new(screen_password.into())),
+            sync_password: Arc::new(RwLock::new(sync_password.into())),
+            server_udp_port,
             monitors,
             codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+            screen_sharing_enabled: Arc::new(AtomicBool::new(true)),
+            file_sync_enabled: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    pub fn set_passwords(&self, screen_password: impl Into<String>, sync_password: impl Into<String>) {
+        *self.screen_password.write() = screen_password.into();
+        *self.sync_password.write() = sync_password.into();
+    }
+
+    pub fn set_screen_password(&self, password: impl Into<String>) {
+        *self.screen_password.write() = password.into();
+    }
+
+    pub fn set_sync_password(&self, password: impl Into<String>) {
+        *self.sync_password.write() = password.into();
+    }
+
+    pub fn set_capabilities(&self, screen_sharing: bool, file_sync: bool) {
+        self.screen_sharing_enabled
+            .store(screen_sharing, Ordering::Release);
+        self.file_sync_enabled.store(file_sync, Ordering::Release);
+    }
+
+    pub fn screen_sharing_enabled(&self) -> bool {
+        self.screen_sharing_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn file_sync_enabled(&self) -> bool {
+        self.file_sync_enabled.load(Ordering::Acquire)
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, NetError> {
@@ -116,11 +177,11 @@ impl QuicHost {
     }
 
     pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"host shutdown");
+        self.endpoint.close(0u32.into(), b"server shutdown");
     }
 
     /// Accepts one incoming QUIC connection and runs the PSK challenge-response handshake.
-    pub async fn accept_authenticated(&self) -> Result<HostConnection, NetError> {
+    pub async fn accept_authenticated(&self) -> Result<ServerConnection, NetError> {
         let incoming = self
             .endpoint
             .accept()
@@ -159,6 +220,42 @@ impl QuicHost {
                     .await;
                     return Err(ProtocolError::InvalidVersion(protocol_ver).into());
                 }
+                if matches!(role, ClientRole::Control | ClientRole::ObsViewOnly)
+                    && !self.screen_sharing_enabled.load(Ordering::Acquire)
+                {
+                    let reason = "Screen sharing is disabled on this server".to_string();
+                    let _ = send_control_frame(
+                        &mut send,
+                        &ControlMessage::AuthError {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        connection.closed(),
+                    )
+                    .await;
+                    return Err(NetError::AuthRejected(reason));
+                }
+                if role == ClientRole::FileSync && !self.file_sync_enabled.load(Ordering::Acquire) {
+                    let reason = "File sync is disabled on this server".to_string();
+                    let _ = send_control_frame(
+                        &mut send,
+                        &ControlMessage::AuthError {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(200),
+                        connection.closed(),
+                    )
+                    .await;
+                    return Err(NetError::AuthRejected(reason));
+                }
                 (role, client_nonce, client_name)
             }
             other => {
@@ -189,7 +286,7 @@ impl QuicHost {
             &ControlMessage::AuthChallenge {
                 server_nonce,
                 salt,
-                host_name: self.host_name.clone(),
+                server_name: self.server_name.clone(),
                 monitors: self.monitors.clone(),
             },
         )
@@ -205,17 +302,24 @@ impl QuicHost {
             }
         };
 
-        let password = self.password.clone();
+        let password = match role {
+            ClientRole::FileSync => self.sync_password.read().clone(),
+            ClientRole::Control | ClientRole::ObsViewOnly => self.screen_password.read().clone(),
+        };
         let psk_key = tokio::task::spawn_blocking(move || derive_psk_key(&password, &salt))
             .await
             .map_err(|e| NetError::AuthRejected(format!("argon2 task failed: {e}")))??;
 
         if !verify_auth_hmac(&psk_key, &client_nonce, &server_nonce, role, &proof) {
-            warn!(%client_name, ?role, "PSK authentication rejected");
+            let reason = match role {
+                ClientRole::FileSync => "invalid file sync password",
+                ClientRole::Control | ClientRole::ObsViewOnly => "invalid screen sharing password",
+            };
+            warn!(%client_name, ?role, reason, "PSK authentication rejected");
             let _ = send_control_frame(
                 &mut send,
                 &ControlMessage::AuthError {
-                    reason: "invalid host password".into(),
+                    reason: reason.into(),
                 },
             )
             .await;
@@ -225,7 +329,7 @@ impl QuicHost {
                 connection.closed(),
             )
             .await;
-            return Err(NetError::AuthRejected("invalid host password".into()));
+            return Err(NetError::AuthRejected(reason.into()));
         }
 
         let mut exporter = [0u8; 64];
@@ -237,7 +341,7 @@ impl QuicHost {
         send_control_frame(
             &mut send,
             &ControlMessage::AuthOk {
-                udp_port: self.host_udp_port,
+                udp_port: self.server_udp_port,
                 session_token,
                 session_id,
                 active_monitors: self.monitors.clone(),
@@ -253,7 +357,7 @@ impl QuicHost {
             "authenticated QUIC control session established"
         );
 
-        Ok(HostConnection {
+        Ok(ServerConnection {
             connection,
             control_send: send,
             control_recv: recv,
@@ -263,7 +367,7 @@ impl QuicHost {
                 role,
                 peer_name: client_name,
                 udp_keys,
-                host_udp_port: self.host_udp_port,
+                server_udp_port: self.server_udp_port,
                 monitors: self.monitors.clone(),
                 codecs: self.codecs.clone(),
             },
@@ -271,14 +375,14 @@ impl QuicHost {
     }
 }
 
-/// QUIC client helper for connecting and authenticating with a ZeroCast Host.
+/// QUIC client helper for connecting and authenticating with a ZeroCast Server.
 pub struct QuicClient;
 
 impl QuicClient {
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_and_authenticate(
         addr: SocketAddr,
-        host_key: &str,
+        server_key: &str,
         password: &str,
         role: ClientRole,
         client_name: &str,
@@ -286,7 +390,7 @@ impl QuicClient {
         auto_trust_on_first_use: bool,
     ) -> Result<ClientConnection, NetError> {
         let verifier = Arc::new(TofuCertVerifier::new(
-            host_key,
+            server_key,
             tofu_store,
             auto_trust_on_first_use,
         ));
@@ -312,13 +416,13 @@ impl QuicClient {
                     return Err(match rejection {
                         CertRejectReason::Mismatch { expected, actual } => {
                             NetError::CertFingerprintMismatch {
-                                host_key: host_key.to_string(),
+                                server_key: server_key.to_string(),
                                 expected,
                                 actual,
                             }
                         }
-                        CertRejectReason::Untrusted { actual } => NetError::UntrustedHost {
-                            host_key: host_key.to_string(),
+                        CertRejectReason::Untrusted { actual } => NetError::UntrustedServer {
+                            server_key: server_key.to_string(),
                             actual,
                         },
                     });
@@ -347,13 +451,13 @@ impl QuicClient {
         .await?;
 
         let challenge = recv_control_frame(&mut recv).await?;
-        let (server_nonce, salt, host_name, _monitors) = match challenge {
+        let (server_nonce, salt, server_name, _monitors) = match challenge {
             ControlMessage::AuthChallenge {
                 server_nonce,
                 salt,
-                host_name,
+                server_name,
                 monitors,
-            } => (server_nonce, salt, host_name, monitors),
+            } => (server_nonce, salt, server_name, monitors),
             ControlMessage::AuthError { reason } => return Err(NetError::AuthRejected(reason)),
             other => {
                 return Err(NetError::AuthRejected(format!(
@@ -394,9 +498,9 @@ impl QuicClient {
                         session_token,
                         session_id,
                         role,
-                        peer_name: host_name,
+                        peer_name: server_name,
                         udp_keys,
-                        host_udp_port: udp_port,
+                        server_udp_port: udp_port,
                         monitors: active_monitors,
                         codecs,
                     },

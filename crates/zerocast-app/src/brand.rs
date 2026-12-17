@@ -9,7 +9,7 @@ pub const BRAND_PRIMARY_DARK: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
 pub const BRAND_PRIMARY_LIGHT: Color32 = Color32::from_rgb(0x02, 0x84, 0xC7);
 pub const BRAND_ACCENT_DARK: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
 pub const BRAND_ACCENT_LIGHT: Color32 = Color32::from_rgb(0x06, 0xB6, 0xD4);
-pub const BRAND_HOST_LIVE: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
+pub const BRAND_SERVER_LIVE: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
 
 /// Returns `(primary, accent)` Pure Signal brand colors for the active theme mode.
 pub fn brand_colors(is_dark: bool) -> (Color32, Color32) {
@@ -165,7 +165,7 @@ fn smooth_cov(dist: f32, aa: f32) -> f32 {
 }
 
 /// Renders an RGBA8 Option 2A Dark Tile app/tray icon using 4×4 supersampled SDF evaluation.
-pub fn render_app_icon_rgba(size: u32, host_online: bool) -> Vec<u8> {
+pub fn render_app_icon_rgba(size: u32, server_online: bool) -> Vec<u8> {
     let size = size.max(1);
     let mut out = vec![0u8; (size * size * 4) as usize];
 
@@ -182,9 +182,9 @@ pub fn render_app_icon_rgba(size: u32, host_online: bool) -> Vec<u8> {
         BRAND_ACCENT_DARK.b() as f32,
     ];
     const LIVE_GREEN: [f32; 3] = [
-        BRAND_HOST_LIVE.r() as f32,
-        BRAND_HOST_LIVE.g() as f32,
-        BRAND_HOST_LIVE.b() as f32,
+        BRAND_SERVER_LIVE.r() as f32,
+        BRAND_SERVER_LIVE.g() as f32,
+        BRAND_SERVER_LIVE.b() as f32,
     ];
     const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
 
@@ -211,7 +211,7 @@ pub fn render_app_icon_rgba(size: u32, host_online: bool) -> Vec<u8> {
 
                     let d_tile = sd_rounded_box(x - 64.0, y - 64.0, 60.0, 60.0, 28.0);
                     let tile_a = smooth_cov(d_tile, aa);
-                    if tile_a <= 0.0 && !host_online {
+                    if tile_a <= 0.0 && !server_online {
                         continue;
                     }
 
@@ -267,7 +267,7 @@ pub fn render_app_icon_rgba(size: u32, host_online: bool) -> Vec<u8> {
                         }
                     }
 
-                    if host_online {
+                    if server_online {
                         let d_dot_center = ((x - 102.0).powi(2) + (y - 102.0).powi(2)).sqrt();
                         let cutout_cov = smooth_cov(d_dot_center - 22.0, aa);
                         if cutout_cov > 0.0 {
@@ -319,6 +319,6 @@ mod tests {
 
         let non_empty_alpha = idle.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
         assert!(non_empty_alpha > 400, "icon should have substantial opaque coverage");
-        assert_ne!(idle, live, "host_online live dot must alter rendered tray pixels");
+        assert_ne!(idle, live, "server_online live dot must alter rendered tray pixels");
     }
 }

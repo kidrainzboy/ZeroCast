@@ -4,10 +4,10 @@ use zerocast_media::{
     AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, BgraToNv12Converter, D3D11Context,
     EncodedVideoFrame, EncoderMode, MediaFanoutBroker, MfEncoderConfig, MfVideoDecoder,
     MfVideoEncoder, Nv12StagingReader, OpusAudioDecoder, OpusAudioEncoder,
-    d3d11::create_bgra_texture_from_bytes,
+    convert_bgra_to_nv12_cpu, d3d11::create_bgra_texture_from_bytes,
 };
 use zerocast_net::{
-    HostIdentity, QuicClient, QuicHost, TofuStore, UdpSessionState, UdpTransport,
+    QuicClient, QuicServer, ServerIdentity, TofuStore, UdpSessionState, UdpTransport,
 };
 use zerocast_protocol::{
     ClientRole, MonitorInfo, UdpPacketType, VideoChunkHeader, VideoCodec, VideoReassembler,
@@ -67,16 +67,16 @@ async fn synthetic_d3d11_nv12_mf_encode_udp_decode_ssim() {
     let mut dst_reader = Nv12StagingReader::new(&ctx);
 
     // Loopback QUIC + encrypted UDP transport.
-    let id = HostIdentity::generate("media-test-host").unwrap();
-    let host_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
+    let id = ServerIdentity::generate("media-test-server").unwrap();
+    let server_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
     let client_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
-    let host = Arc::new(
-        QuicHost::bind(
+    let server = Arc::new(
+        QuicServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             &id,
-            "media-test-host",
+            "media-test-server",
             "pw",
-            host_udp.local_addr().unwrap().port(),
+            server_udp.local_addr().unwrap().port(),
             vec![MonitorInfo {
                 index: 0,
                 name: "SYNTH".into(),
@@ -90,11 +90,11 @@ async fn synthetic_d3d11_nv12_mf_encode_udp_decode_ssim() {
         )
         .unwrap(),
     );
-    let host_accept = host.clone();
-    let accept_task = tokio::spawn(async move { host_accept.accept_authenticated().await.unwrap() });
+    let server_accept = server.clone();
+    let accept_task = tokio::spawn(async move { server_accept.accept_authenticated().await.unwrap() });
     let client = QuicClient::connect_and_authenticate(
-        host.local_addr().unwrap(),
-        "media-test-host",
+        server.local_addr().unwrap(),
+        "media-test-server",
         "pw",
         ClientRole::Control,
         "test-client",
@@ -103,18 +103,18 @@ async fn synthetic_d3d11_nv12_mf_encode_udp_decode_ssim() {
     )
     .await
     .unwrap();
-    let host_conn = accept_task.await.unwrap();
+    let server_conn = accept_task.await.unwrap();
     let token = client.session.session_token;
 
-    host_udp.register_session(Arc::new(UdpSessionState::new_host(
+    server_udp.register_session(Arc::new(UdpSessionState::new_server(
         token,
-        &host_conn.session.udp_keys,
+        &server_conn.session.udp_keys,
         Some(client_udp.local_addr().unwrap()),
     )));
     client_udp.register_session(Arc::new(UdpSessionState::new_client(
         token,
         &client.session.udp_keys,
-        host_udp.local_addr().unwrap(),
+        server_udp.local_addr().unwrap(),
     )));
 
     let mut source_y_by_pts = std::collections::HashMap::new();
@@ -138,11 +138,11 @@ async fn synthetic_d3d11_nv12_mf_encode_udp_decode_ssim() {
         encoded_frames.len()
     );
 
-    let host_udp_tx = host_udp.clone();
+    let server_udp_tx = server_udp.clone();
     let total_expected = encoded_frames.len();
     let tx_task = tokio::spawn(async move {
         for f in encoded_frames {
-            host_udp_tx
+            server_udp_tx
                 .send_video_frame(
                     token,
                     0,
@@ -213,7 +213,7 @@ async fn synthetic_d3d11_nv12_mf_encode_udp_decode_ssim() {
     );
 
     client.connection.close(0u32.into(), b"done");
-    host.close();
+    server.close();
 }
 
 fn mean_abs_y_error(a: &zerocast_media::CpuNv12Frame, b: &zerocast_media::CpuNv12Frame) -> f64 {
@@ -384,5 +384,55 @@ fn software_encoder_and_decoder_roundtrip() {
     assert!(
         decoded_total >= 4,
         "expected >= 4 frames from software encoder/decoder roundtrip, got {decoded_total}"
+    );
+}
+
+#[test]
+fn cpu_bgra_nv12_software_encoder_decoder_roundtrip() {
+    let ctx = D3D11Context::default_hardware().expect("hardware D3D11Context");
+    let width = 640u32;
+    let height = 360u32;
+
+    let mut encoder = MfVideoEncoder::new_software_cpu_only(MfEncoderConfig {
+        width,
+        height,
+        fps: 30,
+        bitrate_bps: 4_000_000,
+        codec: VideoCodec::H264,
+    })
+    .expect("pure-CPU Software MfVideoEncoder");
+    let mut decoder = MfVideoDecoder::new_software(&ctx, VideoCodec::H264)
+        .expect("Software MfVideoDecoder");
+    let mut dst_reader = Nv12StagingReader::new(&ctx);
+
+    let mut src_by_pts = std::collections::HashMap::new();
+    let mut decoded_total = 0usize;
+    let mut max_mae = 0.0f64;
+
+    for i in 0..8u32 {
+        let pts_us = (i as u64 + 1) * 33_333;
+        let bgra = make_synthetic_bgra(width, height, i);
+        let nv12_cpu = convert_bgra_to_nv12_cpu(&bgra, width, height, pts_us);
+        src_by_pts.insert(pts_us, nv12_cpu.clone());
+        if let Some(enc) = encoder.encode_cpu_nv12(&nv12_cpu, i == 0 || i == 2).unwrap() {
+            let frames = decoder.decode_to_gpu(&enc).unwrap();
+            for gpu in &frames {
+                assert_eq!(gpu.width, width);
+                assert_eq!(gpu.height, height);
+                let dec_cpu = dst_reader.read_nv12(&gpu.texture, 0, gpu.pts_us).unwrap();
+                if let Some(src_cpu) = src_by_pts.get(&gpu.pts_us) {
+                    max_mae = max_mae.max(mean_abs_y_error(src_cpu, &dec_cpu));
+                }
+            }
+            decoded_total += frames.len();
+        }
+    }
+    assert!(
+        decoded_total >= 4,
+        "expected >= 4 frames from pure-CPU SW roundtrip, got {decoded_total}"
+    );
+    assert!(
+        max_mae < 20.0,
+        "pure-CPU decoded Y-plane MAE too high: {max_mae:.2}"
     );
 }

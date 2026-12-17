@@ -17,7 +17,10 @@ pub use error::SyncError;
 pub use folder_sync::{FolderSyncEngine, InFlightWrites, SyncFolderConfig, SyncStats};
 pub use ignore_rules::FolderIgnoreMatcher;
 pub use index::SyncIndex;
-pub use transfer::{TransferProgress, receive_file_resumable, send_file_resumable};
+pub use transfer::{
+    TransferProgress, receive_file_resumable, receive_file_resumable_with_progress,
+    send_file_resumable,
+};
 pub use wire::{
     SYNC_STREAM_MAGIC, SyncMessage, SyncMode, TRANSFER_STREAM_MAGIC, TransferMessage,
 };

@@ -33,33 +33,33 @@ pub fn ensure_crypto_provider() {
     });
 }
 
-/// Persistent Ed25519 self-signed X.509 identity for a ZeroCast Host.
+/// Persistent Ed25519 self-signed X.509 identity for a ZeroCast Server.
 #[derive(Clone)]
-pub struct HostIdentity {
+pub struct ServerIdentity {
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
     pub fingerprint: [u8; 32],
 }
 
-impl HostIdentity {
-    /// Generates a fresh Ed25519 self-signed certificate bound to `host_name`.
-    pub fn generate(host_name: &str) -> Result<Self, NetError> {
+impl ServerIdentity {
+    /// Generates a fresh Ed25519 self-signed certificate bound to `server_name`.
+    pub fn generate(server_name: &str) -> Result<Self, NetError> {
         let key_pair = KeyPair::generate_for(&PKCS_ED25519)
             .map_err(|e| NetError::Tls(format!("ed25519 keygen failed: {e}")))?;
 
         let mut sans = vec!["zerocast.local".to_string()];
-        if !host_name.is_empty() && host_name != "zerocast.local" {
-            sans.push(host_name.to_string());
+        if !server_name.is_empty() && server_name != "zerocast.local" {
+            sans.push(server_name.to_string());
         }
 
         let mut params = CertificateParams::new(sans)
             .map_err(|e| NetError::Tls(format!("cert params error: {e}")))?;
         params.distinguished_name.push(
             rcgen::DnType::CommonName,
-            if host_name.is_empty() {
-                "ZeroCast Host"
+            if server_name.is_empty() {
+                "ZeroCast Server"
             } else {
-                host_name
+                server_name
             },
         );
 
@@ -78,11 +78,11 @@ impl HostIdentity {
         })
     }
 
-    /// Loads `host_cert.der` + `host_key.der` from `dir`, or generates and persists them on first run.
-    pub fn load_or_create(dir: &Path, host_name: &str) -> Result<Self, NetError> {
+    /// Loads `server_cert.der` + `server_key.der` from `dir`, or generates and persists them on first run.
+    pub fn load_or_create(dir: &Path, server_name: &str) -> Result<Self, NetError> {
         fs::create_dir_all(dir)?;
-        let cert_path = dir.join("host_cert.der");
-        let key_path = dir.join("host_key.der");
+        let cert_path = dir.join("server_cert.der");
+        let key_path = dir.join("server_key.der");
 
         if cert_path.exists() && key_path.exists() {
             let cert_der = fs::read(&cert_path)?;
@@ -95,7 +95,7 @@ impl HostIdentity {
             });
         }
 
-        let identity = Self::generate(host_name)?;
+        let identity = Self::generate(server_name)?;
         fs::write(&cert_path, &identity.cert_der)?;
         fs::write(&key_path, &identity.key_der)?;
         Ok(identity)
@@ -113,7 +113,7 @@ impl HostIdentity {
     }
 }
 
-/// Trust-On-First-Use (TOFU) host certificate fingerprint store.
+/// Trust-On-First-Use (TOFU) server certificate fingerprint store.
 #[derive(Debug, Clone)]
 pub struct TofuStore {
     entries: Arc<RwLock<HashMap<String, String>>>,
@@ -129,7 +129,7 @@ impl TofuStore {
         }
     }
 
-    /// Loads or initializes `known_hosts.json` at `path`.
+    /// Loads or initializes `known_servers.json` at `path`.
     pub fn open(path: PathBuf) -> Result<Self, NetError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -146,12 +146,12 @@ impl TofuStore {
         })
     }
 
-    pub fn get(&self, host_key: &str) -> Option<String> {
-        self.entries.read().get(host_key).cloned()
+    pub fn get(&self, server_key: &str) -> Option<String> {
+        self.entries.read().get(server_key).cloned()
     }
 
-    pub fn pin(&self, host_key: impl Into<String>, fingerprint_hex: String) -> Result<(), NetError> {
-        let key = host_key.into();
+    pub fn pin(&self, server_key: impl Into<String>, fingerprint_hex: String) -> Result<(), NetError> {
+        let key = server_key.into();
         {
             let mut guard = self.entries.write();
             guard.insert(key, fingerprint_hex);
@@ -159,7 +159,7 @@ impl TofuStore {
         if let Some(path) = &self.backing_path {
             let snapshot = self.entries.read().clone();
             let json = serde_json::to_vec_pretty(&snapshot)
-                .map_err(|e| NetError::Tls(format!("known_hosts serialize failed: {e}")))?;
+                .map_err(|e| NetError::Tls(format!("known_servers serialize failed: {e}")))?;
             fs::write(path, json)?;
         }
         Ok(())
@@ -175,7 +175,7 @@ pub(crate) enum CertRejectReason {
 /// Custom `rustls` server certificate verifier implementing TOFU pinning by SHA-256 fingerprint.
 #[derive(Debug)]
 pub struct TofuCertVerifier {
-    host_key: String,
+    server_key: String,
     store: TofuStore,
     auto_trust_on_first_use: bool,
     supported_algs: WebPkiSupportedAlgorithms,
@@ -183,11 +183,11 @@ pub struct TofuCertVerifier {
 }
 
 impl TofuCertVerifier {
-    pub fn new(host_key: impl Into<String>, store: TofuStore, auto_trust_on_first_use: bool) -> Self {
+    pub fn new(server_key: impl Into<String>, store: TofuStore, auto_trust_on_first_use: bool) -> Self {
         ensure_crypto_provider();
         let supported_algs = ring_provider().signature_verification_algorithms;
         Self {
-            host_key: host_key.into(),
+            server_key: server_key.into(),
             store,
             auto_trust_on_first_use,
             supported_algs,
@@ -211,7 +211,7 @@ impl ServerCertVerifier for TofuCertVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let actual_fp = hex::encode(cert_fingerprint_sha256(end_entity.as_ref()));
 
-        if let Some(expected_fp) = self.store.get(&self.host_key) {
+        if let Some(expected_fp) = self.store.get(&self.server_key) {
             if expected_fp == actual_fp {
                 return Ok(ServerCertVerified::assertion());
             }
@@ -221,12 +221,12 @@ impl ServerCertVerifier for TofuCertVerifier {
             });
             return Err(rustls::Error::General(format!(
                 "TOFU fingerprint mismatch for {}: expected {}, got {}",
-                self.host_key, expected_fp, actual_fp
+                self.server_key, expected_fp, actual_fp
             )));
         }
 
         if self.auto_trust_on_first_use {
-            if let Err(err) = self.store.pin(&self.host_key, actual_fp) {
+            if let Err(err) = self.store.pin(&self.server_key, actual_fp) {
                 return Err(rustls::Error::General(format!(
                     "failed to persist TOFU fingerprint: {err}"
                 )));
@@ -238,8 +238,8 @@ impl ServerCertVerifier for TofuCertVerifier {
             actual: actual_fp.clone(),
         });
         Err(rustls::Error::General(format!(
-            "untrusted host {} ({})",
-            self.host_key, actual_fp
+            "untrusted server {} ({})",
+            self.server_key, actual_fp
         )))
     }
 
@@ -266,8 +266,8 @@ impl ServerCertVerifier for TofuCertVerifier {
     }
 }
 
-/// Builds a TLS 1.3 `quinn::ServerConfig` using the host's Ed25519 certificate.
-pub fn build_server_config(identity: &HostIdentity) -> Result<quinn::ServerConfig, NetError> {
+/// Builds a TLS 1.3 `quinn::ServerConfig` using the server's Ed25519 certificate.
+pub fn build_server_config(identity: &ServerIdentity) -> Result<quinn::ServerConfig, NetError> {
     ensure_crypto_provider();
 
     let cert = CertificateDer::from(identity.cert_der.clone());

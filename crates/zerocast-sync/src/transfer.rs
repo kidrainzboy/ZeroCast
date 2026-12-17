@@ -145,6 +145,20 @@ pub async fn receive_file_resumable(
     dest_dir: &Path,
     governor: &Arc<BandwidthGovernor>,
 ) -> Result<(PathBuf, usize), SyncError> {
+    receive_file_resumable_with_progress(send, recv, dest_dir, governor, |_| {}).await
+}
+
+/// Receives a resumable file offer while reporting live [`TransferProgress`] updates.
+pub async fn receive_file_resumable_with_progress<F>(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    dest_dir: &Path,
+    governor: &Arc<BandwidthGovernor>,
+    mut on_progress: F,
+) -> Result<(PathBuf, usize), SyncError>
+where
+    F: FnMut(&TransferProgress),
+{
     std::fs::create_dir_all(dest_dir)?;
 
     let (transfer_id, file_name, manifest) = match recv_sync_frame::<TransferMessage>(recv).await? {
@@ -192,6 +206,22 @@ pub async fn receive_file_resumable(
     }
 
     let missing_count = missing.len();
+    let mut transferred_bytes = manifest.size;
+    for &idx in &missing {
+        if let Some(c) = manifest.chunks.get(idx as usize) {
+            transferred_bytes = transferred_bytes.saturating_sub(c.len as u64);
+        }
+    }
+    let mut progress = TransferProgress {
+        transfer_id: transfer_id.clone(),
+        file_name: safe_name.clone(),
+        transferred_bytes,
+        total_bytes: manifest.size,
+        chunks_sent: 0,
+        total_chunks: manifest.chunks.len(),
+    };
+    on_progress(&progress);
+
     debug!(%safe_name, missing_count, total = manifest.chunks.len(), "sending ResumePlan");
 
     send_sync_frame(
@@ -230,6 +260,9 @@ pub async fn receive_file_resumable(
                     }
                     part_file.seek(SeekFrom::Start(expected.offset))?;
                     part_file.write_all(&data)?;
+                    progress.chunks_sent += 1;
+                    progress.transferred_bytes += data.len() as u64;
+                    on_progress(&progress);
                 }
                 TransferMessage::Error { reason, .. } => {
                     return Err(SyncError::TransferFailed(reason));

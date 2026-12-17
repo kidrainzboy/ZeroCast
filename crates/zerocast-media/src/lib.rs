@@ -1,5 +1,5 @@
 //! Native Windows GPU zero-copy media pipeline (DXGI, D3D11, Media Foundation HW MFT, WASAPI, Opus)
-//! plus 1-Encode-to-N-Subscribers Host fan-out broker.
+//! plus 1-Encode-to-N-Subscribers Server fan-out broker.
 
 pub mod audio;
 pub mod capture;
@@ -16,7 +16,8 @@ pub use audio::{
 pub use capture::{CaptureOutcome, DxgiCapturer, GdiDesktopCapturer};
 pub use d3d11::{
     BgraToNv12Converter, CpuNv12Frame, D3D11Context, GpuNv12Frame, Nv12StagingReader,
-    SharedGpuTexture, ensure_com_mta, ensure_mf_started, enumerate_monitors,
+    SharedGpuTexture, convert_bgra_to_nv12_cpu, enable_per_monitor_dpi_awareness, ensure_com_mta,
+    ensure_mf_started, enumerate_monitors, monitor_physical_dimensions,
 };
 pub use error::MediaError;
 pub use fanout::{MediaFanoutBroker, MediaSubscription};

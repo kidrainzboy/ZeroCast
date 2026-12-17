@@ -11,11 +11,13 @@ pub mod udp;
 
 pub use error::NetError;
 pub use ipc::{IpcPipeServer, send_ipc_request};
-pub use mdns::{DiscoveredHost, MdnsAdvertiser, MdnsBrowser};
+pub use mdns::{DiscoveredServer, MdnsAdvertiser, MdnsBrowser};
 pub use qos::BandwidthGovernor;
 pub use quic::{
-    AuthenticatedSession, ClientConnection, HostConnection, QuicClient, QuicHost,
+    AuthenticatedSession, ClientConnection, QuicClient, QuicServer, ServerConnection,
     recv_control_frame, send_control_frame,
 };
-pub use tls::{HostIdentity, TofuCertVerifier, TofuStore, build_client_config, build_server_config};
+pub use tls::{
+    ServerIdentity, TofuCertVerifier, TofuStore, build_client_config, build_server_config,
+};
 pub use udp::{UdpSessionState, UdpTransport};

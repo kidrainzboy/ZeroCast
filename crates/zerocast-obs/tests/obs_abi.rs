@@ -13,7 +13,7 @@ use zerocast_media::{
     MfVideoEncoder, OpusAudioEncoder, d3d11::create_bgra_texture_from_bytes,
 };
 use zerocast_net::{
-    HostIdentity, QuicHost, UdpSessionState, UdpTransport, recv_control_frame,
+    QuicServer, ServerIdentity, UdpSessionState, UdpTransport, recv_control_frame,
 };
 use zerocast_obs::{
     ffi::{
@@ -34,7 +34,7 @@ unsafe impl Send for SendInfo {}
 static REGISTERED_INFO: Mutex<Option<SendInfo>> = Mutex::new(None);
 static VIDEO_COUNT: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_COUNT: AtomicUsize = AtomicUsize::new(0);
-static MOCK_HOST_ADDR: Mutex<Option<CString>> = Mutex::new(None);
+static MOCK_SERVER_ADDR: Mutex<Option<CString>> = Mutex::new(None);
 static MOCK_PASSWORD: Mutex<Option<CString>> = Mutex::new(None);
 
 unsafe extern "C" fn mock_register_source_s(info: *const ObsSourceInfo, _size: usize) {
@@ -104,7 +104,7 @@ unsafe extern "C" fn mock_prop_list_add_int(
 unsafe extern "C" fn mock_data_get_string(_data: *mut ObsData, name: *const c_char) -> *const c_char {
     let key = unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("");
     match key {
-        "host_addr" => MOCK_HOST_ADDR
+        "server_addr" => MOCK_SERVER_ADDR
             .lock()
             .as_ref()
             .map_or(c"".as_ptr(), |s| s.as_ptr()),
@@ -234,15 +234,15 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
         "ZeroCast Screen"
     );
 
-    let host_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
-    let id = HostIdentity::generate("obs-test-host").unwrap();
-    let quic_host = Arc::new(
-        QuicHost::bind(
+    let server_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
+    let id = ServerIdentity::generate("obs-test-server").unwrap();
+    let quic_server = Arc::new(
+        QuicServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             &id,
-            "obs-test-host",
+            "obs-test-server",
             "obs-pw",
-            host_udp.local_addr().unwrap().port(),
+            server_udp.local_addr().unwrap().port(),
             vec![MonitorInfo {
                 index: 0,
                 name: "SYNTH".into(),
@@ -256,21 +256,21 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
         )
         .unwrap(),
     );
-    let quic_addr: SocketAddr = quic_host.local_addr().unwrap();
+    let quic_addr: SocketAddr = quic_server.local_addr().unwrap();
 
-    *MOCK_HOST_ADDR.lock() = Some(CString::new(quic_addr.to_string()).unwrap());
+    *MOCK_SERVER_ADDR.lock() = Some(CString::new(quic_addr.to_string()).unwrap());
     *MOCK_PASSWORD.lock() = Some(CString::new("obs-pw").unwrap());
 
-    let host_udp_rx = host_udp.clone();
-    let host_task = tokio::spawn(async move {
-        let mut conn = quic_host.accept_authenticated().await.unwrap();
+    let server_udp_rx = server_udp.clone();
+    let server_task = tokio::spawn(async move {
+        let mut conn = quic_server.accept_authenticated().await.unwrap();
         assert_eq!(conn.session.role, ClientRole::ObsViewOnly);
         let token = conn.session.session_token;
-        let state = Arc::new(UdpSessionState::new_host(token, &conn.session.udp_keys, None));
-        host_udp_rx.register_session(state.clone());
+        let state = Arc::new(UdpSessionState::new_server(token, &conn.session.udp_keys, None));
+        server_udp_rx.register_session(state.clone());
 
         // Receive hole punch + StartStream.
-        let _ = host_udp_rx.recv_packet().await.unwrap();
+        let _ = server_udp_rx.recv_packet().await.unwrap();
         let start = recv_control_frame(&mut conn.control_recv).await.unwrap();
         assert!(matches!(start, ControlMessage::StartStream(_)));
 
@@ -298,7 +298,7 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
             let pts_us = (i as u64 + 1) * 16_666;
             let nv12 = conv.convert(&bgra_tex).unwrap();
             if let Some(frame) = enc.encode_nv12(nv12, pts_us, i == 0).unwrap() {
-                host_udp_rx
+                server_udp_rx
                     .send_video_frame(
                         token,
                         0,
@@ -323,7 +323,7 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
             let mut apayload = Vec::with_capacity(AudioOpusHeader::SIZE + apkt.data.len());
             apayload.extend_from_slice(&ahdr.encode());
             apayload.extend_from_slice(&apkt.data);
-            host_udp_rx
+            server_udp_rx
                 .send_packet(token, UdpPacketType::AudioOpus, 0, 0, &apayload)
                 .await
                 .unwrap();
@@ -372,6 +372,6 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
         t_destroy.elapsed()
     );
 
-    let _ = host_task.await;
+    let _ = server_task.await;
     unsafe { obs_module_unload() };
 }

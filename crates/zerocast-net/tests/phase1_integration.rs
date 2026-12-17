@@ -5,8 +5,8 @@ use std::{
 };
 
 use zerocast_net::{
-    BandwidthGovernor, HostIdentity, MdnsAdvertiser, MdnsBrowser, NetError, QuicClient, QuicHost,
-    TofuStore, UdpSessionState, UdpTransport,
+    BandwidthGovernor, MdnsAdvertiser, MdnsBrowser, NetError, QuicClient, QuicServer,
+    ServerIdentity, TofuStore, UdpSessionState, UdpTransport,
 };
 use zerocast_protocol::{
     ClientRole, FeedbackPayload, MonitorInfo, UdpPacketType, VideoChunkHeader, VideoCodec,
@@ -29,33 +29,33 @@ fn test_monitors() -> Vec<MonitorInfo> {
 
 #[tokio::test]
 async fn quic_psk_auth_accept_and_reject_and_tofu() {
-    let id1 = HostIdentity::generate("test-host-1").unwrap();
+    let id1 = ServerIdentity::generate("test-server-1").unwrap();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let host1 = Arc::new(
-        QuicHost::bind(
+    let server1 = Arc::new(
+        QuicServer::bind(
             bind,
             &id1,
-            "test-host-1",
+            "test-server-1",
             "correct-horse-battery",
             27801,
             test_monitors(),
         )
         .unwrap(),
     );
-    let host1_addr = host1.local_addr().unwrap();
+    let server1_addr = server1.local_addr().unwrap();
 
-    let host1_accept = host1.clone();
+    let server1_accept = server1.clone();
     let accept_handle = tokio::spawn(async move {
         // First connection succeeds, second fails with wrong password.
-        let ok_conn = host1_accept.accept_authenticated().await.unwrap();
-        let bad_res = host1_accept.accept_authenticated().await;
+        let ok_conn = server1_accept.accept_authenticated().await.unwrap();
+        let bad_res = server1_accept.accept_authenticated().await;
         (ok_conn, bad_res)
     });
 
     let tofu = TofuStore::in_memory();
     let client_ok = QuicClient::connect_and_authenticate(
-        host1_addr,
-        "host-1-pin",
+        server1_addr,
+        "server-1-pin",
         "correct-horse-battery",
         ClientRole::Control,
         "client-a",
@@ -66,8 +66,8 @@ async fn quic_psk_auth_accept_and_reject_and_tofu() {
     .expect("valid PSK should authenticate");
 
     let err_bad = QuicClient::connect_and_authenticate(
-        host1_addr,
-        "host-1-pin",
+        server1_addr,
+        "server-1-pin",
         "wrong-password",
         ClientRole::Control,
         "client-b",
@@ -82,37 +82,37 @@ async fn quic_psk_auth_accept_and_reject_and_tofu() {
         "expected AuthRejected, got {err_bad:?}"
     );
 
-    let (host_ok_conn, host_bad_res) = accept_handle.await.unwrap();
-    assert!(host_bad_res.is_err());
+    let (server_ok_conn, server_bad_res) = accept_handle.await.unwrap();
+    assert!(server_bad_res.is_err());
     assert_eq!(
-        host_ok_conn.session.udp_keys, client_ok.session.udp_keys,
-        "Host and Client must derive identical UDP AEAD keys via TLS exporter"
+        server_ok_conn.session.udp_keys, client_ok.session.udp_keys,
+        "Server and Client must derive identical UDP AEAD keys via TLS exporter"
     );
 
     client_ok.connection.close(0u32.into(), b"done");
-    host1.close();
+    server1.close();
 
-    // Rotate host identity under same TOFU host_key -> must trigger CertFingerprintMismatch.
-    let id2 = HostIdentity::generate("test-host-1-rotated").unwrap();
-    let host2 = Arc::new(
-        QuicHost::bind(
+    // Rotate server identity under same TOFU server_key -> must trigger CertFingerprintMismatch.
+    let id2 = ServerIdentity::generate("test-server-1-rotated").unwrap();
+    let server2 = Arc::new(
+        QuicServer::bind(
             bind,
             &id2,
-            "test-host-1",
+            "test-server-1",
             "correct-horse-battery",
             27801,
             test_monitors(),
         )
         .unwrap(),
     );
-    let host2_addr = host2.local_addr().unwrap();
+    let server2_addr = server2.local_addr().unwrap();
 
-    let host2_accept = host2.clone();
-    let _accept2 = tokio::spawn(async move { host2_accept.accept_authenticated().await });
+    let server2_accept = server2.clone();
+    let _accept2 = tokio::spawn(async move { server2_accept.accept_authenticated().await });
 
     let err_tofu = QuicClient::connect_and_authenticate(
-        host2_addr,
-        "host-1-pin",
+        server2_addr,
+        "server-1-pin",
         "correct-horse-battery",
         ClientRole::ObsViewOnly,
         "obs",
@@ -126,33 +126,104 @@ async fn quic_psk_auth_accept_and_reject_and_tofu() {
         matches!(err_tofu, NetError::CertFingerprintMismatch { .. }),
         "expected CertFingerprintMismatch, got {err_tofu:?}"
     );
-    host2.close();
+    server2.close();
+}
+
+#[tokio::test]
+async fn quic_capability_flags_decouple_screen_sharing_and_sync() {
+    let id = ServerIdentity::generate("sync-only-server").unwrap();
+    let server = Arc::new(
+        QuicServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &id,
+            "sync-only-server",
+            "pw",
+            27801,
+            test_monitors(),
+        )
+        .unwrap(),
+    );
+    server.set_capabilities(false, true);
+    let addr = server.local_addr().unwrap();
+
+    let server_accept = server.clone();
+    let accept_task = tokio::spawn(async move {
+        let r1 = server_accept.accept_authenticated().await;
+        let r2 = server_accept.accept_authenticated().await;
+        let r3 = server_accept.accept_authenticated().await;
+        (r1.is_err(), r2.is_err(), r3)
+    });
+
+    let tofu = TofuStore::in_memory();
+    let ctrl_err = QuicClient::connect_and_authenticate(
+        addr,
+        "sync-only",
+        "pw",
+        ClientRole::Control,
+        "viewer",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .err()
+    .expect("Control role must be rejected when screen sharing is disabled");
+    assert!(matches!(ctrl_err, NetError::AuthRejected(_)));
+
+    let obs_err = QuicClient::connect_and_authenticate(
+        addr,
+        "sync-only",
+        "pw",
+        ClientRole::ObsViewOnly,
+        "obs",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .err()
+    .expect("ObsViewOnly role must be rejected when screen sharing is disabled");
+    assert!(matches!(obs_err, NetError::AuthRejected(_)));
+
+    let sync_ok = QuicClient::connect_and_authenticate(
+        addr,
+        "sync-only",
+        "pw",
+        ClientRole::FileSync,
+        "sync-peer",
+        tofu,
+        true,
+    )
+    .await
+    .expect("FileSync role must succeed when file sync is enabled");
+    let (r1, r2, r3) = accept_task.await.unwrap();
+    assert!(r1 && r2 && r3.is_ok());
+    sync_ok.connection.close(0u32.into(), b"done");
+    server.close();
 }
 
 #[tokio::test]
 async fn udp_aead_roundtrip_rtt_and_fec_recovery() {
-    let id = HostIdentity::generate("media-host").unwrap();
-    let host_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
+    let id = ServerIdentity::generate("media-server").unwrap();
+    let server_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
     let client_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
 
-    let host = Arc::new(
-        QuicHost::bind(
+    let server = Arc::new(
+        QuicServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             &id,
-            "media-host",
+            "media-server",
             "pw123",
-            host_udp.local_addr().unwrap().port(),
+            server_udp.local_addr().unwrap().port(),
             test_monitors(),
         )
         .unwrap(),
     );
 
-    let host_accept = host.clone();
-    let accept_task = tokio::spawn(async move { host_accept.accept_authenticated().await.unwrap() });
+    let server_accept = server.clone();
+    let accept_task = tokio::spawn(async move { server_accept.accept_authenticated().await.unwrap() });
 
     let client = QuicClient::connect_and_authenticate(
-        host.local_addr().unwrap(),
-        "media-host",
+        server.local_addr().unwrap(),
+        "media-server",
         "pw123",
         ClientRole::Control,
         "viewer",
@@ -161,20 +232,20 @@ async fn udp_aead_roundtrip_rtt_and_fec_recovery() {
     )
     .await
     .unwrap();
-    let host_conn = accept_task.await.unwrap();
+    let server_conn = accept_task.await.unwrap();
 
     let token = client.session.session_token;
-    let host_state = Arc::new(UdpSessionState::new_host(
+    let server_state = Arc::new(UdpSessionState::new_server(
         token,
-        &host_conn.session.udp_keys,
+        &server_conn.session.udp_keys,
         None,
     ));
     let client_state = Arc::new(UdpSessionState::new_client(
         token,
         &client.session.udp_keys,
-        host_udp.local_addr().unwrap(),
+        server_udp.local_addr().unwrap(),
     ));
-    host_udp.register_session(host_state.clone());
+    server_udp.register_session(server_state.clone());
     client_udp.register_session(client_state.clone());
 
     // Hole punch + RTT ping/pong.
@@ -182,14 +253,14 @@ async fn udp_aead_roundtrip_rtt_and_fec_recovery() {
         .send_feedback(token, &FeedbackPayload::ClientHelloHolePunch)
         .await
         .unwrap();
-    let (hdr, payload, _) = host_udp.recv_packet().await.unwrap();
+    let (hdr, payload, _) = server_udp.recv_packet().await.unwrap();
     assert_eq!(hdr.packet_type, UdpPacketType::Feedback);
     assert!(matches!(
         postcard::from_bytes::<FeedbackPayload>(&payload).unwrap(),
         FeedbackPayload::ClientHelloHolePunch
     ));
     assert_eq!(
-        host_state.remote_addr(),
+        server_state.remote_addr(),
         Some(client_udp.local_addr().unwrap())
     );
 
@@ -198,10 +269,10 @@ async fn udp_aead_roundtrip_rtt_and_fec_recovery() {
         .send_feedback(token, &FeedbackPayload::Ping { sent_us: 12345 })
         .await
         .unwrap();
-    let (hdr, payload, _) = host_udp.recv_packet().await.unwrap();
+    let (hdr, payload, _) = server_udp.recv_packet().await.unwrap();
     assert_eq!(hdr.packet_type, UdpPacketType::Feedback);
     if let FeedbackPayload::Ping { sent_us } = postcard::from_bytes(&payload).unwrap() {
-        host_udp
+        server_udp
             .send_feedback(
                 token,
                 &FeedbackPayload::Pong {
@@ -235,11 +306,11 @@ async fn udp_aead_roundtrip_rtt_and_fec_recovery() {
         expected_frames.push((frame_id, bytes));
     }
 
-    let host_udp_tx = host_udp.clone();
+    let server_udp_tx = server_udp.clone();
     let tx_frames = expected_frames.clone();
     let sender_task = tokio::spawn(async move {
         for (frame_id, bytes) in tx_frames {
-            host_udp_tx
+            server_udp_tx
                 .send_video_frame(
                     token,
                     0,
@@ -300,7 +371,7 @@ async fn udp_aead_roundtrip_rtt_and_fec_recovery() {
     assert_eq!(recovered_count, 50);
 
     client.connection.close(0u32.into(), b"done");
-    host.close();
+    server.close();
 }
 
 #[tokio::test]
@@ -309,14 +380,15 @@ async fn mdns_advertise_and_discover() {
     let browser = MdnsBrowser::start().unwrap();
     let mut rx = browser.subscribe();
 
-    let advertiser = MdnsAdvertiser::register(&unique_name, 27899, "0123456789abcdef", 2).unwrap();
+    let advertiser =
+        MdnsAdvertiser::register(&unique_name, 27899, "0123456789abcdef", 2, false, true).unwrap();
 
     let found = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             if let Some(hit) = rx
                 .borrow()
                 .iter()
-                .find(|h| h.host_name == unique_name)
+                .find(|h| h.server_name == unique_name)
                 .cloned()
             {
                 return hit;
@@ -327,12 +399,14 @@ async fn mdns_advertise_and_discover() {
         }
     })
     .await
-    .expect("mDNS host should be discovered within 6 seconds");
+    .expect("mDNS server should be discovered within 6 seconds");
 
     assert_eq!(found.port, 27899);
     assert_eq!(found.cert_fp_prefix, "0123456789abcdef");
     assert_eq!(found.monitors, 2);
     assert_eq!(found.protocol_ver, 1);
+    assert!(!found.screen_sharing);
+    assert!(found.file_sync);
 
     advertiser.shutdown();
     browser.shutdown();
@@ -370,4 +444,169 @@ async fn qos_bandwidth_governor_idle_active_and_backoff() {
 
     assert_eq!(gov.remove_active_stream(), 0);
     assert_eq!(gov.effective_limit_bps(), None);
+}
+
+#[tokio::test]
+async fn quic_separate_screen_and_sync_passwords_and_live_update() {
+    let id = ServerIdentity::generate("dual-pw-server").unwrap();
+    let server = Arc::new(
+        QuicServer::bind_with_passwords(
+            "127.0.0.1:0".parse().unwrap(),
+            &id,
+            "dual-pw-server",
+            "screen-secret",
+            "sync-secret",
+            27801,
+            test_monitors(),
+        )
+        .unwrap(),
+    );
+    let addr = server.local_addr().unwrap();
+
+    let server_accept = server.clone();
+    let accept_task = tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let mut results = Vec::new();
+        for _ in 0..8 {
+            match server_accept.accept_authenticated().await {
+                Ok(conn) => {
+                    results.push(true);
+                    kept.push(conn);
+                }
+                Err(_) => results.push(false),
+            }
+        }
+        (results, kept)
+    });
+
+    let tofu = TofuStore::in_memory();
+
+    // 1) Control & ObsViewOnly accept screen-secret, reject sync-secret.
+    let ctrl_ok = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "screen-secret",
+        ClientRole::Control,
+        "ctrl-ok",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .expect("Control should accept screen-secret");
+    ctrl_ok.connection.close(0u32.into(), b"done");
+
+    let ctrl_bad = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "sync-secret",
+        ClientRole::Control,
+        "ctrl-bad",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .err()
+    .expect("Control must reject sync-secret");
+    match &ctrl_bad {
+        NetError::AuthRejected(msg) => assert!(msg.contains("screen sharing password"), "{msg}"),
+        other => panic!("expected AuthRejected, got {other:?}"),
+    }
+
+    let obs_ok = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "screen-secret",
+        ClientRole::ObsViewOnly,
+        "obs-ok",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .expect("ObsViewOnly should accept screen-secret");
+    obs_ok.connection.close(0u32.into(), b"done");
+
+    // 2) FileSync accepts sync-secret, rejects screen-secret.
+    let sync_bad = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "screen-secret",
+        ClientRole::FileSync,
+        "sync-bad",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .err()
+    .expect("FileSync must reject screen-secret");
+    match &sync_bad {
+        NetError::AuthRejected(msg) => assert!(msg.contains("file sync password"), "{msg}"),
+        other => panic!("expected AuthRejected, got {other:?}"),
+    }
+
+    let sync_ok = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "sync-secret",
+        ClientRole::FileSync,
+        "sync-ok",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .expect("FileSync should accept sync-secret");
+    sync_ok.connection.close(0u32.into(), b"done");
+
+    // 3) Live password rotation affects subsequent connections immediately.
+    server.set_passwords("screen-secret-v2", "sync-secret-v2");
+
+    let ctrl_old_err = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "screen-secret",
+        ClientRole::Control,
+        "ctrl-old",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .err()
+    .expect("old screen password must fail after live update");
+    assert!(matches!(ctrl_old_err, NetError::AuthRejected(_)));
+
+    let ctrl_v2_ok = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "screen-secret-v2",
+        ClientRole::Control,
+        "ctrl-v2",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .expect("new screen password should succeed");
+    ctrl_v2_ok.connection.close(0u32.into(), b"done");
+
+    let sync_v2_ok = QuicClient::connect_and_authenticate(
+        addr,
+        "dual-pw",
+        "sync-secret-v2",
+        ClientRole::FileSync,
+        "sync-v2",
+        tofu,
+        true,
+    )
+    .await
+    .expect("new sync password should succeed");
+    sync_v2_ok.connection.close(0u32.into(), b"done");
+
+    let (results, _kept) = accept_task.await.unwrap();
+    assert_eq!(results, vec![true, false, true, false, true, false, true, true]);
+    server.close();
+}
+
+#[test]
+fn mdns_browser_starts_and_stops_without_tokio_runtime() {
+    let browser = MdnsBrowser::start().expect("MdnsBrowser::start should not require Tokio");
+    let _ = browser.snapshot();
+    browser.shutdown();
 }

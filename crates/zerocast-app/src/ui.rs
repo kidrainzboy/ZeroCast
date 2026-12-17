@@ -1,8 +1,8 @@
 use std::{
     collections::HashSet,
     net::SocketAddr,
-    path::PathBuf,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use egui::{Align, Margin, Stroke, TextWrapMode};
@@ -27,22 +27,24 @@ use shadcn_egui::components::separator::{Separator, separator};
 use shadcn_egui::components::slider::Slider;
 use shadcn_egui::components::spinner::Spinner;
 use shadcn_egui::components::switch::{Switch, SwitchSize};
+use shadcn_egui::components::tabs::{Tabs, TabsVariant};
 use shadcn_egui::components::text::TextLook;
 use shadcn_egui::components::tooltip::tooltip;
 use shadcn_egui::icons::lucide;
 use shadcn_egui::style::{Paint, Prop, Recipe, Role, State, TextSize, Weight};
 use shadcn_egui::{Theme, layout};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use zerocast_net::HostIdentity;
+use zerocast_net::ServerIdentity;
 use zerocast_protocol::{
-    DEFAULT_QUIC_PORT, InputEventPayload, IpcRequest, StreamConfig, VideoCodec,
+    DEFAULT_QUIC_PORT, InputEventPayload, IpcRequest, StreamConfig, SyncFolderSummary,
+    SyncPeerConfig, VideoCodec,
 };
 
 use crate::brand;
-use crate::i18n::{Language, tr};
+use crate::i18n::{Language, Strings, tr};
 use crate::session::{
     ConnectRequest, ConnectionState, RemoteSessionHandle, SessionBridge, SessionId,
-    detect_local_lan_ip, install_obs_plugin_from_app, obs_plugin_installed_path,
+    detect_local_lan_ip, install_obs_plugin_from_app, obs_plugin_installed_path, open_in_explorer,
 };
 use crate::settings::{ThemeMode, UiSettings};
 use crate::theme::{
@@ -53,6 +55,12 @@ const PAGE_PADDING: i8 = 24; // p-6
 const SIDEBAR_PADDING: i8 = 16; // p-4
 const SIDEBAR_WIDTH: f32 = 244.0;
 const CONTENT_MAX_WIDTH: f32 = 880.0;
+const HEADER_ACTION_INLINE_MIN_W: f32 = 560.0;
+const HEADER_MULTI_BTN_INLINE_MIN_W: f32 = 580.0;
+const LAN_BAR_INLINE_MIN_W: f32 = 540.0;
+const FOLDER_FOOTER_INLINE_MIN_W: f32 = 620.0;
+const DIALOG_PATH_INPUT_W: f32 = 220.0;
+const DIALOG_PW_INPUT_W: f32 = 160.0;
 const CONTROL_W: f32 = 300.0;
 const ICON_BTN_W: f32 = 32.0; // Nova ButtonSize::Icon
 const ITEM_GAP: f32 = 8.0; // gap-2
@@ -75,6 +83,7 @@ const TOAST_OFFSET: f32 = 16.0; // bottom-4 right-4
 const TOAST_WIDTH: f32 = 300.0;
 const OVERLAY_CARD_W: f32 = 420.0;
 const AUTH_DIALOG_W: f32 = 430.0;
+const SYNC_DIALOG_W: f32 = 580.0;
 const SPINNER_LG_PX: f32 = 24.0; // size-6
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 const TWO_COL_BREAKPOINT: f32 = 580.0;
@@ -82,7 +91,7 @@ const TWO_COL_BREAKPOINT: f32 = 580.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
     RemoteDesktop,
-    HostMode,
+    ServerMode,
     FilesAndSync,
     ObsPlugin,
     Settings,
@@ -108,7 +117,7 @@ pub struct UiFrameActions {
 #[derive(Debug, Clone)]
 pub struct AuthDialogState {
     pub open: bool,
-    pub host_name: String,
+    pub server_name: String,
     pub addr: String,
     pub password: String,
     pub remember_password: bool,
@@ -121,7 +130,7 @@ impl Default for AuthDialogState {
     fn default() -> Self {
         Self {
             open: false,
-            host_name: String::new(),
+            server_name: String::new(),
             addr: String::new(),
             password: String::new(),
             remember_password: true,
@@ -132,20 +141,66 @@ impl Default for AuthDialogState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct SyncFolderDialogState {
+    pub open: bool,
+    pub is_edit: bool,
+    pub original_folder_id: Option<String>,
+    pub folder_id: String,
+    pub folder_id_auto: bool,
+    pub root_dir: String,
+    pub mode_idx: usize,
+    pub paused: bool,
+    pub peers: Vec<SyncPeerConfig>,
+    pub selected_preset_idx: usize,
+    pub draft_peer_addr: String,
+    pub draft_peer_name: String,
+    pub draft_peer_password: String,
+    pub show_draft_password: bool,
+    pub error: Option<String>,
+}
+
+impl Default for SyncFolderDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            is_edit: false,
+            original_folder_id: None,
+            folder_id: String::new(),
+            folder_id_auto: true,
+            root_dir: String::new(),
+            mode_idx: 0,
+            paused: false,
+            peers: Vec::new(),
+            selected_preset_idx: 0,
+            draft_peer_addr: String::new(),
+            draft_peer_name: String::new(),
+            draft_peer_password: "zerocast".to_string(),
+            show_draft_password: false,
+            error: None,
+        }
+    }
+}
+
 pub struct AppUiState {
     pub active_tab: DashboardTab,
     pub settings: UiSettings,
     pub show_connect_password: bool,
-    pub show_host_password: bool,
+    pub show_server_password: bool,
+    pub show_sync_server_password: bool,
     pub auth_dialog: AuthDialogState,
-    pub adhoc_file_path: String,
-    pub sync_folder_id: String,
-    pub sync_root_dir: String,
-    pub sync_mode_idx: usize,
-    pub sync_peer_addr: String,
-    pub host_quic_port_str: String,
-    pub host_udp_port_str: String,
+    pub sync_dialog: SyncFolderDialogState,
+    pub files_sub_tab: usize,
+    pub adhoc_files: Vec<PathBuf>,
+    pub adhoc_target_idx: usize,
+    pub adhoc_target_addr: String,
+    pub adhoc_target_password: String,
+    pub show_adhoc_password: bool,
+    pub server_quic_port_str: String,
+    pub server_udp_port_str: String,
+    pub server_recv_dir_str: String,
     pub copied_feedback: Option<(CopyTarget, Instant)>,
+    pub copied_folder_id: Option<(String, Instant)>,
     pub obs_install_feedback: Option<(bool, String)>,
     pub obs_plugin_path: PathBuf,
     pub obs_installed: bool,
@@ -156,28 +211,39 @@ pub struct AppUiState {
 impl Default for AppUiState {
     fn default() -> Self {
         let settings = UiSettings::load();
-        let sync_peer_addr = settings.manual_addr.clone();
-        let host_quic_port_str = settings.host_quic_port.to_string();
-        let host_udp_port_str = settings.host_udp_port.to_string();
+        let adhoc_target_addr = settings.manual_addr.clone();
+        let adhoc_target_password = settings.sync_client_password.clone();
+        let server_quic_port_str = settings.server_quic_port.to_string();
+        let server_udp_port_str = settings.server_udp_port.to_string();
+        let server_recv_dir_str = if settings.server_recv_dir.trim().is_empty() {
+            UiSettings::default_recv_dir_path().display().to_string()
+        } else {
+            settings.server_recv_dir.clone()
+        };
         let obs_plugin_path = obs_plugin_installed_path();
         let obs_installed = obs_plugin_path.exists();
-        let config_dir_cached = HostIdentity::default_config_dir()
+        let config_dir_cached = ServerIdentity::default_config_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         Self {
             active_tab: DashboardTab::RemoteDesktop,
             settings,
             show_connect_password: false,
-            show_host_password: false,
+            show_server_password: false,
+            show_sync_server_password: false,
             auth_dialog: AuthDialogState::default(),
-            adhoc_file_path: String::new(),
-            sync_folder_id: "default-sync".to_string(),
-            sync_root_dir: String::new(),
-            sync_mode_idx: 0,
-            sync_peer_addr,
-            host_quic_port_str,
-            host_udp_port_str,
+            sync_dialog: SyncFolderDialogState::default(),
+            files_sub_tab: 0,
+            adhoc_files: Vec::new(),
+            adhoc_target_idx: 0,
+            adhoc_target_addr,
+            adhoc_target_password,
+            show_adhoc_password: false,
+            server_quic_port_str,
+            server_udp_port_str,
+            server_recv_dir_str,
             copied_feedback: None,
+            copied_folder_id: None,
             obs_install_feedback: None,
             obs_plugin_path,
             obs_installed,
@@ -187,7 +253,7 @@ impl Default for AppUiState {
     }
 }
 
-pub fn parse_host_addr(raw: &str) -> Result<SocketAddr, String> {
+pub fn parse_server_addr(raw: &str) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("empty address".to_string());
@@ -216,6 +282,57 @@ struct AddressBookEntry {
     cert_fp_prefix: Option<String>,
 }
 
+struct ServerPresetItem {
+    label: String,
+    addr: String,
+    display_name: String,
+    saved_sync_password: Option<String>,
+}
+
+fn sanitize_folder_id_slug(dir: &Path) -> String {
+    let raw = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("shared-folder");
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "shared-folder".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn format_sync_time(ts_unix: Option<u64>, s: &Strings) -> String {
+    let Some(ts) = ts_unix.filter(|&v| v > 0) else {
+        return s.never_synced_label.to_string();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let diff = now.saturating_sub(ts);
+    if diff < 10 {
+        "<10s".to_string()
+    } else if diff < 60 {
+        format!("{diff}s")
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else {
+        format!("{}h", diff / 3600)
+    }
+}
+
 impl AppUiState {
     fn is_copied(&self, ctx: &egui::Context, target: CopyTarget) -> bool {
         if let Some((t, until)) = self.copied_feedback
@@ -230,16 +347,88 @@ impl AppUiState {
         false
     }
 
+    fn is_folder_id_copied(&self, ctx: &egui::Context, folder_id: &str) -> bool {
+        if let Some((id, until)) = &self.copied_folder_id
+            && id == folder_id
+        {
+            let now = Instant::now();
+            if *until > now {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+                return true;
+            }
+        }
+        false
+    }
+
     fn set_copied(&mut self, ctx: &egui::Context, target: CopyTarget, text: String) {
         ctx.copy_text(text);
         self.copied_feedback = Some((target, Instant::now() + COPY_FEEDBACK_DURATION));
         ctx.request_repaint_after(COPY_FEEDBACK_DURATION);
     }
 
+    fn set_copied_folder_id(&mut self, ctx: &egui::Context, folder_id: String) {
+        ctx.copy_text(folder_id.clone());
+        self.copied_folder_id = Some((folder_id, Instant::now() + COPY_FEEDBACK_DURATION));
+        ctx.request_repaint_after(COPY_FEEDBACK_DURATION);
+    }
+
+    fn build_server_presets(&self, bridge: &SessionBridge) -> Vec<ServerPresetItem> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for srv in bridge.discovered.read().iter() {
+            if !srv.file_sync {
+                continue;
+            }
+            let Some(ip) = srv.addresses.first() else {
+                continue;
+            };
+            let addr = format!("{ip}:{}", srv.port);
+            if !seen.insert(addr.clone()) {
+                continue;
+            }
+            let saved_sync_pw = self.settings.saved_sync_passwords.get(&addr).cloned();
+            out.push(ServerPresetItem {
+                label: format!("{} ({addr}) • LAN", srv.server_name),
+                addr,
+                display_name: srv.server_name.clone(),
+                saved_sync_password: saved_sync_pw,
+            });
+        }
+        for saved in &self.settings.saved_servers {
+            if !seen.insert(saved.addr.clone()) {
+                continue;
+            }
+            out.push(ServerPresetItem {
+                label: format!("{} ({})", saved.name, saved.addr),
+                addr: saved.addr.clone(),
+                display_name: saved.name.clone(),
+                saved_sync_password: self.settings.saved_sync_passwords.get(&saved.addr).cloned(),
+            });
+        }
+        out
+    }
+
+    fn apply_recv_dir_change(&mut self, new_dir: String, bridge: &SessionBridge) {
+        let trimmed = new_dir.trim().to_string();
+        if trimmed.is_empty() {
+            self.settings.server_recv_dir.clear();
+            self.server_recv_dir_str = UiSettings::default_recv_dir_path().display().to_string();
+        } else {
+            self.settings.server_recv_dir = trimmed.clone();
+            self.server_recv_dir_str = trimmed.clone();
+        }
+        self.settings.save();
+        if bridge.daemon_info.read().online {
+            bridge.send_ipc(IpcRequest::SetRecvDir {
+                recv_dir: self.settings.server_recv_dir.clone(),
+            });
+        }
+    }
+
     fn build_connect_request(&self, addr: SocketAddr, password: String) -> ConnectRequest {
         ConnectRequest {
             addr,
-            host_key: addr.to_string(),
+            server_key: addr.to_string(),
             password,
             config: StreamConfig {
                 monitor_index: 0,
@@ -253,10 +442,10 @@ impl AppUiState {
         }
     }
 
-    fn open_auth_dialog(&mut self, host_name: String, addr_norm: String, monitors: u32) {
+    fn open_auth_dialog(&mut self, server_name: String, addr_norm: String, monitors: u32) {
         let saved = self
             .settings
-            .saved_hosts
+            .saved_servers
             .iter()
             .find(|h| h.addr == addr_norm);
         let (pw, remember) = match saved {
@@ -271,10 +460,10 @@ impl AppUiState {
         };
         self.auth_dialog = AuthDialogState {
             open: true,
-            host_name: if host_name.trim().is_empty() {
+            server_name: if server_name.trim().is_empty() {
                 addr_norm.clone()
             } else {
-                host_name
+                server_name
             },
             addr: addr_norm,
             password: pw,
@@ -285,9 +474,54 @@ impl AppUiState {
         };
     }
 
+    fn open_add_sync_dialog(&mut self) {
+        self.sync_dialog = SyncFolderDialogState {
+            open: true,
+            is_edit: false,
+            original_folder_id: None,
+            folder_id: String::new(),
+            folder_id_auto: true,
+            root_dir: String::new(),
+            mode_idx: 0,
+            paused: false,
+            peers: Vec::new(),
+            selected_preset_idx: 0,
+            draft_peer_addr: String::new(),
+            draft_peer_name: String::new(),
+            draft_peer_password: self.settings.sync_client_password.clone(),
+            show_draft_password: false,
+            error: None,
+        };
+    }
+
+    fn open_edit_sync_dialog(&mut self, summary: &SyncFolderSummary) {
+        let mode_idx = match summary.mode.as_str() {
+            "send-only" => 1,
+            "receive-only" => 2,
+            _ => 0,
+        };
+        self.sync_dialog = SyncFolderDialogState {
+            open: true,
+            is_edit: true,
+            original_folder_id: Some(summary.folder_id.clone()),
+            folder_id: summary.folder_id.clone(),
+            folder_id_auto: false,
+            root_dir: summary.root_dir.clone(),
+            mode_idx,
+            paused: summary.paused,
+            peers: summary.peer_configs.clone(),
+            selected_preset_idx: 0,
+            draft_peer_addr: String::new(),
+            draft_peer_name: String::new(),
+            draft_peer_password: self.settings.sync_client_password.clone(),
+            show_draft_password: false,
+            error: None,
+        };
+    }
+
     fn connect_or_prompt(
         &mut self,
-        host_name: String,
+        server_name: String,
         addr_raw: &str,
         monitors: u32,
         force_prompt: bool,
@@ -295,10 +529,10 @@ impl AppUiState {
         actions: &mut UiFrameActions,
     ) {
         let s = tr(self.settings.language);
-        let parsed = match parse_host_addr(addr_raw) {
+        let parsed = match parse_server_addr(addr_raw) {
             Ok(a) => a,
             Err(err) => {
-                self.open_auth_dialog(host_name, addr_raw.trim().to_string(), monitors);
+                self.open_auth_dialog(server_name, addr_raw.trim().to_string(), monitors);
                 self.auth_dialog.error = Some(format!("{}: {err}", s.err_invalid_addr));
                 return;
             }
@@ -310,38 +544,38 @@ impl AppUiState {
         }
 
         self.settings.manual_addr = addr_norm.clone();
-        self.sync_peer_addr = addr_norm.clone();
         self.settings.save();
 
         if !force_prompt
             && let Some(saved) = self
                 .settings
-                .saved_hosts
+                .saved_servers
                 .iter()
                 .find(|h| h.addr == addr_norm && h.remember_password)
                 .cloned()
             && let Some(pw) = saved.saved_password
             && !pw.is_empty()
         {
-            let name = if host_name.trim().is_empty() {
+            let name = if server_name.trim().is_empty() {
                 saved.name
             } else {
-                host_name
+                server_name
             };
             self.settings
-                .upsert_saved_host(name.clone(), addr_norm, true, Some(pw.clone()), monitors);
+                .upsert_saved_server(name.clone(), addr_norm, true, Some(pw.clone()), monitors);
             let req = self.build_connect_request(parsed, pw);
             actions.open_remote = Some((req, name));
             return;
         }
 
-        self.open_auth_dialog(host_name, addr_norm, monitors);
+        self.open_auth_dialog(server_name, addr_norm, monitors);
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) -> UiFrameActions {
         let mut actions = UiFrameActions::default();
         self.draw_dashboard_shell(ui, bridge, &mut actions);
         self.draw_auth_dialog(ui.ctx(), &mut actions);
+        self.draw_sync_folder_dialog(ui.ctx(), bridge);
         actions
     }
 
@@ -364,7 +598,7 @@ impl AppUiState {
                         .variant(ItemVariant::Muted)
                         .size(ItemSize::Sm)
                         .icon(lucide::MONITOR)
-                        .title(&self.auth_dialog.host_name)
+                        .title(&self.auth_dialog.server_name)
                         .description(format!("{} (QUIC / UDP)", self.auth_dialog.addr))
                         .show(ui, |_| {});
 
@@ -434,20 +668,20 @@ impl AppUiState {
             return;
         }
         if submit {
-            match parse_host_addr(&self.auth_dialog.addr) {
+            match parse_server_addr(&self.auth_dialog.addr) {
                 Ok(addr) => {
                     let addr_norm = addr.to_string();
-                    let name = if self.auth_dialog.host_name.trim().is_empty() {
+                    let name = if self.auth_dialog.server_name.trim().is_empty() {
                         addr_norm.clone()
                     } else {
-                        self.auth_dialog.host_name.clone()
+                        self.auth_dialog.server_name.clone()
                     };
                     let pw = self.auth_dialog.password.clone();
                     let remember = self.auth_dialog.remember_password;
                     let monitors = self.auth_dialog.monitors;
                     self.settings.password = pw.clone();
                     self.settings.manual_addr = addr_norm.clone();
-                    self.settings.upsert_saved_host(
+                    self.settings.upsert_saved_server(
                         name.clone(),
                         addr_norm,
                         remember,
@@ -466,6 +700,356 @@ impl AppUiState {
             }
         } else {
             self.auth_dialog.open = open;
+        }
+    }
+
+    fn draw_sync_folder_dialog(&mut self, ctx: &egui::Context, bridge: &SessionBridge) {
+        if !self.sync_dialog.open {
+            return;
+        }
+        let s = tr(self.settings.language);
+        let presets = self.build_server_presets(bridge);
+        let mut preset_labels: Vec<String> = vec![s.manual_entry_option.to_string()];
+        preset_labels.extend(presets.iter().map(|p| p.label.clone()));
+        let preset_refs: Vec<&str> = preset_labels.iter().map(String::as_str).collect();
+        if self.sync_dialog.selected_preset_idx >= preset_refs.len() {
+            self.sync_dialog.selected_preset_idx = 0;
+        }
+
+        let mut open = self.sync_dialog.open;
+        let mut submit = false;
+        let mut cancel = false;
+        let title = if self.sync_dialog.is_edit {
+            s.sync_dialog_edit_title
+        } else {
+            s.sync_dialog_add_title
+        };
+
+        Dialog::new("zc_sync_folder_dialog", title)
+            .description(s.sync_dialog_desc)
+            .width(SYNC_DIALOG_W)
+            .show(ctx, &mut open, |ui| {
+                layout::vstack(ui, CARD_GAP, |ui| {
+                    FieldGroup::new().show(ui, |ui| {
+                        Field::new().responsive(true).label(s.local_dir_label).show(ui, |ui| {
+                            layout::row(ui, ITEM_GAP, |ui| {
+                                ui.add(
+                                    Input::new(&mut self.sync_dialog.root_dir)
+                                        .monospace(true)
+                                        .max_width(DIALOG_PATH_INPUT_W)
+                                        .hint(s.local_dir_hint),
+                                );
+                                if ui
+                                    .add(
+                                        Button::new(s.browse_btn)
+                                            .icon(lucide::FOLDER_OPEN)
+                                            .variant(ButtonVariant::Outline),
+                                    )
+                                    .clicked()
+                                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    self.sync_dialog.root_dir = dir.display().to_string();
+                                    if !self.sync_dialog.is_edit
+                                        && (self.sync_dialog.folder_id_auto
+                                            || self.sync_dialog.folder_id.trim().is_empty())
+                                    {
+                                        self.sync_dialog.folder_id = sanitize_folder_id_slug(&dir);
+                                        self.sync_dialog.folder_id_auto = true;
+                                    }
+                                }
+                            });
+                        });
+
+                        Field::new().responsive(true).label(s.folder_id_label).show(ui, |ui| {
+                            if ui
+                                .add(
+                                    Input::new(&mut self.sync_dialog.folder_id)
+                                        .monospace(true)
+                                        .max_width(CONTROL_W)
+                                        .hint(s.folder_id_hint),
+                                )
+                                .changed()
+                            {
+                                self.sync_dialog.folder_id_auto = false;
+                            }
+                        });
+
+                        Field::new().responsive(true).label(s.sync_mode_label).show(ui, |ui| {
+                            ui.add(
+                                Select::new(
+                                    "zc_dlg_sync_mode",
+                                    &mut self.sync_dialog.mode_idx,
+                                    &[s.sync_two_way, s.sync_send_only, s.sync_recv_only],
+                                )
+                                .width(CONTROL_W),
+                            );
+                        });
+                    });
+
+                    ui.add(FieldSeparator::new().content(s.sync_dialog_peers_title));
+
+                    FieldGroup::new().show(ui, |ui| {
+                        if !presets.is_empty() {
+                            Field::new()
+                                .responsive(true)
+                                .label(s.sync_dialog_pick_server)
+                                .show(ui, |ui| {
+                                    if ui
+                                        .add(
+                                            Select::new(
+                                                "zc_dlg_peer_preset",
+                                                &mut self.sync_dialog.selected_preset_idx,
+                                                &preset_refs,
+                                            )
+                                            .width(CONTROL_W),
+                                        )
+                                        .changed()
+                                        && self.sync_dialog.selected_preset_idx > 0
+                                        && let Some(p) =
+                                            presets.get(self.sync_dialog.selected_preset_idx - 1)
+                                    {
+                                        self.sync_dialog.draft_peer_addr = p.addr.clone();
+                                        self.sync_dialog.draft_peer_name = p.display_name.clone();
+                                        self.sync_dialog.draft_peer_password = p
+                                            .saved_sync_password
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                self.settings.sync_client_password.clone()
+                                            });
+                                    }
+                                });
+                        }
+
+                        Field::new().responsive(true).label(s.peer_addr_label).show(ui, |ui| {
+                            ui.add(
+                                Input::new(&mut self.sync_dialog.draft_peer_addr)
+                                    .monospace(true)
+                                    .max_width(CONTROL_W)
+                                    .hint(s.server_addr_hint),
+                            );
+                        });
+
+                        Field::new().responsive(true).label(s.peer_password_label).show(ui, |ui| {
+                            layout::wrap_row(ui, ITEM_GAP, |ui| {
+                                ui.add(
+                                    Input::new(&mut self.sync_dialog.draft_peer_password)
+                                        .password(!self.sync_dialog.show_draft_password)
+                                        .max_width(DIALOG_PW_INPUT_W)
+                                        .hint(s.sync_password_hint),
+                                );
+                                let eye_icon = if self.sync_dialog.show_draft_password {
+                                    lucide::EYE_OFF
+                                } else {
+                                    lucide::EYE
+                                };
+                                let eye_btn = ui.add(
+                                    Button::new(s.show_pw_tooltip)
+                                        .icon(eye_icon)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Icon),
+                                );
+                                tooltip(eye_btn.clone(), s.show_pw_tooltip);
+                                if eye_btn.clicked() {
+                                    self.sync_dialog.show_draft_password =
+                                        !self.sync_dialog.show_draft_password;
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(s.add_peer_btn)
+                                            .icon(lucide::PLUS)
+                                            .variant(ButtonVariant::Secondary)
+                                            .size(ButtonSize::Sm),
+                                    )
+                                    .clicked()
+                                {
+                                    match parse_server_addr(&self.sync_dialog.draft_peer_addr) {
+                                        Ok(addr) => {
+                                            let addr_norm = addr.to_string();
+                                            let display_name =
+                                                if self.sync_dialog.draft_peer_name.trim().is_empty()
+                                                {
+                                                    presets
+                                                        .iter()
+                                                        .find(|p| p.addr == addr_norm)
+                                                        .map(|p| p.display_name.clone())
+                                                        .unwrap_or_else(|| addr_norm.clone())
+                                                } else {
+                                                    self.sync_dialog.draft_peer_name.clone()
+                                                };
+                                            let peer_pw = self.sync_dialog.draft_peer_password.clone();
+                                            self.settings.sync_client_password = peer_pw.clone();
+                                            self.settings
+                                                .saved_sync_passwords
+                                                .insert(addr_norm.clone(), peer_pw.clone());
+                                            self.settings.save();
+                                            let new_peer = SyncPeerConfig {
+                                                addr: addr_norm.clone(),
+                                                password: peer_pw,
+                                                display_name,
+                                            };
+                                            if let Some(existing) = self
+                                                .sync_dialog
+                                                .peers
+                                                .iter_mut()
+                                                .find(|p| p.addr == addr_norm)
+                                            {
+                                                *existing = new_peer;
+                                            } else {
+                                                self.sync_dialog.peers.push(new_peer);
+                                            }
+                                            self.sync_dialog.draft_peer_addr.clear();
+                                            self.sync_dialog.draft_peer_name.clear();
+                                            self.sync_dialog.selected_preset_idx = 0;
+                                            self.sync_dialog.error = None;
+                                        }
+                                        Err(err) => {
+                                            self.sync_dialog.error =
+                                                Some(format!("{}: {err}", s.err_invalid_addr));
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    if self.sync_dialog.peers.is_empty() {
+                        muted_or_destructive_text(ui, s.passive_server_hint, false);
+                    } else {
+                        let mut remove_idx: Option<usize> = None;
+                        ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
+                            for (idx, peer) in self.sync_dialog.peers.iter().enumerate() {
+                                if idx > 0 {
+                                    item_separator(ui);
+                                }
+                                Item::new()
+                                    .id_salt(("zc_dlg_peer_row", idx))
+                                    .size(ItemSize::Xs)
+                                    .icon(lucide::SERVER)
+                                    .title(&peer.display_name)
+                                    .description(&peer.addr)
+                                    .show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                Button::new(s.remove_btn)
+                                                    .icon(lucide::TRASH_2)
+                                                    .variant(DANGER_OUTLINE)
+                                                    .size(ButtonSize::IconSm),
+                                            )
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                            }
+                        });
+                        if let Some(idx) = remove_idx {
+                            self.sync_dialog.peers.remove(idx);
+                        }
+                    }
+
+                    if let Some(err) = &self.sync_dialog.error {
+                        ui.add(
+                            Alert::new()
+                                .variant(AlertVariant::Destructive)
+                                .icon(lucide::CIRCLE_ALERT)
+                                .title(s.err_prefix)
+                                .description(err),
+                        );
+                    }
+                });
+
+                dialog::footer(ui, |ui| {
+                    if ui
+                        .add(Button::new(s.cancel_btn).variant(ButtonVariant::Outline))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                    if ui
+                        .add(Button::new(s.save_folder_btn).icon(lucide::CHECK))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.sync_dialog.open = false;
+            return;
+        }
+        if submit {
+            let folder_id = self.sync_dialog.folder_id.trim().to_string();
+            let root_dir = self.sync_dialog.root_dir.trim().to_string();
+            if folder_id.is_empty() || root_dir.is_empty() {
+                self.sync_dialog.error = Some(s.err_folder_required.to_string());
+                self.sync_dialog.open = true;
+                return;
+            }
+            // If user typed a draft peer address and forgot to click "+ Add Peer", include it seamlessly!
+            if !self.sync_dialog.draft_peer_addr.trim().is_empty() {
+                match parse_server_addr(&self.sync_dialog.draft_peer_addr) {
+                    Ok(addr) => {
+                        let addr_norm = addr.to_string();
+                        let display_name = if self.sync_dialog.draft_peer_name.trim().is_empty() {
+                            addr_norm.clone()
+                        } else {
+                            self.sync_dialog.draft_peer_name.clone()
+                        };
+                        let peer_pw = self.sync_dialog.draft_peer_password.clone();
+                        self.settings.sync_client_password = peer_pw.clone();
+                        self.settings
+                            .saved_sync_passwords
+                            .insert(addr_norm.clone(), peer_pw.clone());
+                        if !self.sync_dialog.peers.iter().any(|p| p.addr == addr_norm) {
+                            self.sync_dialog.peers.push(SyncPeerConfig {
+                                addr: addr_norm,
+                                password: peer_pw,
+                                display_name,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.sync_dialog.error = Some(format!("{}: {err}", s.err_invalid_addr));
+                        self.sync_dialog.open = true;
+                        return;
+                    }
+                }
+            }
+
+            if let Some(orig) = &self.sync_dialog.original_folder_id
+                && orig != &folder_id
+            {
+                bridge.send_ipc(IpcRequest::RemoveSyncFolder {
+                    folder_id: orig.clone(),
+                });
+            }
+
+            let mode_str = match self.sync_dialog.mode_idx {
+                1 => "send-only",
+                2 => "receive-only",
+                _ => "two-way",
+            };
+            self.settings.sync_auto_start = true;
+            self.settings.save();
+            bridge.send_ipc_ensuring_sync(
+                IpcRequest::UpsertSyncFolder {
+                    folder_id,
+                    root_dir,
+                    mode: mode_str.to_string(),
+                    paused: self.sync_dialog.paused,
+                    peers: self.sync_dialog.peers.clone(),
+                },
+                self.settings.server_password.clone(),
+                self.settings.sync_server_password.clone(),
+                self.settings.server_quic_port,
+                self.settings.server_udp_port,
+                self.settings.server_recv_dir.clone(),
+            );
+            self.sync_dialog.open = false;
+            self.sync_dialog.error = None;
+        } else {
+            self.sync_dialog.open = open;
         }
     }
 
@@ -511,7 +1095,7 @@ impl AppUiState {
                     layout::vstack(ui, COMPACT_GAP, |ui| {
                         let nav_items = [
                             (DashboardTab::RemoteDesktop, lucide::MONITOR, s.nav_remote),
-                            (DashboardTab::HostMode, lucide::RADIO, s.nav_host),
+                            (DashboardTab::ServerMode, lucide::RADIO, s.nav_server),
                             (DashboardTab::FilesAndSync, lucide::FOLDER_SYNC, s.nav_files),
                             (DashboardTab::ObsPlugin, lucide::CLAPPERBOARD, s.nav_obs),
                             (DashboardTab::Settings, lucide::SETTINGS, s.nav_settings),
@@ -533,7 +1117,7 @@ impl AppUiState {
                             {
                                 self.active_tab = tab;
                                 match tab {
-                                    DashboardTab::HostMode | DashboardTab::FilesAndSync => {
+                                    DashboardTab::ServerMode | DashboardTab::FilesAndSync => {
                                         bridge.refresh_ipc();
                                     }
                                     DashboardTab::ObsPlugin => {
@@ -546,27 +1130,48 @@ impl AppUiState {
                     });
                 });
 
-                // Bottom: Host status + Language / Theme quick controls
+                // Bottom: Independent Server & Sync statuses + Language / Theme quick controls
                 ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
                     layout::vstack(ui, ITEM_GAP, |ui| {
                         separator(ui);
 
-                        let daemon_online = bridge.daemon_info.read().online;
-                        let status_badge = if daemon_online {
-                            Badge::new(s.host_online_badge)
-                                .icon(lucide::RADIO)
-                                .variant(BADGE_SUCCESS)
-                                .link(true)
-                        } else {
-                            Badge::new(s.host_offline_badge)
-                                .icon(lucide::RADIO)
-                                .variant(BadgeVariant::Outline)
-                                .link(true)
-                        };
-                        if ui.add(status_badge).clicked() {
-                            self.active_tab = DashboardTab::HostMode;
-                            bridge.refresh_ipc();
-                        }
+                        let d = bridge.daemon_info.read().clone();
+                        let screen_on = d.online && d.screen_sharing_enabled;
+                        let sync_on = d.online && d.file_sync_enabled;
+
+                        layout::wrap_row(ui, COMPACT_GAP, |ui| {
+                            let srv_badge = if screen_on {
+                                Badge::new(s.server_online_badge)
+                                    .icon(lucide::RADIO)
+                                    .variant(BADGE_SUCCESS)
+                                    .link(true)
+                            } else {
+                                Badge::new(s.server_offline_badge)
+                                    .icon(lucide::RADIO)
+                                    .variant(BadgeVariant::Outline)
+                                    .link(true)
+                            };
+                            if ui.add(srv_badge).clicked() {
+                                self.active_tab = DashboardTab::ServerMode;
+                                bridge.refresh_ipc();
+                            }
+
+                            let sync_badge = if sync_on {
+                                Badge::new(s.sync_online_badge)
+                                    .icon(lucide::FOLDER_SYNC)
+                                    .variant(BADGE_TELEMETRY)
+                                    .link(true)
+                            } else {
+                                Badge::new(s.sync_offline_badge)
+                                    .icon(lucide::FOLDER_SYNC)
+                                    .variant(BadgeVariant::Outline)
+                                    .link(true)
+                            };
+                            if ui.add(sync_badge).clicked() {
+                                self.active_tab = DashboardTab::FilesAndSync;
+                                bridge.refresh_ipc();
+                            }
+                        });
 
                         let cur_lang = self.settings.language;
                         let is_dark = ui.ctx().theme() == egui::Theme::Dark;
@@ -636,35 +1241,41 @@ impl AppUiState {
             .frame(
                 egui::Frame::new()
                     .fill(p.background)
-                    .inner_margin(Margin::same(PAGE_PADDING)),
+                    .inner_margin(Margin::ZERO),
             )
             .show(ui, |ui| {
-                ScrollArea::vertical().show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        let w = layout::capped_width(ui, CONTENT_MAX_WIDTH, 0.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(w, 0.0),
-                            egui::Layout::top_down(Align::Min),
-                            |ui| match self.active_tab {
-                                DashboardTab::RemoteDesktop => {
-                                    self.draw_remote_desktop_tab(ui, bridge, actions);
-                                }
-                                DashboardTab::HostMode => {
-                                    self.draw_host_tab(ui, bridge);
-                                }
-                                DashboardTab::FilesAndSync => {
-                                    self.draw_files_sync_tab(ui, bridge);
-                                }
-                                DashboardTab::ObsPlugin => {
-                                    self.draw_obs_tab(ui);
-                                }
-                                DashboardTab::Settings => {
-                                    self.draw_settings_tab(ui, actions);
-                                }
-                            },
-                        );
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin::same(PAGE_PADDING))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    let w = layout::capped_width(ui, CONTENT_MAX_WIDTH, 0.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(w, 0.0),
+                                        egui::Layout::top_down(Align::Min),
+                                        |ui| match self.active_tab {
+                                            DashboardTab::RemoteDesktop => {
+                                                self.draw_remote_desktop_tab(ui, bridge, actions);
+                                            }
+                                            DashboardTab::ServerMode => {
+                                                self.draw_server_tab(ui, bridge);
+                                            }
+                                            DashboardTab::FilesAndSync => {
+                                                self.draw_files_sync_tab(ui, bridge);
+                                            }
+                                            DashboardTab::ObsPlugin => {
+                                                self.draw_obs_tab(ui);
+                                            }
+                                            DashboardTab::Settings => {
+                                                self.draw_settings_tab(ui, actions);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
                     });
-                });
             });
     }
 
@@ -688,7 +1299,7 @@ impl AppUiState {
                     layout::vstack(ui, ITEM_GAP, |ui| {
                         let addr_trimmed = self.settings.manual_addr.trim();
                         let addr_invalid =
-                            !addr_trimmed.is_empty() && parse_host_addr(addr_trimmed).is_err();
+                            !addr_trimmed.is_empty() && parse_server_addr(addr_trimmed).is_err();
                         layout::space_between(
                             ui,
                             |ui| {
@@ -736,28 +1347,27 @@ impl AppUiState {
             // Card 2: Active Remote Windows (shown when >= 1 session is open)
             if !active_sessions.is_empty() {
                 Card::new().show(ui, |ui| {
-                    card_header_with_action(
+                    responsive_card_header(
                         ui,
                         s.active_sessions_title,
                         s.active_sessions_desc,
+                        HEADER_ACTION_INLINE_MIN_W,
                         |ui| {
-                            layout::row(ui, ITEM_GAP, |ui| {
-                                ui.add(
-                                    Badge::new(active_sessions.len().to_string())
-                                        .variant(BADGE_SUCCESS),
-                                );
-                                if active_sessions.len() >= 2
-                                    && ui
-                                        .add(
-                                            Button::new(s.disconnect_all_btn)
-                                                .variant(DANGER_OUTLINE)
-                                                .size(ButtonSize::Sm),
-                                        )
-                                        .clicked()
-                                {
-                                    actions.close_all_sessions = true;
-                                }
-                            });
+                            ui.add(
+                                Badge::new(active_sessions.len().to_string())
+                                    .variant(BADGE_SUCCESS),
+                            );
+                            if active_sessions.len() >= 2
+                                && ui
+                                    .add(
+                                        Button::new(s.disconnect_all_btn)
+                                            .variant(DANGER_OUTLINE)
+                                            .size(ButtonSize::Sm),
+                                    )
+                                    .clicked()
+                            {
+                                actions.close_all_sessions = true;
+                            }
                         },
                     );
                     separator(ui);
@@ -769,7 +1379,7 @@ impl AppUiState {
                                 }
                                 let st = sess.state.read().clone();
                                 let m = sess.metrics.read().clone();
-                                let host_name = sess.display_name.read().clone();
+                                let server_name = sess.display_name.read().clone();
                                 let desc = match &st {
                                     ConnectionState::Connected { .. } if m.width > 0 => format!(
                                         "{} • {}x{} • {:.0} FPS • {:.1} ms",
@@ -796,7 +1406,7 @@ impl AppUiState {
                                     .id_salt(("zc_active_sess", sess.id))
                                     .size(ItemSize::Sm)
                                     .icon(lucide::MONITOR)
-                                    .title(&host_name)
+                                    .title(&server_name)
                                     .description(desc)
                                     .show(ui, |ui| {
                                         if ui
@@ -827,30 +1437,33 @@ impl AppUiState {
                 });
             }
 
-            // Card 3: VNC Address Book & LAN Hosts Grid
+            // Card 3: VNC Address Book & LAN Servers Grid
             let discovered = bridge.discovered.read().clone();
             let mut entries: Vec<AddressBookEntry> = Vec::new();
             let mut seen_addrs: HashSet<String> = HashSet::new();
 
-            for host in &discovered {
-                let Some(ip) = host.addresses.first() else {
+            for srv in &discovered {
+                if !srv.screen_sharing {
+                    continue;
+                }
+                let Some(ip) = srv.addresses.first() else {
                     continue;
                 };
-                let addr = format!("{ip}:{}", host.port);
-                let saved = self.settings.saved_hosts.iter().find(|h| h.addr == addr);
+                let addr = format!("{ip}:{}", srv.port);
+                let saved = self.settings.saved_servers.iter().find(|h| h.addr == addr);
                 seen_addrs.insert(addr.clone());
                 entries.push(AddressBookEntry {
-                    name: host.host_name.clone(),
+                    name: srv.server_name.clone(),
                     addr,
-                    monitors: host.monitors,
+                    monitors: srv.monitors,
                     is_lan_online: true,
                     is_saved: saved.is_some(),
                     remember_password: saved.is_some_and(|h| h.remember_password),
-                    cert_fp_prefix: Some(host.cert_fp_prefix.clone()),
+                    cert_fp_prefix: Some(srv.cert_fp_prefix.clone()),
                 });
             }
 
-            for saved in &self.settings.saved_hosts {
+            for saved in &self.settings.saved_servers {
                 if seen_addrs.insert(saved.addr.clone()) {
                     entries.push(AddressBookEntry {
                         name: saved.name.clone(),
@@ -865,16 +1478,20 @@ impl AppUiState {
             }
 
             Card::new().show(ui, |ui| {
-                card_header_with_action(ui, s.address_book_title, s.address_book_desc, |ui| {
-                    layout::row(ui, ITEM_GAP, |ui| {
+                responsive_card_header(
+                    ui,
+                    s.address_book_title,
+                    s.address_book_desc,
+                    420.0,
+                    |ui| {
                         if discovered.is_empty() {
                             ui.add(Spinner::new());
                         }
                         ui.add(
                             Badge::new(entries.len().to_string()).variant(BadgeVariant::Secondary),
                         );
-                    });
-                });
+                    },
+                );
                 separator(ui);
                 card_content(ui, |ui| {
                     if entries.is_empty() {
@@ -896,7 +1513,7 @@ impl AppUiState {
                                 ui.columns(cols, |columns| {
                                     for (col_idx, entry) in chunk.iter().enumerate() {
                                         let col_ui = &mut columns[col_idx];
-                                        let active_sess = parse_host_addr(&entry.addr)
+                                        let active_sess = parse_server_addr(&entry.addr)
                                             .ok()
                                             .and_then(|a| bridge.find_session_by_addr(a));
 
@@ -1058,7 +1675,7 @@ impl AppUiState {
                         });
 
                         if let Some(addr) = to_remove {
-                            self.settings.remove_saved_host(&addr);
+                            self.settings.remove_saved_server(&addr);
                         }
                         if let Some((name, addr, monitors)) = auth_click {
                             self.connect_or_prompt(name, &addr, monitors, true, bridge, actions);
@@ -1252,21 +1869,24 @@ impl AppUiState {
         });
     }
 
-    fn draw_host_tab(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) {
+    fn draw_server_tab(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) {
         let s = tr(self.settings.language);
         let d = bridge.daemon_info.read().clone();
+        let screen_on = d.online && d.screen_sharing_enabled;
+        let sync_on = d.online && d.file_sync_enabled;
 
         let parse_port = |text: &str| text.trim().parse::<u16>().ok().filter(|&p| p > 0);
-        let quic_port = parse_port(&self.host_quic_port_str);
-        let udp_port = parse_port(&self.host_udp_port_str);
+        let quic_port = parse_port(&self.server_quic_port_str);
+        let udp_port = parse_port(&self.server_udp_port_str);
         let ports_valid = quic_port.is_some() && udp_port.is_some();
 
         let mut do_refresh = false;
-        let mut do_start_host = false;
-        let mut do_stop_host = false;
+        let mut do_start_server = false;
+        let mut do_stop_server = false;
+        let mut pending_recv_dir: Option<String> = None;
 
         layout::vstack(ui, SECTION_GAP, |ui| {
-            page_header(ui, s.host_title, s.host_desc);
+            page_header(ui, s.server_title, s.server_desc);
 
             Card::new()
                 .footer(|ui| {
@@ -1285,45 +1905,53 @@ impl AppUiState {
                             }
                         },
                         |ui| {
-                            if d.online {
+                            if screen_on {
                                 if ui
                                     .add(
-                                        Button::new(s.stop_host_btn)
+                                        Button::new(s.stop_server_btn)
                                             .icon(lucide::SQUARE)
                                             .variant(DANGER_OUTLINE),
                                     )
                                     .clicked()
                                 {
-                                    do_stop_host = true;
+                                    do_stop_server = true;
                                 }
                             } else if ui
                                 .add_enabled(
                                     ports_valid,
-                                    Button::new(s.start_host_btn).icon(lucide::PLAY),
+                                    Button::new(s.start_server_btn).icon(lucide::PLAY),
                                 )
                                 .clicked()
                             {
-                                do_start_host = true;
+                                do_start_server = true;
                             }
                         },
                     );
                 })
                 .show(ui, |ui| {
-                    card_header_with_action(
+                    responsive_card_header(
                         ui,
-                        s.host_status_card_title,
-                        s.host_status_card_desc,
+                        s.server_status_card_title,
+                        s.server_status_card_desc,
+                        HEADER_ACTION_INLINE_MIN_W,
                         |ui| {
-                            if d.online {
+                            if screen_on {
                                 ui.add(
-                                    Badge::new(s.host_running_label)
+                                    Badge::new(s.server_running_label)
                                         .icon(lucide::WIFI)
                                         .variant(BADGE_SUCCESS),
                                 );
                             } else {
                                 ui.add(
-                                    Badge::new(s.host_stopped_label)
+                                    Badge::new(s.server_stopped_label)
                                         .variant(BadgeVariant::Outline),
+                                );
+                            }
+                            if sync_on {
+                                ui.add(
+                                    Badge::new(s.sync_online_badge)
+                                        .icon(lucide::FOLDER_SYNC)
+                                        .variant(BADGE_TELEMETRY),
                                 );
                             }
                         },
@@ -1334,7 +1962,7 @@ impl AppUiState {
                             let port = if d.online {
                                 d.quic_port
                             } else {
-                                self.settings.host_quic_port
+                                self.settings.server_quic_port
                             };
                             let lan_addr = format!("{}:{port}", self.lan_ip_cached);
                             let recently_copied = self.is_copied(ui.ctx(), CopyTarget::LanAddr);
@@ -1377,11 +2005,11 @@ impl AppUiState {
                                     BadgeVariant::Secondary
                                 };
                                 layout::wrap_row(ui, ITEM_GAP, |ui| {
-                                    if !d.host_name.is_empty() {
+                                    if !d.server_name.is_empty() {
                                         ui.add(
                                             Badge::new(format!(
                                                 "{}: {}",
-                                                s.host_name_label, d.host_name
+                                                s.server_name_label, d.server_name
                                             ))
                                             .variant(BadgeVariant::Secondary),
                                         );
@@ -1411,26 +2039,32 @@ impl AppUiState {
                 });
 
             Card::new().show(ui, |ui| {
-                card_header(ui, s.host_config_title, s.host_config_desc);
+                card_header(ui, s.server_config_title, s.server_config_desc);
                 separator(ui);
                 card_content(ui, |ui| {
                     FieldGroup::new().show(ui, |ui| {
                         Field::new()
                             .horizontal()
-                            .label(s.host_password_label)
+                            .label(s.server_password_label)
                             .show(ui, |ui| {
                                 layout::row(ui, ITEM_GAP, |ui| {
-                                    if ui
-                                        .add(
-                                            Input::new(&mut self.settings.host_password)
-                                                .password(!self.show_host_password)
-                                                .max_width(PW_INPUT_W),
-                                        )
-                                        .changed()
-                                    {
+                                    let pw_resp = ui.add(
+                                        Input::new(&mut self.settings.server_password)
+                                            .password(!self.show_server_password)
+                                            .max_width(PW_INPUT_W),
+                                    );
+                                    if pw_resp.changed() {
                                         self.settings.save();
                                     }
-                                    let eye_icon = if self.show_host_password {
+                                    if d.online && pw_resp.lost_focus() {
+                                        bridge.send_ipc(IpcRequest::SetPasswords {
+                                            screen_password: Some(
+                                                self.settings.server_password.clone(),
+                                            ),
+                                            sync_password: None,
+                                        });
+                                    }
+                                    let eye_icon = if self.show_server_password {
                                         lucide::EYE_OFF
                                     } else {
                                         lucide::EYE
@@ -1443,7 +2077,7 @@ impl AppUiState {
                                     );
                                     tooltip(eye_btn.clone(), s.show_pw_tooltip);
                                     if eye_btn.clicked() {
-                                        self.show_host_password = !self.show_host_password;
+                                        self.show_server_password = !self.show_server_password;
                                     }
                                 });
                             });
@@ -1454,7 +2088,7 @@ impl AppUiState {
                         }
                         quic_field.show(ui, |ui| {
                             ui.add(
-                                Input::new(&mut self.host_quic_port_str)
+                                Input::new(&mut self.server_quic_port_str)
                                     .monospace(true)
                                     .max_width(PORT_FIELD_W),
                             );
@@ -1466,11 +2100,68 @@ impl AppUiState {
                         }
                         udp_field.show(ui, |ui| {
                             ui.add(
-                                Input::new(&mut self.host_udp_port_str)
+                                Input::new(&mut self.server_udp_port_str)
                                     .monospace(true)
                                     .max_width(PORT_FIELD_W),
                             );
                         });
+
+                        ui.add(FieldSeparator::new());
+
+                        Field::new()
+                            .horizontal()
+                            .label(s.recv_dir_label)
+                            .description(s.recv_dir_desc)
+                            .show(ui, |ui| {
+                                layout::vstack(ui, ITEM_GAP, |ui| {
+                                    let resp = ui.add(
+                                        Input::new(&mut self.server_recv_dir_str)
+                                            .monospace(true)
+                                            .max_width(CONTROL_W + PORT_FIELD_W)
+                                            .hint(s.recv_dir_hint),
+                                    );
+                                    if resp.lost_focus() {
+                                        pending_recv_dir = Some(self.server_recv_dir_str.clone());
+                                    }
+                                    layout::wrap_row(ui, ITEM_GAP, |ui| {
+                                        if ui
+                                            .add(
+                                                Button::new(s.browse_btn)
+                                                    .icon(lucide::FOLDER_OPEN)
+                                                    .variant(ButtonVariant::Outline)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                        {
+                                            pending_recv_dir = Some(dir.display().to_string());
+                                        }
+                                        if ui
+                                            .add(
+                                                Button::new(s.open_folder_btn)
+                                                    .icon(lucide::EXTERNAL_LINK)
+                                                    .variant(ButtonVariant::Outline)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                        {
+                                            let path = self.settings.effective_recv_dir();
+                                            open_in_explorer(&path);
+                                        }
+                                        if ui
+                                            .add(
+                                                Button::new(s.reset_default_btn)
+                                                    .icon(lucide::ROTATE_CCW)
+                                                    .variant(ButtonVariant::Ghost)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                        {
+                                            pending_recv_dir = Some(String::new());
+                                        }
+                                    });
+                                });
+                            });
                     });
                 });
             });
@@ -1483,49 +2174,606 @@ impl AppUiState {
             );
         });
 
+        if let Some(new_dir) = pending_recv_dir {
+            self.apply_recv_dir_change(new_dir, bridge);
+        }
         if do_refresh {
             self.lan_ip_cached = detect_local_lan_ip();
             bridge.refresh_ipc();
         }
-        if do_stop_host {
-            bridge.stop_local_host();
+        if do_stop_server {
+            bridge.apply_capabilities(
+                false,
+                sync_on,
+                self.settings.server_password.clone(),
+                self.settings.sync_server_password.clone(),
+                self.settings.server_quic_port,
+                self.settings.server_udp_port,
+                self.settings.server_recv_dir.clone(),
+            );
         }
-        if do_start_host
+        if do_start_server
             && let (Some(qp), Some(up)) = (quic_port, udp_port)
         {
-            self.settings.host_quic_port = qp;
-            self.settings.host_udp_port = up;
+            self.settings.server_quic_port = qp;
+            self.settings.server_udp_port = up;
             self.settings.save();
-            bridge.start_local_host(self.settings.host_password.clone(), qp, up);
+            bridge.apply_capabilities(
+                true,
+                sync_on,
+                self.settings.server_password.clone(),
+                self.settings.sync_server_password.clone(),
+                qp,
+                up,
+                self.settings.server_recv_dir.clone(),
+            );
         }
     }
 
     fn draw_files_sync_tab(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) {
         let s = tr(self.settings.language);
         let d = bridge.daemon_info.read().clone();
+        let sync_on = d.online && d.file_sync_enabled;
+        let screen_on = d.online && d.screen_sharing_enabled;
+        let mut toggle_sync_to: Option<bool> = None;
 
         layout::vstack(ui, SECTION_GAP, |ui| {
             page_header(ui, s.files_title, s.files_desc);
 
-            if !d.online {
-                ui.add(
-                    Alert::new()
-                        .icon(lucide::CIRCLE_ALERT)
-                        .title(s.host_stopped_label)
-                        .description(s.daemon_required_alert),
+            // Independent Sync Service Control Bar
+            Card::new().size(CardSize::Sm).show(ui, |ui| {
+                responsive_card_header(
+                    ui,
+                    s.sync_service_title,
+                    s.sync_service_desc,
+                    HEADER_ACTION_INLINE_MIN_W,
+                    |ui| {
+                        if sync_on {
+                            ui.add(
+                                Badge::new(s.sync_online_badge)
+                                    .icon(lucide::FOLDER_SYNC)
+                                    .variant(BADGE_SUCCESS),
+                            );
+                            if ui
+                                .add(
+                                    Button::new(s.stop_sync_btn)
+                                        .icon(lucide::SQUARE)
+                                        .variant(DANGER_OUTLINE)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                            {
+                                toggle_sync_to = Some(false);
+                            }
+                        } else {
+                            ui.add(
+                                Badge::new(s.sync_offline_badge).variant(BadgeVariant::Outline),
+                            );
+                            if ui
+                                .add(
+                                    Button::new(s.start_sync_btn)
+                                        .icon(lucide::PLAY)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                            {
+                                toggle_sync_to = Some(true);
+                            }
+                        }
+                    },
+                );
+                separator(ui);
+                card_content(ui, |ui| {
+                    let port = if d.online {
+                        d.quic_port
+                    } else {
+                        self.settings.server_quic_port
+                    };
+                    let lan_addr = format!("{}:{port}", self.lan_ip_cached);
+                    let recently_copied = self.is_copied(ui.ctx(), CopyTarget::LanAddr);
+                    let mut copy_lan_clicked = false;
+                    let mut open_recv_clicked = false;
+                    let render_lan_info = |ui: &mut egui::Ui, copy_clicked: &mut bool| {
+                        muted_or_destructive_text(ui, s.lan_address_label, false);
+                        ui.label(egui::RichText::new(&lan_addr).code());
+                        let copy_btn = if recently_copied {
+                            Button::new(s.copied_btn)
+                                .icon(lucide::CHECK)
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                        } else {
+                            Button::new(s.copy_btn)
+                                .icon(lucide::COPY)
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Xs)
+                        };
+                        if ui.add(copy_btn).clicked() {
+                            *copy_clicked = true;
+                        }
+                    };
+                    let render_open_recv = |ui: &mut egui::Ui, open_clicked: &mut bool| {
+                        if ui
+                            .add(
+                                Button::new(s.open_folder_btn)
+                                    .icon(lucide::FOLDER_OPEN)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm),
+                            )
+                            .clicked()
+                        {
+                            *open_clicked = true;
+                        }
+                    };
+                    layout::vstack(ui, ITEM_GAP, |ui| {
+                        if layout::container_at_least(ui, LAN_BAR_INLINE_MIN_W) {
+                            layout::space_between(
+                                ui,
+                                |ui| {
+                                    layout::row(ui, ITEM_GAP, |ui| {
+                                        render_lan_info(ui, &mut copy_lan_clicked);
+                                    });
+                                },
+                                |ui| {
+                                    render_open_recv(ui, &mut open_recv_clicked);
+                                },
+                            );
+                        } else {
+                            layout::wrap_row(ui, ITEM_GAP, |ui| {
+                                render_lan_info(ui, &mut copy_lan_clicked);
+                                render_open_recv(ui, &mut open_recv_clicked);
+                            });
+                        }
+                        layout::wrap_row(ui, ITEM_GAP, |ui| {
+                            muted_or_destructive_text(ui, s.sync_server_password_label, false);
+                            let pw_resp = ui.add(
+                                Input::new(&mut self.settings.sync_server_password)
+                                    .password(!self.show_sync_server_password)
+                                    .max_width(DIALOG_PW_INPUT_W)
+                                    .hint(s.sync_password_hint),
+                            );
+                            if pw_resp.changed() {
+                                self.settings.save();
+                            }
+                            if d.online && pw_resp.lost_focus() {
+                                bridge.send_ipc(IpcRequest::SetPasswords {
+                                    screen_password: None,
+                                    sync_password: Some(
+                                        self.settings.sync_server_password.clone(),
+                                    ),
+                                });
+                            }
+                            let eye_icon = if self.show_sync_server_password {
+                                lucide::EYE_OFF
+                            } else {
+                                lucide::EYE
+                            };
+                            let eye_btn = ui.add(
+                                Button::new(s.show_pw_tooltip)
+                                    .icon(eye_icon)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Icon),
+                            );
+                            tooltip(eye_btn.clone(), s.show_pw_tooltip);
+                            if eye_btn.clicked() {
+                                self.show_sync_server_password = !self.show_sync_server_password;
+                            }
+                        });
+                    });
+                    if copy_lan_clicked {
+                        self.set_copied(ui.ctx(), CopyTarget::LanAddr, lan_addr);
+                    }
+                    if open_recv_clicked {
+                        let recv = if d.online && !d.recv_dir.is_empty() {
+                            PathBuf::from(&d.recv_dir)
+                        } else {
+                            self.settings.effective_recv_dir()
+                        };
+                        open_in_explorer(&recv);
+                    }
+                });
+            });
+
+            if let Some(next_sync) = toggle_sync_to {
+                self.settings.sync_auto_start = next_sync;
+                self.settings.save();
+                bridge.apply_capabilities(
+                    screen_on,
+                    next_sync,
+                    self.settings.server_password.clone(),
+                    self.settings.sync_server_password.clone(),
+                    self.settings.server_quic_port,
+                    self.settings.server_udp_port,
+                    self.settings.server_recv_dir.clone(),
                 );
             }
 
-            // Card 1: Ad-Hoc File Transfer
-            let can_send = d.online
-                && !self.adhoc_file_path.trim().is_empty()
-                && !self.sync_peer_addr.trim().is_empty();
-            let mut do_send_file = false;
+            if let Some(err) = &d.last_error
+                && d.online
+            {
+                ui.add(
+                    Alert::new()
+                        .variant(AlertVariant::Destructive)
+                        .icon(lucide::CIRCLE_ALERT)
+                        .title(s.err_prefix)
+                        .description(err),
+                );
+            }
+
+            // 2 Sub-tabs: Folder Sync & Quick File Transfer
+            layout::vstack(ui, Tabs::content_gap(ui), |ui| {
+                ui.add(
+                    Tabs::new(
+                        &mut self.files_sub_tab,
+                        &[s.subtab_folder_sync, s.subtab_quick_transfer],
+                    )
+                    .variant(TabsVariant::Line),
+                );
+                if self.files_sub_tab == 0 {
+                    self.draw_folder_sync_subtab(ui, bridge, &d);
+                } else {
+                    self.draw_quick_transfer_subtab(ui, bridge, &d);
+                }
+            });
+        });
+    }
+
+    fn draw_folder_sync_subtab(
+        &mut self,
+        ui: &mut egui::Ui,
+        bridge: &SessionBridge,
+        d: &crate::session::DaemonStatusInfo,
+    ) {
+        let s = tr(self.settings.language);
+        let folders = bridge.sync_folders.read().clone();
+
+        layout::vstack(ui, CARD_GAP, |ui| {
+            Card::new().size(CardSize::Sm).show(ui, |ui| {
+                responsive_card_header(
+                    ui,
+                    s.folder_sync_title,
+                    s.folder_sync_desc,
+                    HEADER_MULTI_BTN_INLINE_MIN_W,
+                    |ui| {
+                        if !folders.is_empty()
+                            && ui
+                                .add_enabled(
+                                    d.online && d.file_sync_enabled,
+                                    Button::new(s.sync_all_btn)
+                                        .icon(lucide::REFRESH_CW)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                        {
+                            bridge.send_ipc(IpcRequest::TriggerSyncNow { folder_id: None });
+                        }
+                        if ui
+                            .add(
+                                Button::new(s.add_folder_btn)
+                                    .icon(lucide::PLUS)
+                                    .size(ButtonSize::Sm),
+                            )
+                            .clicked()
+                        {
+                            self.open_add_sync_dialog();
+                        }
+                    },
+                );
+            });
+
+            if folders.is_empty() {
+                Card::new().size(CardSize::Sm).show(ui, |ui| {
+                    card_content(ui, |ui| {
+                        muted_or_destructive_text(ui, s.no_sync_folders, false);
+                    });
+                });
+                return;
+            }
+
+            let mut edit_target: Option<SyncFolderSummary> = None;
+            for folder in &folders {
+                let id_copied = self.is_folder_id_copied(ui.ctx(), &folder.folder_id);
+                let mode_label = match folder.mode.as_str() {
+                    "send-only" => s.sync_send_only,
+                    "receive-only" => s.sync_recv_only,
+                    _ => s.sync_two_way,
+                };
+                let last_text = format!(
+                    "{}: {}",
+                    s.last_sync_label,
+                    format_sync_time(folder.last_sync_unix, s)
+                );
+
+                let mut open_folder_clicked = false;
+                let mut copy_id_clicked = false;
+                let mut edit_clicked = false;
+                let mut toggle_pause_clicked = false;
+                let mut sync_now_clicked = false;
+                let mut remove_clicked = false;
+
+                Card::new()
+                    .size(CardSize::Sm)
+                    .footer(|ui| {
+                        let mut draw_left_actions = |ui: &mut egui::Ui| {
+                            if ui
+                                .add(
+                                    Button::new(s.open_folder_btn)
+                                        .icon(lucide::FOLDER_OPEN)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                            {
+                                open_folder_clicked = true;
+                            }
+                            let copy_btn = if id_copied {
+                                Button::new(s.copied_btn)
+                                    .icon(lucide::CHECK)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                            } else {
+                                Button::new(s.copy_btn)
+                                    .icon(lucide::COPY)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm)
+                            };
+                            let copy_resp = ui.add(copy_btn);
+                            tooltip(copy_resp.clone(), s.copy_id_tooltip);
+                            if copy_resp.clicked() {
+                                copy_id_clicked = true;
+                            }
+                            if ui
+                                .add(
+                                    Button::new(s.edit_btn)
+                                        .icon(lucide::PENCIL)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                            {
+                                edit_clicked = true;
+                            }
+                        };
+                        let mut draw_right_actions = |ui: &mut egui::Ui| {
+                            let pause_lbl = if folder.paused {
+                                s.resume_btn
+                            } else {
+                                s.pause_btn
+                            };
+                            let pause_icon = if folder.paused {
+                                lucide::PLAY
+                            } else {
+                                lucide::PAUSE
+                            };
+                            if ui
+                                .add(
+                                    Button::new(pause_lbl)
+                                        .icon(pause_icon)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                            {
+                                toggle_pause_clicked = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !folder.paused && d.online && d.file_sync_enabled,
+                                    Button::new(s.sync_now_btn)
+                                        .icon(lucide::REFRESH_CW)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                            {
+                                sync_now_clicked = true;
+                            }
+                            if ui
+                                .add(
+                                    Button::new(s.remove_btn)
+                                        .icon(lucide::TRASH_2)
+                                        .variant(DANGER_OUTLINE)
+                                        .size(ButtonSize::IconSm),
+                                )
+                                .clicked()
+                            {
+                                remove_clicked = true;
+                            }
+                        };
+                        if layout::container_at_least(ui, FOLDER_FOOTER_INLINE_MIN_W) {
+                            layout::space_between(
+                                ui,
+                                |ui| {
+                                    layout::row(ui, ITEM_GAP, draw_left_actions);
+                                },
+                                |ui| {
+                                    layout::row(ui, ITEM_GAP, draw_right_actions);
+                                },
+                            );
+                        } else {
+                            layout::wrap_row(ui, ITEM_GAP, |ui| {
+                                draw_left_actions(ui);
+                                draw_right_actions(ui);
+                            });
+                        }
+                    })
+                    .show(ui, |ui| {
+                        let wrapped_dir = wrappable_path(&folder.root_dir);
+                        card_header(ui, &folder.folder_id, &wrapped_dir);
+                        card_content(ui, |ui| {
+                            layout::wrap_row(ui, COMPACT_GAP, |ui| {
+                                ui.add(Badge::new(mode_label).variant(BadgeVariant::Secondary));
+                                ui.add(
+                                    Badge::new(format!(
+                                        "{} {}",
+                                        folder.file_count, s.tracked_files_unit
+                                    ))
+                                    .variant(BadgeVariant::Outline),
+                                );
+                                if folder.paused {
+                                    ui.add(
+                                        Badge::new(s.folder_paused_badge)
+                                            .variant(BADGE_WARNING),
+                                    );
+                                } else if folder.syncing {
+                                    ui.add(
+                                        Badge::new(s.peer_state_syncing)
+                                            .icon(shadcn_egui::components::icon::Glyph::Spinner)
+                                            .variant(BADGE_TELEMETRY),
+                                    );
+                                } else {
+                                    ui.add(
+                                        Badge::new(&last_text).variant(BadgeVariant::Outline),
+                                    );
+                                }
+                            });
+                        });
+                        separator(ui);
+                        card_content(ui, |ui| {
+                            layout::vstack(ui, ITEM_GAP, |ui| {
+                                if folder.peers.is_empty() {
+                                    muted_or_destructive_text(ui, s.passive_server_hint, false);
+                                } else {
+                                    muted_or_destructive_text(ui, s.connected_peers_label, false);
+                                    ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
+                                        for (pidx, peer) in folder.peers.iter().enumerate() {
+                                            if pidx > 0 {
+                                                item_separator(ui);
+                                            }
+                                            let title = if peer.display_name.trim().is_empty() {
+                                                peer.addr.as_str()
+                                            } else {
+                                                peer.display_name.as_str()
+                                            };
+                                            let mut desc = peer.addr.clone();
+                                            if let Some(err) = &peer.last_error {
+                                                desc = format!("{} • {err}", peer.addr);
+                                            } else if let Some(ts) = peer.last_sync_unix {
+                                                desc = format!(
+                                                    "{} • {} ({}↓ / {}↑)",
+                                                    peer.addr,
+                                                    format_sync_time(Some(ts), s),
+                                                    peer.last_downloaded,
+                                                    peer.last_uploaded
+                                                );
+                                            }
+                                            Item::new()
+                                                .id_salt(("zc_sync_peer", &folder.folder_id, pidx))
+                                                .size(ItemSize::Xs)
+                                                .icon(lucide::SERVER)
+                                                .title(title)
+                                                .description(desc)
+                                                .show(ui, |ui| match peer.state.as_str() {
+                                                    "syncing" => {
+                                                        ui.add(
+                                                            Badge::new(s.peer_state_syncing)
+                                                                .icon(
+                                                                    shadcn_egui::components::icon::Glyph::Spinner,
+                                                                )
+                                                                .variant(BADGE_TELEMETRY),
+                                                        );
+                                                    }
+                                                    "synced" => {
+                                                        ui.add(
+                                                            Badge::new(s.peer_state_synced)
+                                                                .icon(lucide::CHECK)
+                                                                .variant(BADGE_SUCCESS),
+                                                        );
+                                                    }
+                                                    "error" => {
+                                                        ui.add(
+                                                            Badge::new(s.peer_state_error)
+                                                                .icon(lucide::CIRCLE_ALERT)
+                                                                .variant(BadgeVariant::Destructive),
+                                                        );
+                                                    }
+                                                    _ => {
+                                                        ui.add(
+                                                            Badge::new(s.peer_state_idle)
+                                                                .variant(BadgeVariant::Outline),
+                                                        );
+                                                    }
+                                                });
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    });
+                if open_folder_clicked {
+                    open_in_explorer(Path::new(&folder.root_dir));
+                }
+                if copy_id_clicked {
+                    self.set_copied_folder_id(ui.ctx(), folder.folder_id.clone());
+                }
+                if edit_clicked {
+                    edit_target = Some(folder.clone());
+                }
+                if toggle_pause_clicked {
+                    bridge.send_ipc(IpcRequest::SetSyncFolderPaused {
+                        folder_id: folder.folder_id.clone(),
+                        paused: !folder.paused,
+                    });
+                }
+                if sync_now_clicked {
+                    bridge.send_ipc(IpcRequest::TriggerSyncNow {
+                        folder_id: Some(folder.folder_id.clone()),
+                    });
+                }
+                if remove_clicked {
+                    bridge.send_ipc(IpcRequest::RemoveSyncFolder {
+                        folder_id: folder.folder_id.clone(),
+                    });
+                }
+            }
+
+            if let Some(summary) = edit_target {
+                self.open_edit_sync_dialog(&summary);
+            }
+        });
+    }
+
+    fn draw_quick_transfer_subtab(
+        &mut self,
+        ui: &mut egui::Ui,
+        bridge: &SessionBridge,
+        d: &crate::session::DaemonStatusInfo,
+    ) {
+        let s = tr(self.settings.language);
+        let presets = self.build_server_presets(bridge);
+        let mut preset_labels: Vec<String> = vec![s.manual_entry_option.to_string()];
+        preset_labels.extend(presets.iter().map(|p| p.label.clone()));
+        let preset_refs: Vec<&str> = preset_labels.iter().map(String::as_str).collect();
+        if self.adhoc_target_idx >= preset_refs.len() {
+            self.adhoc_target_idx = 0;
+        }
+
+        let target_trimmed_non_empty = !self.adhoc_target_addr.trim().is_empty();
+        let target_valid = parse_server_addr(&self.adhoc_target_addr).is_ok();
+        let queue_non_empty = !self.adhoc_files.is_empty();
+        let can_send = queue_non_empty && target_valid;
+        let mut do_send_files = false;
+        let mut do_clear_files = false;
+        let mut pending_recv_dir: Option<String> = None;
+
+        layout::vstack(ui, CARD_GAP, |ui| {
+            // Card 1: Quick Send Files
             Card::new()
                 .footer(|ui| {
                     layout::space_between(
                         ui,
-                        |_| {},
+                        |ui| {
+                            if queue_non_empty
+                                && ui
+                                    .add(
+                                        Button::new(s.clear_queue_btn)
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Sm),
+                                    )
+                                    .clicked()
+                            {
+                                do_clear_files = true;
+                            }
+                        },
                         |ui| {
                             if ui
                                 .add_enabled(
@@ -1534,7 +2782,7 @@ impl AppUiState {
                                 )
                                 .clicked()
                             {
-                                do_send_file = true;
+                                do_send_files = true;
                             }
                         },
                     );
@@ -1545,258 +2793,343 @@ impl AppUiState {
                     card_content(ui, |ui| {
                         layout::vstack(ui, CARD_GAP, |ui| {
                             FieldGroup::new().show(ui, |ui| {
+                                if !presets.is_empty() {
+                                    Field::new()
+                                        .responsive(true)
+                                        .label(s.adhoc_select_server_label)
+                                        .show(ui, |ui| {
+                                            if ui
+                                                .add(
+                                                    Select::new(
+                                                        "zc_adhoc_server_pick",
+                                                        &mut self.adhoc_target_idx,
+                                                        &preset_refs,
+                                                    )
+                                                    .width(CONTROL_W),
+                                                )
+                                                .changed()
+                                                && self.adhoc_target_idx > 0
+                                                && let Some(p) =
+                                                    presets.get(self.adhoc_target_idx - 1)
+                                            {
+                                                self.adhoc_target_addr = p.addr.clone();
+                                                self.adhoc_target_password = p
+                                                    .saved_sync_password
+                                                    .clone()
+                                                    .unwrap_or_else(|| {
+                                                        self.settings.sync_client_password.clone()
+                                                    });
+                                            }
+                                        });
+                                }
+
                                 Field::new()
-                                    .horizontal()
+                                    .responsive(true)
                                     .label(s.adhoc_target_label)
                                     .show(ui, |ui| {
                                         ui.add(
-                                            Input::new(&mut self.sync_peer_addr)
+                                            Input::new(&mut self.adhoc_target_addr)
                                                 .monospace(true)
+                                                .invalid(target_trimmed_non_empty && !target_valid)
                                                 .max_width(CONTROL_W)
-                                                .hint(s.host_addr_hint),
+                                                .hint(s.server_addr_hint),
                                         );
                                     });
 
                                 Field::new()
-                                    .horizontal()
+                                    .responsive(true)
+                                    .label(s.sync_password_label)
+                                    .show(ui, |ui| {
+                                        layout::row(ui, ITEM_GAP, |ui| {
+                                            ui.add(
+                                                Input::new(&mut self.adhoc_target_password)
+                                                    .password(!self.show_adhoc_password)
+                                                    .max_width(PW_INPUT_W)
+                                                    .hint(s.sync_password_hint),
+                                            );
+                                            let eye_icon = if self.show_adhoc_password {
+                                                lucide::EYE_OFF
+                                            } else {
+                                                lucide::EYE
+                                            };
+                                            let eye_btn = ui.add(
+                                                Button::new(s.show_pw_tooltip)
+                                                    .icon(eye_icon)
+                                                    .variant(ButtonVariant::Outline)
+                                                    .size(ButtonSize::Icon),
+                                            );
+                                            tooltip(eye_btn.clone(), s.show_pw_tooltip);
+                                            if eye_btn.clicked() {
+                                                self.show_adhoc_password =
+                                                    !self.show_adhoc_password;
+                                            }
+                                        });
+                                    });
+
+                                Field::new()
+                                    .responsive(true)
                                     .label(s.file_path_label)
                                     .show(ui, |ui| {
-                                        layout::row(ui, ITEM_GAP, |ui| {
-                                            ui.add(
-                                                Input::new(&mut self.adhoc_file_path)
-                                                    .monospace(true)
-                                                    .max_width(CONTROL_W)
-                                                    .hint(s.file_path_hint),
-                                            );
-                                            if ui
-                                                .add(
-                                                    Button::new(s.browse_btn)
-                                                        .icon(lucide::FOLDER_OPEN)
-                                                        .variant(ButtonVariant::Outline),
-                                                )
-                                                .clicked()
-                                                && let Some(picked) =
-                                                    rfd::FileDialog::new().pick_file()
-                                            {
-                                                self.adhoc_file_path =
-                                                    picked.display().to_string();
-                                            }
-                                        });
-                                    });
-                            });
-
-                            let tx_list: Vec<_> = bridge
-                                .active_sessions()
-                                .into_iter()
-                                .flat_map(|sess| sess.transfers.read().clone())
-                                .collect();
-                            if !tx_list.is_empty() {
-                                ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
-                                    for (idx, tx) in tx_list.iter().enumerate() {
-                                        if idx > 0 {
-                                            item_separator(ui);
-                                        }
-                                        let frac = if tx.total_bytes > 0 {
-                                            (tx.transferred_bytes as f32 / tx.total_bytes as f32)
-                                                .clamp(0.0, 1.0)
-                                        } else {
-                                            1.0
-                                        };
-                                        Item::new()
-                                            .id_salt(("zc_tx", idx))
-                                            .size(ItemSize::Sm)
-                                            .icon(lucide::FILE_UP)
-                                            .title(&tx.file_name)
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    Progress::new(frac)
-                                                        .desired_width(TRANSFER_PROGRESS_W),
-                                                );
-                                                if let Some(err) = &tx.error {
-                                                    ui.add(
-                                                        Badge::new(format!(
-                                                            "{}: {err}",
-                                                            s.transfer_failed
-                                                        ))
-                                                        .variant(BadgeVariant::Destructive),
-                                                    );
-                                                } else if tx.done {
-                                                    ui.add(
-                                                        Badge::new(s.transfer_done)
-                                                            .variant(BADGE_SUCCESS),
-                                                    );
-                                                } else {
-                                                    let pct = (frac * 100.0).round() as u32;
-                                                    ui.add(
-                                                        Badge::new(format!(
-                                                            "{} ({pct}%)",
-                                                            s.transfer_sending
-                                                        ))
-                                                        .variant(BadgeVariant::Secondary),
-                                                    );
-                                                }
-                                            });
-                                    }
-                                });
-                            }
-                        });
-                    });
-                });
-            if do_send_file {
-                bridge.send_ipc(IpcRequest::TriggerAdHocSend {
-                    peer_addr: self.sync_peer_addr.trim().to_string(),
-                    password: self.settings.password.clone(),
-                    file_path: PathBuf::from(self.adhoc_file_path.trim())
-                        .display()
-                        .to_string(),
-                });
-            }
-
-            // Card 2: Continuous Folder Sync
-            let can_add_sync = d.online
-                && !self.sync_folder_id.trim().is_empty()
-                && !self.sync_root_dir.trim().is_empty()
-                && !self.sync_peer_addr.trim().is_empty();
-            let mut do_add_sync = false;
-            Card::new()
-                .footer(|ui| {
-                    layout::space_between(
-                        ui,
-                        |_| {},
-                        |ui| {
-                            if ui
-                                .add_enabled(
-                                    can_add_sync,
-                                    Button::new(s.register_sync_btn).icon(lucide::FOLDER_SYNC),
-                                )
-                                .clicked()
-                            {
-                                do_add_sync = true;
-                            }
-                        },
-                    );
-                })
-                .show(ui, |ui| {
-                    card_header(ui, s.folder_sync_title, s.folder_sync_desc);
-                    separator(ui);
-                    card_content(ui, |ui| {
-                        layout::vstack(ui, CARD_GAP, |ui| {
-                            FieldGroup::new().show(ui, |ui| {
-                                Field::new()
-                                    .horizontal()
-                                    .label(s.folder_id_label)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            Input::new(&mut self.sync_folder_id)
-                                                .monospace(true)
-                                                .max_width(CONTROL_W),
-                                        );
-                                    });
-                                Field::new()
-                                    .horizontal()
-                                    .label(s.local_dir_label)
-                                    .show(ui, |ui| {
-                                        layout::row(ui, ITEM_GAP, |ui| {
-                                            ui.add(
-                                                Input::new(&mut self.sync_root_dir)
-                                                    .monospace(true)
-                                                    .max_width(CONTROL_W)
-                                                    .hint(s.local_dir_hint),
-                                            );
-                                            if ui
-                                                .add(
-                                                    Button::new(s.browse_btn)
-                                                        .icon(lucide::FOLDER_OPEN)
-                                                        .variant(ButtonVariant::Outline),
-                                                )
-                                                .clicked()
-                                                && let Some(dir) =
-                                                    rfd::FileDialog::new().pick_folder()
-                                            {
-                                                self.sync_root_dir = dir.display().to_string();
-                                            }
-                                        });
-                                    });
-                                Field::new()
-                                    .horizontal()
-                                    .label(s.peer_addr_label)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            Input::new(&mut self.sync_peer_addr)
-                                                .monospace(true)
-                                                .max_width(CONTROL_W)
-                                                .hint(s.host_addr_hint),
-                                        );
-                                    });
-                                Field::new()
-                                    .horizontal()
-                                    .label(s.sync_mode_label)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            Select::new(
-                                                "zc_sync_mode",
-                                                &mut self.sync_mode_idx,
-                                                &[s.sync_two_way, s.sync_send_only, s.sync_recv_only],
+                                        if ui
+                                            .add(
+                                                Button::new(s.choose_files_btn)
+                                                    .icon(lucide::FOLDER_OPEN)
+                                                    .variant(ButtonVariant::Outline),
                                             )
-                                            .width(CONTROL_W),
-                                        );
+                                            .clicked()
+                                            && let Some(picked) =
+                                                rfd::FileDialog::new().pick_files()
+                                        {
+                                            for path in picked {
+                                                if !self.adhoc_files.contains(&path) {
+                                                    self.adhoc_files.push(path);
+                                                }
+                                            }
+                                        }
                                     });
                             });
 
-                            separator(ui);
-                            let folders = bridge.sync_folders.read().clone();
-                            if folders.is_empty() {
-                                muted_or_destructive_text(ui, s.no_sync_folders, false);
+                            if self.adhoc_files.is_empty() {
+                                muted_or_destructive_text(ui, s.no_files_queued, false);
                             } else {
+                                let mut remove_idx: Option<usize> = None;
                                 ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
-                                    for (idx, f) in folders.iter().enumerate() {
+                                    for (idx, path) in self.adhoc_files.iter().enumerate() {
                                         if idx > 0 {
                                             item_separator(ui);
                                         }
+                                        let name = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("file");
                                         Item::new()
-                                            .id_salt(("zc_sync_folder", idx))
-                                            .size(ItemSize::Sm)
-                                            .icon(lucide::FOLDER_OPEN)
-                                            .title(&f.folder_id)
-                                            .description(format!(
-                                                "{} ({}) — {} {}",
-                                                f.root_dir, f.mode, f.file_count, s.tracked_files_unit
-                                            ))
+                                            .id_salt(("zc_queued_file", idx))
+                                            .size(ItemSize::Xs)
+                                            .icon(lucide::FILE_UP)
+                                            .title(name)
+                                            .description(wrappable_path(&path.display().to_string()))
                                             .show(ui, |ui| {
                                                 if ui
                                                     .add(
                                                         Button::new(s.remove_btn)
                                                             .icon(lucide::TRASH_2)
                                                             .variant(DANGER_OUTLINE)
-                                                            .size(ButtonSize::Sm),
+                                                            .size(ButtonSize::IconSm),
                                                     )
                                                     .clicked()
                                                 {
-                                                    bridge.send_ipc(IpcRequest::RemoveSyncFolder {
-                                                        folder_id: f.folder_id.clone(),
-                                                    });
+                                                    remove_idx = Some(idx);
                                                 }
                                             });
                                     }
                                 });
+                                if let Some(idx) = remove_idx {
+                                    self.adhoc_files.remove(idx);
+                                }
                             }
                         });
                     });
                 });
-            if do_add_sync {
-                let mode_str = match self.sync_mode_idx {
-                    1 => "send-only",
-                    2 => "receive-only",
-                    _ => "two-way",
-                };
-                bridge.send_ipc(IpcRequest::AddSyncFolder {
-                    folder_id: self.sync_folder_id.trim().to_string(),
-                    root_dir: self.sync_root_dir.trim().to_string(),
-                    mode: mode_str.to_string(),
-                    peer_addr: self.sync_peer_addr.trim().to_string(),
-                    password: self.settings.password.clone(),
-                });
+
+            if do_clear_files {
+                self.adhoc_files.clear();
             }
+            if do_send_files && let Ok(parsed_addr) = parse_server_addr(&self.adhoc_target_addr) {
+                let peer_addr = parsed_addr.to_string();
+                let pw = self.adhoc_target_password.clone();
+                let files = std::mem::take(&mut self.adhoc_files);
+                self.settings.sync_auto_start = true;
+                self.settings.sync_client_password = pw.clone();
+                self.settings
+                    .saved_sync_passwords
+                    .insert(peer_addr.clone(), pw.clone());
+                self.settings.save();
+                for path in files {
+                    bridge.send_ipc_ensuring_sync(
+                        IpcRequest::TriggerAdHocSend {
+                            peer_addr: peer_addr.clone(),
+                            password: pw.clone(),
+                            file_path: path.display().to_string(),
+                        },
+                        self.settings.server_password.clone(),
+                        self.settings.sync_server_password.clone(),
+                        self.settings.server_quic_port,
+                        self.settings.server_udp_port,
+                        self.settings.server_recv_dir.clone(),
+                    );
+                }
+            }
+
+            // Card 2: Receive Folder Shortcut
+            let effective_recv = if d.online && !d.recv_dir.is_empty() {
+                PathBuf::from(&d.recv_dir)
+            } else {
+                self.settings.effective_recv_dir()
+            };
+            let wrapped_recv = wrappable_path(&effective_recv.display().to_string());
+            Card::new().size(CardSize::Sm).show(ui, |ui| {
+                responsive_card_header(
+                    ui,
+                    s.recv_shortcut_title,
+                    &wrapped_recv,
+                    HEADER_ACTION_INLINE_MIN_W,
+                    |ui| {
+                        if ui
+                            .add(
+                                Button::new(s.open_folder_btn)
+                                    .icon(lucide::EXTERNAL_LINK)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm),
+                            )
+                            .clicked()
+                        {
+                            open_in_explorer(&effective_recv);
+                        }
+                        if ui
+                            .add(
+                                Button::new(s.change_dir_btn)
+                                    .icon(lucide::FOLDER_OPEN)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm),
+                            )
+                            .clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                        {
+                            pending_recv_dir = Some(dir.display().to_string());
+                        }
+                    },
+                );
+            });
+            if let Some(new_dir) = pending_recv_dir {
+                self.apply_recv_dir_change(new_dir, bridge);
+            }
+
+            // Card 3: Active & Recent Transfers (Daemon + Remote Drop)
+            let daemon_tx = bridge.daemon_transfers.read().clone();
+            let remote_tx: Vec<_> = bridge
+                .active_sessions()
+                .into_iter()
+                .flat_map(|sess| sess.transfers.read().clone())
+                .collect();
+
+            Card::new().size(CardSize::Sm).show(ui, |ui| {
+                card_header(ui, s.transfers_history_title, s.recv_dir_desc);
+                separator(ui);
+                card_content(ui, |ui| {
+                    if daemon_tx.is_empty() && remote_tx.is_empty() {
+                        muted_or_destructive_text(ui, s.no_transfers_yet, false);
+                    } else {
+                        ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
+                            let mut row_idx = 0usize;
+                            for tx in &daemon_tx {
+                                if row_idx > 0 {
+                                    item_separator(ui);
+                                }
+                                row_idx += 1;
+                                let frac = if tx.total_bytes > 0 {
+                                    (tx.transferred_bytes as f32 / tx.total_bytes as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                let is_recv = tx.direction == "recv";
+                                let dir_badge = if is_recv {
+                                    s.dir_recv_badge
+                                } else {
+                                    s.dir_send_badge
+                                };
+                                let icon = if is_recv {
+                                    lucide::FILE_DOWN
+                                } else {
+                                    lucide::FILE_UP
+                                };
+                                Item::new()
+                                    .id_salt(("zc_dtx", &tx.transfer_id))
+                                    .size(ItemSize::Sm)
+                                    .icon(icon)
+                                    .title(&tx.file_name)
+                                    .description(format!("{dir_badge} • {}", tx.peer_addr))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Badge::new(dir_badge).variant(BadgeVariant::Outline),
+                                        );
+                                        ui.add(
+                                            Progress::new(frac).desired_width(TRANSFER_PROGRESS_W),
+                                        );
+                                        if let Some(err) = &tx.error {
+                                            ui.add(
+                                                Badge::new(format!(
+                                                    "{}: {err}",
+                                                    s.transfer_failed
+                                                ))
+                                                .variant(BadgeVariant::Destructive),
+                                            );
+                                        } else if tx.done {
+                                            ui.add(
+                                                Badge::new(s.transfer_done).variant(BADGE_SUCCESS),
+                                            );
+                                        } else {
+                                            let pct = (frac * 100.0).round() as u32;
+                                            let act = if is_recv {
+                                                s.transfer_receiving
+                                            } else {
+                                                s.transfer_sending
+                                            };
+                                            ui.add(
+                                                Badge::new(format!("{act} ({pct}%)"))
+                                                    .variant(BadgeVariant::Secondary),
+                                            );
+                                        }
+                                    });
+                            }
+                            for (idx, tx) in remote_tx.iter().enumerate() {
+                                if row_idx > 0 {
+                                    item_separator(ui);
+                                }
+                                row_idx += 1;
+                                let frac = if tx.total_bytes > 0 {
+                                    (tx.transferred_bytes as f32 / tx.total_bytes as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                Item::new()
+                                    .id_salt(("zc_rtx", idx))
+                                    .size(ItemSize::Sm)
+                                    .icon(lucide::FILE_UP)
+                                    .title(&tx.file_name)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Progress::new(frac).desired_width(TRANSFER_PROGRESS_W),
+                                        );
+                                        if let Some(err) = &tx.error {
+                                            ui.add(
+                                                Badge::new(format!(
+                                                    "{}: {err}",
+                                                    s.transfer_failed
+                                                ))
+                                                .variant(BadgeVariant::Destructive),
+                                            );
+                                        } else if tx.done {
+                                            ui.add(
+                                                Badge::new(s.transfer_done).variant(BADGE_SUCCESS),
+                                            );
+                                        } else {
+                                            let pct = (frac * 100.0).round() as u32;
+                                            ui.add(
+                                                Badge::new(format!(
+                                                    "{} ({pct}%)",
+                                                    s.transfer_sending
+                                                ))
+                                                .variant(BadgeVariant::Secondary),
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                    }
+                });
+            });
         });
     }
 
@@ -2067,7 +3400,7 @@ impl AppUiState {
 }
 
 // =========================================================================
-// Dedicated Remote Desktop Window UI (1 window per Host, VNC-style HUD)
+// Dedicated Remote Desktop Window UI (1 window per Server, VNC-style HUD)
 // =========================================================================
 
 pub struct RemoteWindowUiState {
@@ -2120,7 +3453,7 @@ pub fn draw_remote_window_ui(
     let p = t.palette();
 
     let conn_state = session.state.read().clone();
-    let host_name = session.display_name.read().clone();
+    let server_name = session.display_name.read().clone();
     let metrics = session.metrics.read().clone();
     let viewport_w = ui.max_rect().width();
 
@@ -2137,7 +3470,7 @@ pub fn draw_remote_window_ui(
                     ui,
                     remote_ui,
                     session,
-                    &host_name,
+                    &server_name,
                     &metrics,
                     true,
                     s,
@@ -2178,7 +3511,7 @@ pub fn draw_remote_window_ui(
                                 ui,
                                 remote_ui,
                                 session,
-                                &host_name,
+                                &server_name,
                                 &metrics,
                                 false,
                                 s,
@@ -2212,7 +3545,7 @@ pub fn draw_remote_window_ui(
                     .anchor(egui::Align2::CENTER_TOP, [0.0, 0.0])
                     .show(ui.ctx(), |ui| {
                         let btn = ui.add(
-                            Button::new(format!("{} • {}", s.hud_controls, host_name))
+                            Button::new(format!("{} • {}", s.hud_controls, server_name))
                                 .icon(lucide::CHEVRON_DOWN)
                                 .variant(ButtonVariant::Secondary)
                                 .size(ButtonSize::Xs),
@@ -2235,34 +3568,41 @@ pub fn draw_remote_window_ui(
                 session.id,
                 "connecting",
                 s.connecting_title,
-                &format!("{} ({})", host_name, session.addr),
+                &format!("{} ({})", server_name, session.addr),
                 s.connecting_desc,
                 s.cancel_btn,
                 &mut actions,
             );
         }
         ConnectionState::Connected { .. } if metrics.width == 0 => {
-            let detail_text = metrics
+            let base_desc = metrics
                 .last_video_error
                 .as_deref()
                 .unwrap_or(s.waiting_video_desc);
+            let detail_text = format!(
+                "{base_desc}\nUDP: {} pkt • Frames: {} • Dec: {} • Loss: {}",
+                metrics.video_packets_rx,
+                metrics.reassembled_frames,
+                metrics.video_frames_rx,
+                metrics.loss_evictions,
+            );
             draw_status_spinner_overlay(
                 ui.ctx(),
                 session.id,
                 "waiting_video",
                 s.waiting_video_title,
-                &format!("{} ({})", host_name, session.addr),
-                detail_text,
+                &format!("{} ({})", server_name, session.addr),
+                &detail_text,
                 s.hud_disconnect,
                 &mut actions,
             );
         }
         ConnectionState::Reconnecting {
-            host_name: rc_host,
+            server_name: rc_server,
             attempt,
             last_error,
         } => {
-            let sub = format!("{rc_host} • {} #{attempt}", s.reconnecting_attempt);
+            let sub = format!("{rc_server} • {} #{attempt}", s.reconnecting_attempt);
             draw_status_spinner_overlay(
                 ui.ctx(),
                 session.id,
@@ -2401,7 +3741,7 @@ fn draw_remote_toolbar_contents(
     ui: &mut egui::Ui,
     remote_ui: &mut RemoteWindowUiState,
     session: &RemoteSessionHandle,
-    host_name: &str,
+    server_name: &str,
     metrics: &crate::session::SessionMetrics,
     is_pinned: bool,
     s: &crate::i18n::Strings,
@@ -2415,13 +3755,13 @@ fn draw_remote_toolbar_contents(
     if ui.available_width() >= wrap_threshold {
         layout::space_between(
             ui,
-            |ui| draw_hud_left_info(ui, session, host_name, metrics, s),
+            |ui| draw_hud_left_info(ui, session, server_name, metrics, s),
             |ui| draw_hud_right_controls(ui, remote_ui, is_pinned, s, actions),
         );
     } else {
         layout::vstack(ui, COMPACT_GAP, |ui| {
             layout::wrap_row(ui, ITEM_GAP, |ui| {
-                draw_hud_left_info(ui, session, host_name, metrics, s);
+                draw_hud_left_info(ui, session, server_name, metrics, s);
             });
             layout::wrap_row(ui, ITEM_GAP, |ui| {
                 draw_hud_right_controls(ui, remote_ui, is_pinned, s, actions);
@@ -2433,13 +3773,13 @@ fn draw_remote_toolbar_contents(
 fn draw_hud_left_info(
     ui: &mut egui::Ui,
     session: &RemoteSessionHandle,
-    host_name: &str,
+    server_name: &str,
     metrics: &crate::session::SessionMetrics,
     s: &crate::i18n::Strings,
 ) {
     layout::row(ui, ITEM_GAP, |ui| {
         brand::draw_logo_mark(ui, 18.0);
-        card_title(ui, host_name);
+        card_title(ui, server_name);
         ui.add(
             Badge::new(format!(
                 "{}x{} • {:.1} FPS",
@@ -2618,6 +3958,54 @@ fn draw_status_spinner_overlay(
         });
 }
 
+fn wrappable_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 16);
+    for ch in path.chars() {
+        out.push(ch);
+        if ch == '\\' || ch == '/' {
+            out.push('\u{200B}');
+        }
+    }
+    out
+}
+
+fn responsive_card_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    inline_min_w: f32,
+    action: impl FnOnce(&mut egui::Ui),
+) {
+    card_content(ui, |ui| {
+        if layout::container_at_least(ui, inline_min_w) {
+            layout::space_between(
+                ui,
+                |ui| {
+                    layout::vstack(ui, COMPACT_GAP, |ui| {
+                        card_title(ui, title);
+                        if !description.is_empty() {
+                            card_description(ui, description);
+                        }
+                    });
+                },
+                |ui| {
+                    layout::row(ui, ITEM_GAP, action);
+                },
+            );
+        } else {
+            layout::vstack(ui, ITEM_GAP, |ui| {
+                layout::vstack(ui, COMPACT_GAP, |ui| {
+                    card_title(ui, title);
+                    if !description.is_empty() {
+                        card_description(ui, description);
+                    }
+                });
+                layout::wrap_row(ui, ITEM_GAP, action);
+            });
+        }
+    });
+}
+
 fn page_header(ui: &mut egui::Ui, title: &str, desc: &str) {
     let title_recipe = Recipe {
         text_size: Prop::fixed(TextSize::Lg),
@@ -2641,11 +4029,12 @@ fn copyable_path_block(
     copied_label: &str,
 ) -> bool {
     let mut clicked = false;
+    let wrapped = wrappable_path(path);
     layout::space_between(
         ui,
         |ui| {
             layout::vstack(ui, 0.0, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(path).code()).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(wrapped).code()).wrap());
             });
         },
         |ui| {
@@ -2833,11 +4222,13 @@ pub fn make_abs_mouse_event(
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
-    use zerocast_net::DiscoveredHost;
-    use zerocast_protocol::{MonitorInfo, SyncFolderSummary};
+    use zerocast_net::DiscoveredServer;
+    use zerocast_protocol::{
+        DaemonTransferSummary, MonitorInfo, SyncFolderSummary, SyncPeerConfig, SyncPeerState,
+    };
 
     use crate::session::{DaemonStatusInfo, TransferStatus};
-    use crate::settings::SavedHost;
+    use crate::settings::SavedServer;
     use crate::theme::setup_theme;
 
     fn run_passes(
@@ -2896,23 +4287,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_host_addr_accepts_bare_ip_and_port() {
+    fn parse_server_addr_accepts_bare_ip_and_port() {
         assert_eq!(
-            parse_host_addr("192.168.9.171").unwrap(),
+            parse_server_addr("192.168.9.171").unwrap(),
             "192.168.9.171:27800".parse::<SocketAddr>().unwrap()
         );
         assert_eq!(
-            parse_host_addr("192.168.9.171:27900").unwrap(),
+            parse_server_addr("192.168.9.171:27900").unwrap(),
             "192.168.9.171:27900".parse::<SocketAddr>().unwrap()
         );
-        assert!(parse_host_addr("").is_err());
+        assert!(parse_server_addr("").is_err());
     }
 
     #[test]
     fn all_tabs_render_without_panics_across_themes_and_languages() {
         let tabs = [
             DashboardTab::RemoteDesktop,
-            DashboardTab::HostMode,
+            DashboardTab::ServerMode,
             DashboardTab::FilesAndSync,
             DashboardTab::ObsPlugin,
             DashboardTab::Settings,
@@ -2923,20 +4314,22 @@ mod tests {
                 let ctx = egui::Context::default();
                 setup_theme(&ctx, mode);
                 let bridge = SessionBridge::new_for_test();
-                *bridge.discovered.write() = vec![DiscoveredHost {
+                *bridge.discovered.write() = vec![DiscoveredServer {
                     service_fullname: "Workstation-GPU._zerocast._udp.local.".to_string(),
-                    host_name: "Workstation-GPU".to_string(),
+                    server_name: "Workstation-GPU".to_string(),
                     addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
                     port: 27800,
                     monitors: 2,
                     cert_fp_prefix: "a1b2c3d4".to_string(),
                     protocol_ver: 1,
+                    screen_sharing: true,
+                    file_sync: true,
                 }];
                 let sess1 = bridge.new_mock_session_for_test(
                     "192.168.1.10:27800".parse().unwrap(),
                     "Workstation-GPU",
                     ConnectionState::Connected {
-                        host_name: "Workstation-GPU".to_string(),
+                        server_name: "Workstation-GPU".to_string(),
                     },
                 );
                 let _sess2 = bridge.new_mock_session_for_test(
@@ -2965,23 +4358,81 @@ mod tests {
                 *bridge.daemon_info.write() = DaemonStatusInfo {
                     queried: true,
                     online: true,
-                    host_name: "LocalHost".to_string(),
+                    server_name: "LocalServer".to_string(),
                     quic_port: 27800,
-                    active_streams: 2,
+                    udp_port: 27801,
+                    screen_sharing_enabled: false,
+                    file_sync_enabled: true,
+                    recv_dir: r"D:\ZeroCastInbox".to_string(),
+                    active_streams: 0,
                     qos_limit_bps: Some(15_000_000),
-                    sync_folders: 1,
+                    sync_folders: 2,
                     last_error: None,
                 };
-                *bridge.sync_folders.write() = vec![SyncFolderSummary {
-                    folder_id: "assets".to_string(),
-                    root_dir: r"D:\Projects\Assets".to_string(),
-                    mode: "two-way".to_string(),
-                    peer_addr: "192.168.1.10:27800".to_string(),
-                    file_count: 42,
+                *bridge.sync_folders.write() = vec![
+                    SyncFolderSummary {
+                        folder_id: "assets".to_string(),
+                        root_dir: r"D:\Projects\Assets".to_string(),
+                        mode: "two-way".to_string(),
+                        paused: false,
+                        peers: vec![
+                            SyncPeerState {
+                                addr: "192.168.1.10:27800".to_string(),
+                                display_name: "Workstation-GPU".to_string(),
+                                state: "synced".to_string(),
+                                last_sync_unix: Some(1_700_000_000),
+                                last_error: None,
+                                last_downloaded: 2,
+                                last_uploaded: 1,
+                            },
+                            SyncPeerState {
+                                addr: "192.168.1.20:27800".to_string(),
+                                display_name: "RenderNode-02".to_string(),
+                                state: "error".to_string(),
+                                last_sync_unix: None,
+                                last_error: Some("Connection timed out".to_string()),
+                                last_downloaded: 0,
+                                last_uploaded: 0,
+                            },
+                        ],
+                        peer_configs: vec![SyncPeerConfig {
+                            addr: "192.168.1.10:27800".to_string(),
+                            password: "pw".to_string(),
+                            display_name: "Workstation-GPU".to_string(),
+                        }],
+                        file_count: 42,
+                        syncing: false,
+                        last_sync_unix: Some(1_700_000_000),
+                        last_error: None,
+                    },
+                    SyncFolderSummary {
+                        folder_id: "passive-share".to_string(),
+                        root_dir: r"D:\Projects\Share".to_string(),
+                        mode: "two-way".to_string(),
+                        paused: true,
+                        peers: vec![],
+                        peer_configs: vec![],
+                        file_count: 8,
+                        syncing: false,
+                        last_sync_unix: None,
+                        last_error: None,
+                    },
+                ];
+                *bridge.daemon_transfers.write() = vec![DaemonTransferSummary {
+                    transfer_id: "tx-1".into(),
+                    peer_addr: "192.168.1.10:27800".into(),
+                    file_name: "build.zip".into(),
+                    direction: "recv".into(),
+                    transferred_bytes: 750,
+                    total_bytes: 1000,
+                    done: false,
+                    error: None,
                 }];
 
                 let mut state = make_test_state(lang, mode);
-                state.settings.saved_hosts.push(SavedHost {
+                state.server_recv_dir_str = r"D:\ZeroCastInbox".to_string();
+                state.adhoc_files = vec![PathBuf::from(r"C:\Temp\sample.bin")];
+                state.settings.saved_servers.push(SavedServer {
                     name: "Studio-Archive".to_string(),
                     addr: "192.168.1.99:27800".to_string(),
                     remember_password: true,
@@ -2997,7 +4448,21 @@ mod tests {
                     assert!(!shapes.is_empty(), "tab {tab:?} produced no shapes");
                 }
 
-                // Also test VNC Authentication Dialog rendering cleanly.
+                // Render Quick File Transfer sub-tab (sub_tab == 1).
+                state.active_tab = DashboardTab::FilesAndSync;
+                state.files_sub_tab = 1;
+                let tx_shapes =
+                    run_passes(&ctx, egui::vec2(1280.0, 780.0), &mut state, &bridge, 3);
+                assert!(!tx_shapes.is_empty());
+
+                // Render Add/Edit Sync Folder Dialog with multi-peer list.
+                state.open_edit_sync_dialog(&bridge.sync_folders.read()[0]);
+                let sync_dlg_shapes =
+                    run_passes(&ctx, egui::vec2(1280.0, 780.0), &mut state, &bridge, 3);
+                assert!(!sync_dlg_shapes.is_empty());
+                state.sync_dialog.open = false;
+
+                // Render VNC Authentication Dialog.
                 state.active_tab = DashboardTab::RemoteDesktop;
                 state.open_auth_dialog(
                     "RenderNode-02".to_string(),
@@ -3036,10 +4501,10 @@ mod tests {
             "expected CentralPanel cards to be capped around CONTENT_MAX_WIDTH ({CONTENT_MAX_WIDTH}) and >= 600px wide"
         );
 
-        // Minimum window size (960x640) + invalid port error state in HostMode
-        state.active_tab = DashboardTab::HostMode;
-        state.host_quic_port_str = "99999".to_string();
-        state.host_udp_port_str = "0".to_string();
+        // Minimum window size (960x640) + invalid port error state in ServerMode
+        state.active_tab = DashboardTab::ServerMode;
+        state.server_quic_port_str = "99999".to_string();
+        state.server_udp_port_str = "0".to_string();
         run_passes(&ctx, egui::vec2(960.0, 640.0), &mut state, &bridge, 3);
 
         // Dedicated Remote Window UI across all states & HUD modes
@@ -3068,7 +4533,7 @@ mod tests {
 
         // 2. Connected but waiting for first video frame (width == 0)
         *sess.state.write() = ConnectionState::Connected {
-            host_name: "Studio-PC".to_string(),
+            server_name: "Studio-PC".to_string(),
         };
         run_remote_passes(
             &remote_ctx,
@@ -3094,7 +4559,7 @@ mod tests {
 
         // 4. Reconnecting modal
         *sess.state.write() = ConnectionState::Reconnecting {
-            host_name: "Studio-PC".to_string(),
+            server_name: "Studio-PC".to_string(),
             attempt: 2,
             last_error: "QUIC timeout".to_string(),
         };
@@ -3110,7 +4575,7 @@ mod tests {
 
         // 5. Connected with live stream, 2 monitors, transfer toast, and all 3 HUD modes
         *sess.state.write() = ConnectionState::Connected {
-            host_name: "Studio-PC".to_string(),
+            server_name: "Studio-PC".to_string(),
         };
         *sess.metrics.write() = crate::session::SessionMetrics {
             fps: 119.8,
@@ -3207,7 +4672,7 @@ mod tests {
             addr,
             "LAPTOP-LQT6T70V",
             ConnectionState::Connected {
-                host_name: "LAPTOP-LQT6T70V".to_string(),
+                server_name: "LAPTOP-LQT6T70V".to_string(),
             },
         );
         *sess.metrics.write() = crate::session::SessionMetrics {
@@ -3272,5 +4737,247 @@ mod tests {
             }
         }
         assert!(max_x <= 640.0, "narrow floating HUD overflowed viewport: {max_x}");
+    }
+
+    fn collect_text_bounds(
+        shape: &egui::Shape,
+        clip_rect: egui::Rect,
+        out: &mut Vec<(String, egui::Rect, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => {
+                out.push((
+                    text.galley.job.text.clone(),
+                    text.visual_bounding_rect(),
+                    clip_rect,
+                ));
+            }
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_bounds(s, clip_rect, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_passes_dpi(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        ppp: f32,
+        state: &mut AppUiState,
+        bridge: &SessionBridge,
+        passes: usize,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut last_shapes = Vec::new();
+        ctx.set_pixels_per_point(ppp);
+        for _ in 0..passes {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            raw.viewports.insert(
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(ppp),
+                    ..Default::default()
+                },
+            );
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = state.draw(ui, bridge);
+            });
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        last_shapes
+    }
+
+    #[test]
+    fn files_and_sync_controls_never_clip_across_widths_and_dpi() {
+        // Use tall enough height (1120pt) so all vertical cards are painted (not culled by ScrollArea)
+        // across every horizontal viewport width from minimum (780pt) to wide (1600pt),
+        // plus the actual minimum window size (780x560) for above-the-fold controls.
+        let sizes = [
+            egui::vec2(780.0, 1120.0),
+            egui::vec2(960.0, 1120.0),
+            egui::vec2(1024.0, 1120.0),
+            egui::vec2(1280.0, 1120.0),
+            egui::vec2(1600.0, 1120.0),
+            egui::vec2(780.0, 560.0),
+        ];
+        let dpis = [1.0_f32, 1.25, 1.5, 1.75, 2.0];
+
+        for ppp in dpis {
+            let ctx = egui::Context::default();
+            setup_theme(&ctx, ThemeMode::Light);
+            let bridge = SessionBridge::new_for_test();
+            *bridge.discovered.write() = vec![DiscoveredServer {
+                service_fullname: "LAPTOP-LQT6T70V._zerocast._udp.local.".to_string(),
+                server_name: "LAPTOP-LQT6T70V".to_string(),
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 9, 172))],
+                port: 27800,
+                monitors: 1,
+                cert_fp_prefix: "deadbeef".to_string(),
+                protocol_ver: 1,
+                screen_sharing: false,
+                file_sync: true,
+            }];
+            *bridge.sync_folders.write() = vec![SyncFolderSummary {
+                folder_id: "shared-workspace".to_string(),
+                root_dir: r"C:\Users\VNC HCM\Documents\Projects\ZeroCast\SharedWorkspace\LongSubfolderName".to_string(),
+                mode: "two-way".to_string(),
+                paused: false,
+                peers: vec![SyncPeerState {
+                    addr: "192.168.9.172:27800".to_string(),
+                    display_name: "LAPTOP-LQT6T70V".to_string(),
+                    state: "synced".to_string(),
+                    last_sync_unix: Some(1_700_000_000),
+                    last_error: None,
+                    last_downloaded: 3,
+                    last_uploaded: 1,
+                }],
+                peer_configs: vec![SyncPeerConfig {
+                    addr: "192.168.9.172:27800".to_string(),
+                    password: "pw".to_string(),
+                    display_name: "LAPTOP-LQT6T70V".to_string(),
+                }],
+                file_count: 15,
+                syncing: false,
+                last_sync_unix: Some(1_700_000_000),
+                last_error: None,
+            }];
+
+            for lang in [Language::Vi, Language::En] {
+                let s = tr(lang);
+                for size in sizes {
+                    for sync_enabled in [false, true] {
+                        *bridge.daemon_info.write() = DaemonStatusInfo {
+                            queried: true,
+                            online: true,
+                            server_name: "LocalPC".to_string(),
+                            quic_port: 27800,
+                            udp_port: 27801,
+                            screen_sharing_enabled: false,
+                            file_sync_enabled: sync_enabled,
+                            recv_dir: r"C:\Users\VNC HCM\Downloads\ZeroCast".to_string(),
+                            active_streams: 0,
+                            qos_limit_bps: None,
+                            sync_folders: 1,
+                            last_error: None,
+                        };
+                        for sub_tab in [0usize, 1usize] {
+                            let mut state = make_test_state(lang, ThemeMode::Light);
+                            state.active_tab = DashboardTab::FilesAndSync;
+                            state.files_sub_tab = sub_tab;
+                            state.lan_ip_cached = "192.168.9.86".to_string();
+                            state.adhoc_files = vec![PathBuf::from(
+                                r"C:\Users\VNC HCM\Documents\Releases\ZeroCast\archive_bundle_test_payload.zip",
+                            )];
+
+                            let shapes = run_passes_dpi(&ctx, size, ppp, &mut state, &bridge, 4);
+                            let mut texts = Vec::new();
+                            for clipped in &shapes {
+                                collect_text_bounds(&clipped.shape, clipped.clip_rect, &mut texts);
+                            }
+
+                            let full_height = size.y >= 900.0;
+                            let mut expected_labels: Vec<&str> = vec![
+                                s.sync_server_password_label,
+                                if sync_enabled {
+                                    s.stop_sync_btn
+                                } else {
+                                    s.start_sync_btn
+                                },
+                                if sync_enabled {
+                                    s.sync_online_badge
+                                } else {
+                                    s.sync_offline_badge
+                                },
+                            ];
+                            if sub_tab == 0 {
+                                expected_labels.push(s.add_folder_btn);
+                                expected_labels.push(s.sync_all_btn);
+                                if full_height {
+                                    expected_labels.push(s.open_folder_btn);
+                                    expected_labels.push(s.sync_now_btn);
+                                    expected_labels.push(s.pause_btn);
+                                }
+                            } else if full_height {
+                                expected_labels.push(s.open_folder_btn);
+                                expected_labels.push(s.change_dir_btn);
+                                expected_labels.push(s.send_now_btn);
+                            }
+
+                            for label in &expected_labels {
+                                let matches: Vec<_> = texts
+                                    .iter()
+                                    .filter(|(txt, bounds, _)| {
+                                        txt == label && bounds.min.x >= SIDEBAR_WIDTH
+                                    })
+                                    .collect();
+                                assert!(
+                                    !matches.is_empty(),
+                                    "missing label '{label}' in central panel (lang={lang:?}, ppp={ppp}, size={size:?}, sync={sync_enabled}, sub_tab={sub_tab})"
+                                );
+                                for (_, bounds, clip) in matches {
+                                    assert!(
+                                        bounds.min.x >= clip.min.x - 1.0
+                                            && bounds.max.x <= clip.max.x + 1.0
+                                            && bounds.max.x <= size.x + 0.5,
+                                        "clipped label '{label}': bounds={bounds:?}, clip={clip:?}, size={size:?}, ppp={ppp}, lang={lang:?}, sub_tab={sub_tab}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sync_and_screen_passwords_remain_isolated_in_ui_state() {
+        let mut state = make_test_state(Language::Vi, ThemeMode::Dark);
+        state.settings = UiSettings::default();
+        state.settings.password = "screen-default-pw".to_string();
+        state.settings.server_password = "local-screen-pw".to_string();
+        state.settings.sync_server_password = "local-sync-pw".to_string();
+        state.settings.sync_client_password = "sync-default-pw".to_string();
+        state.settings.saved_servers.push(SavedServer {
+            name: "Peer-A".to_string(),
+            addr: "192.168.1.50:27800".to_string(),
+            remember_password: true,
+            saved_password: Some("peer-a-screen-pw".to_string()),
+            monitors: 1,
+            last_connected_unix: 100,
+        });
+        state.settings.saved_servers.push(SavedServer {
+            name: "Peer-B".to_string(),
+            addr: "192.168.1.51:27800".to_string(),
+            remember_password: true,
+            saved_password: Some("peer-b-screen-pw".to_string()),
+            monitors: 1,
+            last_connected_unix: 90,
+        });
+        state
+            .settings
+            .saved_sync_passwords
+            .insert("192.168.1.50:27800".to_string(), "peer-a-sync-pw".to_string());
+
+        state.open_add_sync_dialog();
+        assert_eq!(state.sync_dialog.draft_peer_password, "sync-default-pw");
+
+        let bridge = SessionBridge::new_for_test();
+        let presets = state.build_server_presets(&bridge);
+        let peer_a = presets.iter().find(|p| p.addr == "192.168.1.50:27800").unwrap();
+        let peer_b = presets.iter().find(|p| p.addr == "192.168.1.51:27800").unwrap();
+        assert_eq!(peer_a.saved_sync_password.as_deref(), Some("peer-a-sync-pw"));
+        assert_eq!(peer_b.saved_sync_password, None);
+
+        state.open_auth_dialog("Peer-A".to_string(), "192.168.1.50:27800".to_string(), 1);
+        assert_eq!(state.auth_dialog.password, "peer-a-screen-pw");
+
+        state.open_auth_dialog("Peer-C".to_string(), "192.168.1.52:27800".to_string(), 1);
+        assert_eq!(state.auth_dialog.password, "screen-default-pw");
     }
 }

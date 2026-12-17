@@ -21,8 +21,9 @@ pub use fec::{
     VIDEO_MAX_FRAG_PAYLOAD, VideoReassembler, packetize_video_frame,
 };
 pub use ipc::{
-    AGENT_PIPE_NAME, IPC_PIPE_NAME, IpcRequest, IpcResponse, SyncFolderSummary, decode_ipc_request,
-    decode_ipc_response, encode_ipc_request, encode_ipc_response,
+    AGENT_PIPE_NAME, DaemonTransferSummary, IPC_PIPE_NAME, IpcRequest, IpcResponse,
+    SyncFolderSummary, SyncPeerConfig, SyncPeerState, decode_ipc_request, decode_ipc_response,
+    encode_ipc_request, encode_ipc_response,
 };
 pub use udp::{
     AudioOpusHeader, FeedbackPayload, InputEventPayload, ReplayWindow, UdpCipher, UdpHeader,
