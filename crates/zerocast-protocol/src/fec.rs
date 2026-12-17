@@ -354,6 +354,12 @@ impl VideoReassembler {
         self.last_completed_frame.unwrap_or(0)
     }
 
+    /// Clears all in-flight fragments and frame tracking (used on monitor switch or encoder reset).
+    pub fn reset(&mut self) {
+        self.inflight.clear();
+        self.last_completed_frame = None;
+    }
+
     /// Inserts one decrypted data or parity chunk and returns any completed frame or eviction loss.
     pub fn push_chunk(
         &mut self,
@@ -370,7 +376,12 @@ impl VideoReassembler {
         if let Some(last) = self.last_completed_frame
             && header.frame_id <= last
         {
-            return Ok(ReassemblyOutput::default());
+            if (header.flags & VIDEO_FLAG_KEYFRAME) != 0 && last.saturating_sub(header.frame_id) > 16
+            {
+                self.reset();
+            } else {
+                return Ok(ReassemblyOutput::default());
+            }
         }
 
         let mut output = ReassemblyOutput::default();
@@ -548,5 +559,32 @@ mod tests {
         }
         assert!(saw_loss);
         assert!(got_b);
+    }
+
+    #[test]
+    fn reassembler_recovers_after_encoder_frame_id_reset() {
+        let mut reassembler = VideoReassembler::new();
+        let old_frame = vec![0x11; 2_000];
+        for c in packetize_video_frame(100, 1000, true, VideoCodec::H264, &old_frame, 1).unwrap() {
+            let _ = reassembler
+                .push_chunk(c.is_parity, c.header, &c.payload)
+                .unwrap();
+        }
+        assert_eq!(reassembler.last_good_frame(), 100);
+
+        // Host encoder restarts and resets frame_id back to 1 with a keyframe.
+        let new_idr = vec![0x22; 2_000];
+        let mut got_reset = None;
+        for c in packetize_video_frame(1, 50, true, VideoCodec::H264, &new_idr, 1).unwrap() {
+            let out = reassembler
+                .push_chunk(c.is_parity, c.header, &c.payload)
+                .unwrap();
+            if let Some(f) = out.completed {
+                got_reset = Some(f);
+            }
+        }
+        let recovered = got_reset.expect("reassembler should reset on keyframe after frame_id jump");
+        assert_eq!(recovered.frame_id, 1);
+        assert_eq!(recovered.data, new_idr);
     }
 }

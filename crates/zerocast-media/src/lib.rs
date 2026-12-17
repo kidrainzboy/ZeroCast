@@ -13,15 +13,15 @@ pub use audio::{
     AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, OpusAudioDecoder, OpusAudioEncoder,
     WasapiAudioPlayer, WasapiLoopbackCapture,
 };
-pub use capture::{CaptureOutcome, DxgiCapturer};
+pub use capture::{CaptureOutcome, DxgiCapturer, GdiDesktopCapturer};
 pub use d3d11::{
     BgraToNv12Converter, CpuNv12Frame, D3D11Context, GpuNv12Frame, Nv12StagingReader,
-    SharedGpuTexture, ensure_mf_started, enumerate_monitors,
+    SharedGpuTexture, ensure_com_mta, ensure_mf_started, enumerate_monitors,
 };
 pub use error::MediaError;
 pub use fanout::{MediaFanoutBroker, MediaSubscription};
 pub use mf_decoder::MfVideoDecoder;
-pub use mf_encoder::{MfEncoderConfig, MfVideoEncoder};
+pub use mf_encoder::{EncoderMode, MfEncoderConfig, MfVideoEncoder};
 
 use bytes::Bytes;
 use zerocast_protocol::VideoCodec;

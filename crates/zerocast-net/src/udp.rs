@@ -190,20 +190,37 @@ impl UdpTransport {
         frame_bytes: &[u8],
         fec_parity_count: u8,
     ) -> Result<usize, NetError> {
+        let effective_fec = if is_keyframe && fec_parity_count == 1 {
+            2
+        } else {
+            fec_parity_count.min(2)
+        };
         let chunks = packetize_video_frame(
             frame_id,
             pts_us,
             is_keyframe,
             codec,
             frame_bytes,
-            fec_parity_count,
+            effective_fec,
         )?;
         let count = chunks.len();
+        let pace_large_frame = count > 24;
+        let frame_pace_start = std::time::Instant::now();
 
         let mut payload = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            if idx > 0 && idx % 32 == 0 {
-                tokio::task::yield_now().await;
+            if idx > 0 && idx % 16 == 0 {
+                if pace_large_frame
+                    && frame_pace_start.elapsed() < std::time::Duration::from_millis(3)
+                {
+                    let burst_target =
+                        std::time::Instant::now() + std::time::Duration::from_micros(120);
+                    while std::time::Instant::now() < burst_target {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    tokio::task::yield_now().await;
+                }
             }
             payload.clear();
             payload.extend_from_slice(&chunk.header.encode());
@@ -228,7 +245,12 @@ impl UdpTransport {
         let mut plaintext = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
 
         loop {
-            let (n, src_addr) = self.socket.recv_from(&mut buf).await?;
+            let (n, src_addr) = match self.socket.recv_from(&mut buf).await {
+                Ok(pair) => pair,
+                // Windows Winsock emits WSAECONNRESET (10054) on UDP sockets after ICMP Port Unreachable.
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(err) => return Err(err.into()),
+            };
             let datagram = &buf[..n];
 
             let Ok(token) = peek_session_token(datagram) else {

@@ -865,12 +865,58 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
     }
 }
 
+fn open_rolling_log_file(file_name: &str) -> Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>> {
+    let dir = zerocast_net::HostIdentity::default_config_dir()
+        .ok()?
+        .join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(file_name);
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > 2 * 1024 * 1024)
+        .unwrap_or(false);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(path)
+        .ok()?;
+    Some(std::sync::Arc::new(std::sync::Mutex::new(file)))
+}
+
+struct TeeLogWriter(Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>);
+
+impl std::io::Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::Write::write(&mut std::io::stderr(), buf);
+        if let Some(file) = &self.0
+            && let Ok(mut guard) = file.lock()
+        {
+            let _ = std::io::Write::write_all(&mut *guard, buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if let Some(file) = &self.0
+            && let Ok(mut guard) = file.lock()
+        {
+            let _ = std::io::Write::flush(&mut *guard);
+        }
+        Ok(())
+    }
+}
+
 fn main() {
+    let log_file = open_rolling_log_file("zerocast-app.log");
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
         )
+        .with_ansi(false)
+        .with_writer(move || TeeLogWriter(log_file.clone()))
         .init();
 
     let event_loop = EventLoop::<AppWakeup>::with_user_event()

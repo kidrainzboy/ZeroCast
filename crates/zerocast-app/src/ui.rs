@@ -65,6 +65,10 @@ const COMPACT_GAP: f32 = 4.0; // gap-1
 const HUD_MARGIN_X: i8 = 12;
 const HUD_MARGIN_Y: i8 = 6;
 const HUD_FLOATING_TOP_OFFSET: f32 = 8.0;
+const HUD_FLOATING_INSET_X: f32 = 12.0;
+const HUD_MIN_WIDTH: f32 = 320.0;
+const HUD_SINGLE_ROW_MIN_W: f32 = 820.0;
+const HUD_SINGLE_ROW_MULTI_MON_MIN_W: f32 = 960.0;
 const HUD_EDGE_HOTZONE_Y: f32 = 14.0;
 const HUD_AUTO_HIDE_DELAY: Duration = Duration::from_millis(450);
 const TOAST_OFFSET: f32 = 16.0; // bottom-4 right-4
@@ -2118,6 +2122,7 @@ pub fn draw_remote_window_ui(
     let conn_state = session.state.read().clone();
     let host_name = session.display_name.read().clone();
     let metrics = session.metrics.read().clone();
+    let viewport_w = ui.max_rect().width();
 
     // Top HUD toolbar (Docked when pinned, or Auto-hide pull-down handle + hover drawer when unpinned).
     if remote_ui.hud_pinned {
@@ -2153,14 +2158,20 @@ pub fn draw_remote_window_ui(
         let in_top_hotzone = pointer_pos.is_some_and(|pos| pos.y <= HUD_EDGE_HOTZONE_Y);
 
         if in_top_hotzone {
-            remote_ui.hud_hover_open = true;
+            if !remote_ui.hud_hover_open {
+                remote_ui.hud_hover_open = true;
+                ui.ctx().request_repaint();
+            }
             remote_ui.hud_hide_deadline = None;
         }
 
         if remote_ui.hud_hover_open {
             let area_resp = egui::Area::new(egui::Id::unique(("zc_remote_hud_float", session.id)))
+                .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_TOP, [0.0, HUD_FLOATING_TOP_OFFSET])
                 .show(ui.ctx(), |ui| {
+                    let float_w = (viewport_w - 2.0 * HUD_FLOATING_INSET_X).max(HUD_MIN_WIDTH);
+                    ui.set_width(float_w);
                     Card::new().size(CardSize::Sm).show(ui, |ui| {
                         card_content(ui, |ui| {
                             draw_remote_toolbar_contents(
@@ -2197,6 +2208,7 @@ pub fn draw_remote_window_ui(
             // Sleek centered top-edge pull-down handle pill so the user can always bring back the HUD.
             let handle_resp =
                 egui::Area::new(egui::Id::unique(("zc_remote_hud_handle", session.id)))
+                    .order(egui::Order::Foreground)
                     .anchor(egui::Align2::CENTER_TOP, [0.0, 0.0])
                     .show(ui.ctx(), |ui| {
                         let btn = ui.add(
@@ -2230,13 +2242,17 @@ pub fn draw_remote_window_ui(
             );
         }
         ConnectionState::Connected { .. } if metrics.width == 0 => {
+            let detail_text = metrics
+                .last_video_error
+                .as_deref()
+                .unwrap_or(s.waiting_video_desc);
             draw_status_spinner_overlay(
                 ui.ctx(),
                 session.id,
                 "waiting_video",
                 s.waiting_video_title,
                 &format!("{} ({})", host_name, session.addr),
-                s.waiting_video_desc,
+                detail_text,
                 s.hud_disconnect,
                 &mut actions,
             );
@@ -2391,134 +2407,166 @@ fn draw_remote_toolbar_contents(
     s: &crate::i18n::Strings,
     actions: &mut RemoteFrameActions,
 ) {
-    layout::space_between(
-        ui,
-        |ui| {
-            layout::row(ui, ITEM_GAP, |ui| {
-                brand::draw_logo_mark(ui, 18.0);
-                card_title(ui, host_name);
-                ui.add(
-                    Badge::new(format!(
-                        "{}x{} • {:.1} FPS",
-                        metrics.width, metrics.height, metrics.fps
-                    ))
-                    .variant(BadgeVariant::Secondary),
-                );
-                ui.add(
-                    Badge::new(format!(
-                        "RTT {:.1} ms • Dec {:.1} ms",
-                        metrics.rtt_ms, metrics.decode_ms
-                    ))
-                    .variant(BADGE_TELEMETRY),
-                );
-
-                if metrics.monitors.len() > 1 {
-                    ui.add(Separator::new().vertical());
-                    for mon in &metrics.monitors {
-                        let selected = mon.index == metrics.active_monitor;
-                        let variant = if selected {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Ghost
-                        };
-                        if ui
-                            .add(
-                                Button::new(format!("{} {}", s.monitor_prefix, mon.index + 1))
-                                    .variant(variant)
-                                    .size(ButtonSize::Sm),
-                            )
-                            .clicked()
-                        {
-                            session.switch_monitor(mon.index);
-                        }
-                    }
-                }
+    let wrap_threshold = if metrics.monitors.len() > 1 {
+        HUD_SINGLE_ROW_MULTI_MON_MIN_W
+    } else {
+        HUD_SINGLE_ROW_MIN_W
+    };
+    if ui.available_width() >= wrap_threshold {
+        layout::space_between(
+            ui,
+            |ui| draw_hud_left_info(ui, session, host_name, metrics, s),
+            |ui| draw_hud_right_controls(ui, remote_ui, is_pinned, s, actions),
+        );
+    } else {
+        layout::vstack(ui, COMPACT_GAP, |ui| {
+            layout::wrap_row(ui, ITEM_GAP, |ui| {
+                draw_hud_left_info(ui, session, host_name, metrics, s);
             });
-        },
-        |ui| {
-            layout::row(ui, ITEM_GAP, |ui| {
-                let fs_icon = if remote_ui.fullscreen {
-                    lucide::MINIMIZE
-                } else {
-                    lucide::MAXIMIZE
-                };
-                let fs_tip = if remote_ui.fullscreen {
-                    s.hud_exit_fullscreen
-                } else {
-                    s.hud_fullscreen
-                };
-                let fs_resp = ui.add(
-                    Button::new(fs_tip)
-                        .icon(fs_icon)
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::IconSm),
-                );
-                tooltip(fs_resp.clone(), &format!("{fs_tip} (F11)"));
-                if fs_resp.clicked() {
-                    actions.toggle_fullscreen = Some(!remote_ui.fullscreen);
-                }
+            layout::wrap_row(ui, ITEM_GAP, |ui| {
+                draw_hud_right_controls(ui, remote_ui, is_pinned, s, actions);
+            });
+        });
+    }
+}
 
-                let lock_lbl = if remote_ui.mouse_locked {
-                    s.hud_unlock_mouse
-                } else {
-                    s.hud_lock_mouse
-                };
-                let lock_icon = if remote_ui.mouse_locked {
-                    lucide::UNLOCK
-                } else {
-                    lucide::LOCK
-                };
-                let lock_resp = ui.add(
-                    Button::new(lock_lbl)
-                        .icon(lock_icon)
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm),
-                );
-                tooltip(lock_resp.clone(), "Ctrl + Alt + Shift");
-                if lock_resp.clicked() {
-                    actions.toggle_mouse_lock = Some(!remote_ui.mouse_locked);
-                }
+fn draw_hud_left_info(
+    ui: &mut egui::Ui,
+    session: &RemoteSessionHandle,
+    host_name: &str,
+    metrics: &crate::session::SessionMetrics,
+    s: &crate::i18n::Strings,
+) {
+    layout::row(ui, ITEM_GAP, |ui| {
+        brand::draw_logo_mark(ui, 18.0);
+        card_title(ui, host_name);
+        ui.add(
+            Badge::new(format!(
+                "{}x{} • {:.1} FPS",
+                metrics.width, metrics.height, metrics.fps
+            ))
+            .variant(BadgeVariant::Secondary),
+        );
+        ui.add(
+            Badge::new(format!(
+                "RTT {:.1} ms • Dec {:.1} ms",
+                metrics.rtt_ms, metrics.decode_ms
+            ))
+            .variant(BADGE_TELEMETRY),
+        );
 
-                let vsync_lbl = label(ui, s.hud_vsync);
-                let vsync_sw = ui
-                    .add(Switch::new(&mut remote_ui.vsync).size(SwitchSize::Sm))
-                    .labelled_by(vsync_lbl.id);
-                if vsync_sw.changed() {
-                    actions.vsync_changed = Some(remote_ui.vsync);
-                }
-
-                let (pin_lbl, pin_icon, pin_tip) = if is_pinned {
-                    (s.hud_autohide, lucide::PIN_OFF, "Ctrl + Alt + H")
+        if metrics.monitors.len() > 1 {
+            ui.add(Separator::new().vertical());
+            for mon in &metrics.monitors {
+                let selected = mon.index == metrics.active_monitor;
+                let variant = if selected {
+                    ButtonVariant::Secondary
                 } else {
-                    (s.hud_pin, lucide::PIN, "Ctrl + Alt + H")
+                    ButtonVariant::Ghost
                 };
-                let pin_resp = ui.add(
-                    Button::new(pin_lbl)
-                        .icon(pin_icon)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ButtonSize::Sm),
-                );
-                tooltip(pin_resp.clone(), pin_tip);
-                if pin_resp.clicked() {
-                    remote_ui.hud_pinned = !is_pinned;
-                    remote_ui.hud_hover_open = false;
-                    remote_ui.hud_hide_deadline = None;
-                }
-
                 if ui
                     .add(
-                        Button::new(s.hud_disconnect)
-                            .variant(ButtonVariant::Destructive)
+                        Button::new(format!("{} {}", s.monitor_prefix, mon.index + 1))
+                            .variant(variant)
                             .size(ButtonSize::Sm),
                     )
                     .clicked()
                 {
-                    actions.toggle_mouse_lock = Some(false);
-                    actions.close_window = true;
+                    session.switch_monitor(mon.index);
                 }
-            });
-        },
-    );
+            }
+        }
+    });
+}
+
+fn draw_hud_right_controls(
+    ui: &mut egui::Ui,
+    remote_ui: &mut RemoteWindowUiState,
+    is_pinned: bool,
+    s: &crate::i18n::Strings,
+    actions: &mut RemoteFrameActions,
+) {
+    layout::row(ui, ITEM_GAP, |ui| {
+        let fs_icon = if remote_ui.fullscreen {
+            lucide::MINIMIZE
+        } else {
+            lucide::MAXIMIZE
+        };
+        let fs_tip = if remote_ui.fullscreen {
+            s.hud_exit_fullscreen
+        } else {
+            s.hud_fullscreen
+        };
+        let fs_resp = ui.add(
+            Button::new(fs_tip)
+                .icon(fs_icon)
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::IconSm),
+        );
+        tooltip(fs_resp.clone(), &format!("{fs_tip} (F11)"));
+        if fs_resp.clicked() {
+            actions.toggle_fullscreen = Some(!remote_ui.fullscreen);
+        }
+
+        let lock_lbl = if remote_ui.mouse_locked {
+            s.hud_unlock_mouse
+        } else {
+            s.hud_lock_mouse
+        };
+        let lock_icon = if remote_ui.mouse_locked {
+            lucide::UNLOCK
+        } else {
+            lucide::LOCK
+        };
+        let lock_resp = ui.add(
+            Button::new(lock_lbl)
+                .icon(lock_icon)
+                .variant(ButtonVariant::Outline)
+                .size(ButtonSize::Sm),
+        );
+        tooltip(lock_resp.clone(), "Ctrl + Alt + Shift");
+        if lock_resp.clicked() {
+            actions.toggle_mouse_lock = Some(!remote_ui.mouse_locked);
+        }
+
+        let vsync_lbl = label(ui, s.hud_vsync);
+        let vsync_sw = ui
+            .add(Switch::new(&mut remote_ui.vsync).size(SwitchSize::Sm))
+            .labelled_by(vsync_lbl.id);
+        if vsync_sw.changed() {
+            actions.vsync_changed = Some(remote_ui.vsync);
+        }
+
+        let (pin_lbl, pin_icon, pin_tip) = if is_pinned {
+            (s.hud_autohide, lucide::PIN_OFF, "Ctrl + Alt + H")
+        } else {
+            (s.hud_pin, lucide::PIN, "Ctrl + Alt + H")
+        };
+        let pin_resp = ui.add(
+            Button::new(pin_lbl)
+                .icon(pin_icon)
+                .variant(ButtonVariant::Ghost)
+                .size(ButtonSize::Sm),
+        );
+        tooltip(pin_resp.clone(), pin_tip);
+        if pin_resp.clicked() {
+            remote_ui.hud_pinned = !is_pinned;
+            remote_ui.hud_hover_open = false;
+            remote_ui.hud_hide_deadline = None;
+        }
+
+        if ui
+            .add(
+                Button::new(s.hud_disconnect)
+                    .variant(ButtonVariant::Destructive)
+                    .size(ButtonSize::Sm),
+            )
+            .clicked()
+        {
+            actions.toggle_mouse_lock = Some(false);
+            actions.close_window = true;
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3094,6 +3142,7 @@ mod tests {
                 },
             ],
             active_monitor: 0,
+            ..Default::default()
         };
         *sess.transfers.write() = vec![TransferStatus {
             transfer_id: "tx-hud".into(),
@@ -3145,5 +3194,83 @@ mod tests {
             3,
         );
         assert!(!float_shapes.is_empty());
+    }
+
+    #[test]
+    fn floating_hud_renders_all_tools_unclipped() {
+        let ctx = egui::Context::default();
+        setup_theme(&ctx, ThemeMode::Light);
+        let bridge = SessionBridge::new_for_test();
+        let state = make_test_state(Language::Vi, ThemeMode::Light);
+        let addr: SocketAddr = "192.168.9.172:27800".parse().unwrap();
+        let sess = bridge.new_mock_session_for_test(
+            addr,
+            "LAPTOP-LQT6T70V",
+            ConnectionState::Connected {
+                host_name: "LAPTOP-LQT6T70V".to_string(),
+            },
+        );
+        *sess.metrics.write() = crate::session::SessionMetrics {
+            fps: 60.0,
+            rtt_ms: 0.8,
+            decode_ms: 1.2,
+            width: 1920,
+            height: 1080,
+            codec: Some(VideoCodec::H264),
+            ..Default::default()
+        };
+        let base_req = state.build_connect_request(addr, "123vnc321".to_string());
+        let mut remote_ui = RemoteWindowUiState::new(false, "123vnc321".to_string());
+        remote_ui.hud_pinned = false;
+        remote_ui.hud_hover_open = true;
+
+        let wide_shapes = run_remote_passes(
+            &ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            4,
+        );
+        let mut max_hud_width = 0.0f32;
+        let mut has_right_edge_tool = false;
+        for clipped in &wide_shapes {
+            let bounds = clipped.shape.visual_bounding_rect();
+            if bounds.min.y <= 90.0 && bounds.max.y <= 120.0 {
+                max_hud_width = max_hud_width.max(bounds.width());
+                if bounds.max.x >= 1100.0 && bounds.max.x <= 1280.0 {
+                    has_right_edge_tool = true;
+                }
+            }
+        }
+        assert!(
+            max_hud_width >= 1200.0,
+            "floating HUD card should span viewport width (~1256px), got {max_hud_width}"
+        );
+        assert!(
+            has_right_edge_tool,
+            "expected right-aligned tools (VSync / Ghim thanh / Ngắt kết nối) near right edge"
+        );
+
+        // Narrow window (640x480): floating HUD wraps into two clean rows without clipping right tools.
+        let narrow_shapes = run_remote_passes(
+            &ctx,
+            egui::vec2(640.0, 480.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            4,
+        );
+        assert!(!narrow_shapes.is_empty());
+        let mut max_x = 0.0f32;
+        for clipped in &narrow_shapes {
+            let bounds = clipped.shape.visual_bounding_rect();
+            if bounds.min.y <= 160.0 && bounds.width() < 640.0 {
+                max_x = max_x.max(bounds.max.x);
+            }
+        }
+        assert!(max_x <= 640.0, "narrow floating HUD overflowed viewport: {max_x}");
     }
 }

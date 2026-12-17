@@ -153,13 +153,57 @@ fn now_micros() -> u64 {
         .as_micros() as u64
 }
 
+fn open_rolling_log_file(file_name: &str) -> Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>> {
+    let dir = HostIdentity::default_config_dir().ok()?.join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(file_name);
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > 2 * 1024 * 1024)
+        .unwrap_or(false);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!truncate)
+        .truncate(truncate)
+        .open(path)
+        .ok()?;
+    Some(std::sync::Arc::new(std::sync::Mutex::new(file)))
+}
+
+struct TeeLogWriter(Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>>);
+
+impl std::io::Write for TeeLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::Write::write(&mut std::io::stderr(), buf);
+        if let Some(file) = &self.0
+            && let Ok(mut guard) = file.lock()
+        {
+            let _ = std::io::Write::write_all(&mut *guard, buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if let Some(file) = &self.0
+            && let Ok(mut guard) = file.lock()
+        {
+            let _ = std::io::Write::flush(&mut *guard);
+        }
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let log_file = open_rolling_log_file("zerocast-daemon.log");
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),
         )
+        .with_ansi(false)
+        .with_writer(move || TeeLogWriter(log_file.clone()))
         .init();
 
     let cli = Cli::parse();
@@ -511,8 +555,9 @@ pub(crate) async fn run_host_with_cancel(
                     _ => {}
                 },
                 Err(err) => {
-                    warn!(?err, "UDP receive loop error");
-                    break;
+                    warn!(?err, "UDP receive error; continuing");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
                 }
             }
         }
@@ -760,14 +805,24 @@ fn start_stream_task(
     let fec = cfg.fec_parity_packets.min(2);
     let stream_id = cfg.monitor_index as u8;
 
+    info!(
+        token,
+        monitor = cfg.monitor_index,
+        codec = ?cfg.codec,
+        fps = cfg.target_fps,
+        bitrate_kbps = cfg.target_bitrate_kbps,
+        "started host video stream task"
+    );
+
     Some(tokio::spawn(async move {
         let mut sub = sub;
+        let mut sent_first_frame = false;
         loop {
             tokio::select! {
                 vid = sub.video_rx.recv() => {
                     match vid {
                         Ok(frame) => {
-                            if let Err(zerocast_net::NetError::NoRemoteAddress) = udp_tx.send_video_frame(
+                            match udp_tx.send_video_frame(
                                 token,
                                 stream_id,
                                 frame.frame_id,
@@ -777,8 +832,25 @@ fn start_stream_task(
                                 &frame.data,
                                 fec,
                             ).await {
-                                // Client hole-punch packet hasn't arrived yet; keep IDR armed for when it does.
-                                fanout_tx.request_idr(monitor_idx);
+                                Ok(_) => {
+                                    if !sent_first_frame {
+                                        sent_first_frame = true;
+                                        info!(
+                                            token,
+                                            frame_id = frame.frame_id,
+                                            bytes = frame.data.len(),
+                                            is_keyframe = frame.is_keyframe,
+                                            "transmitted first video frame over UDP"
+                                        );
+                                    }
+                                }
+                                Err(zerocast_net::NetError::NoRemoteAddress) => {
+                                    // Client hole-punch packet hasn't arrived yet; keep IDR armed for when it does.
+                                    fanout_tx.request_idr(monitor_idx);
+                                }
+                                Err(err) => {
+                                    warn!(?err, token, frame_id = frame.frame_id, "UDP send_video_frame failed");
+                                }
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,

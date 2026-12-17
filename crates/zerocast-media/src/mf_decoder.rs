@@ -3,34 +3,36 @@ use tracing::{debug, info, warn};
 use windows::Win32::{
     Graphics::{
         Direct3D11::{
-            D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-            ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
         },
         Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
     },
     Media::MediaFoundation::{
         CODECAPI_AVLowLatencyMode, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
-        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
-        METransformNeedInput, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
-        MF_TRANSFORM_ASYNC_UNLOCK, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-        MFMediaType_Video, MFTEnumEx, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
-        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MEError,
+        METransformHaveOutput, METransformNeedInput, MF_E_NOTACCEPTING,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+        MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateMediaType,
+        MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFTEnumEx,
+        MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea,
         MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive,
     },
     System::Com::CoTaskMemFree,
 };
-use windows_core::{GUID, Interface, VARIANT};
+use windows_core::{GUID, IUnknown, Interface, VARIANT};
 
 use crate::{
-    D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, VideoDecoder, ensure_mf_started,
-    mf_encoder::{pack_u32_pair, unpack_u32_pair},
+    D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, VideoDecoder, ensure_com_mta,
+    ensure_mf_started,
+    mf_encoder::{inspect_annex_b, pack_u32_pair, unpack_u32_pair},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,7 @@ pub struct MfVideoDecoder {
     context: ID3D11DeviceContext,
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
+    codec: VideoCodec,
     is_async: bool,
     d3d_aware: bool,
     need_input_count: usize,
@@ -54,14 +57,48 @@ pub struct MfVideoDecoder {
     output_buf_size: u32,
     width: u32,
     height: u32,
+    seen_keyframe: bool,
     srv_nv12_tex: Option<(u32, u32, ID3D11Texture2D)>,
-    scratch_nv12: Vec<u8>,
+    staging_upload_nv12: Option<(u32, u32, ID3D11Texture2D)>,
 }
 
 unsafe impl Send for MfVideoDecoder {}
 
 impl MfVideoDecoder {
     pub fn new(ctx: &D3D11Context, codec: VideoCodec) -> Result<Self, MediaError> {
+        let attempts = [
+            (
+                (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32,
+                true,
+                true,
+            ),
+            (
+                (MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0)
+                    as u32,
+                false,
+                false,
+            ),
+        ];
+        Self::init_with_attempts(ctx, codec, &attempts)
+    }
+
+    /// Initializes a software Media Foundation decoder (skips `MFT_MESSAGE_SET_D3D_MANAGER`).
+    pub fn new_software(ctx: &D3D11Context, codec: VideoCodec) -> Result<Self, MediaError> {
+        let attempts = [(
+            (MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0)
+                as u32,
+            false,
+            false,
+        )];
+        Self::init_with_attempts(ctx, codec, &attempts)
+    }
+
+    fn init_with_attempts(
+        ctx: &D3D11Context,
+        codec: VideoCodec,
+        attempts: &[(u32, bool, bool)],
+    ) -> Result<Self, MediaError> {
+        ensure_com_mta();
         ensure_mf_started();
         let in_subtype = match codec {
             VideoCodec::H264 => MFVideoFormat_H264,
@@ -77,20 +114,20 @@ impl MfVideoDecoder {
             guidSubtype: MFVideoFormat_NV12,
         };
 
-        let attempts = [
-            (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0, true),
-            (
-                MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
-                false,
-            ),
-        ];
-
         let mut last_err = MediaError::DecoderInit("no matching decoder MFT found".into());
-        for (flags, require_d3d) in attempts {
-            match Self::try_init_with_flags(ctx, &in_info, &out_info, flags as u32, require_d3d) {
+        for &(flags, allow_d3d, require_d3d) in attempts {
+            match Self::try_init_with_flags(
+                ctx,
+                codec,
+                &in_info,
+                &out_info,
+                flags,
+                allow_d3d,
+                require_d3d,
+            ) {
                 Ok(dec) => return Ok(dec),
                 Err(err) => {
-                    warn!(?err, flags, require_d3d, "decoder MFT attempt failed");
+                    warn!(?err, flags, allow_d3d, require_d3d, "decoder MFT attempt failed");
                     last_err = err;
                 }
             }
@@ -100,9 +137,11 @@ impl MfVideoDecoder {
 
     fn try_init_with_flags(
         ctx: &D3D11Context,
+        codec: VideoCodec,
         in_info: &MFT_REGISTER_TYPE_INFO,
         out_info: &MFT_REGISTER_TYPE_INFO,
         flags: u32,
+        allow_d3d: bool,
         require_d3d: bool,
     ) -> Result<Self, MediaError> {
         unsafe {
@@ -125,7 +164,14 @@ impl MfVideoDecoder {
             let activates = std::slice::from_raw_parts(activates_ptr, count as usize);
             for act in activates.iter().flatten() {
                 if let Ok(mft) = act.ActivateObject::<IMFTransform>()
-                    && let Ok(dec) = Self::configure_mft(ctx, mft, in_info.guidSubtype, require_d3d)
+                    && let Ok(dec) = Self::configure_mft(
+                        ctx,
+                        codec,
+                        mft,
+                        in_info.guidSubtype,
+                        allow_d3d,
+                        require_d3d,
+                    )
                 {
                     CoTaskMemFree(Some(activates_ptr.cast()));
                     return Ok(dec);
@@ -142,8 +188,10 @@ impl MfVideoDecoder {
 
     fn configure_mft(
         ctx: &D3D11Context,
+        codec: VideoCodec,
         transform: IMFTransform,
         in_subtype: GUID,
+        allow_d3d: bool,
         require_d3d: bool,
     ) -> Result<Self, MediaError> {
         unsafe {
@@ -164,18 +212,23 @@ impl MfVideoDecoder {
                 let _ = codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             }
 
-            let raw_mgr = Interface::as_raw(&ctx.dxgi_manager) as usize;
-            let d3d_aware = transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_mgr)
-                .is_ok();
-            if !d3d_aware {
-                debug!("MFT_MESSAGE_SET_D3D_MANAGER rejected by decoder MFT");
-                if require_d3d {
-                    return Err(MediaError::DecoderInit(
-                        "HW decoder MFT rejected client D3D11 manager".into(),
-                    ));
+            let d3d_aware = if allow_d3d {
+                let raw_mgr = Interface::as_raw(&ctx.dxgi_manager) as usize;
+                let ok = transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_mgr)
+                    .is_ok();
+                if !ok {
+                    debug!("MFT_MESSAGE_SET_D3D_MANAGER rejected by decoder MFT");
+                    if require_d3d {
+                        return Err(MediaError::DecoderInit(
+                            "HW decoder MFT rejected client D3D11 manager".into(),
+                        ));
+                    }
                 }
-            }
+                ok
+            } else {
+                false
+            };
 
             // Input type first for video decoders.
             let in_type: IMFMediaType = MFCreateMediaType()?;
@@ -194,6 +247,7 @@ impl MfVideoDecoder {
             info!(
                 width,
                 height,
+                ?codec,
                 is_async,
                 d3d_aware,
                 "Media Foundation video decoder initialized"
@@ -203,6 +257,7 @@ impl MfVideoDecoder {
                 context: ctx.context.clone(),
                 transform,
                 event_gen,
+                codec,
                 is_async,
                 d3d_aware,
                 need_input_count: 0,
@@ -212,8 +267,9 @@ impl MfVideoDecoder {
                 output_buf_size: out_info.cbSize.max(1920 * 1080 * 3 / 2),
                 width,
                 height,
+                seen_keyframe: false,
                 srv_nv12_tex: None,
-                scratch_nv12: Vec::new(),
+                staging_upload_nv12: None,
             })
         }
     }
@@ -223,6 +279,14 @@ impl MfVideoDecoder {
         &mut self,
         frame: &EncodedVideoFrame,
     ) -> Result<Vec<GpuNv12Frame>, MediaError> {
+        if !self.seen_keyframe {
+            let info = inspect_annex_b(self.codec, &frame.data);
+            if !(frame.is_keyframe || info.has_idr || info.has_param_sets) {
+                return Ok(Vec::new());
+            }
+            self.seen_keyframe = true;
+        }
+
         unsafe {
             let buf = MFCreateMemoryBuffer(frame.data.len() as u32)?;
             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
@@ -249,6 +313,15 @@ impl MfVideoDecoder {
 
                 while let Ok(ev) = ev_gen.GetEvent(no_wait) {
                     let t = ev.GetType()?;
+                    if t == MEError.0 as u32 {
+                        let st = ev.GetStatus().unwrap_or_default();
+                        return Err(MediaError::CodecError(format!("async decoder MEError: {st:?}")));
+                    }
+                    if let Ok(st) = ev.GetStatus()
+                        && st.is_err()
+                    {
+                        return Err(MediaError::CodecError(format!("async decoder event error: {st:?}")));
+                    }
                     if t == METransformNeedInput.0 as u32 {
                         self.need_input_count += 1;
                     } else if t == METransformHaveOutput.0 as u32 {
@@ -256,14 +329,31 @@ impl MfVideoDecoder {
                     }
                 }
 
-                while self.need_input_count == 0 {
+                for _ in 0..64 {
+                    if self.need_input_count > 0 {
+                        break;
+                    }
                     let ev = ev_gen.GetEvent(wait_ev)?;
                     let t = ev.GetType()?;
+                    if t == MEError.0 as u32 {
+                        let st = ev.GetStatus().unwrap_or_default();
+                        return Err(MediaError::CodecError(format!("async decoder MEError: {st:?}")));
+                    }
+                    if let Ok(st) = ev.GetStatus()
+                        && st.is_err()
+                    {
+                        return Err(MediaError::CodecError(format!("async decoder event error: {st:?}")));
+                    }
                     if t == METransformNeedInput.0 as u32 {
                         self.need_input_count += 1;
                     } else if t == METransformHaveOutput.0 as u32 {
                         let _ = self.pull_one_output(&mut frames, frame.pts_us)?;
                     }
+                }
+                if self.need_input_count == 0 {
+                    return Err(MediaError::CodecError(
+                        "async decoder stalled waiting for METransformNeedInput".into(),
+                    ));
                 }
 
                 self.need_input_count -= 1;
@@ -272,6 +362,15 @@ impl MfVideoDecoder {
                 for _ in 0..16 {
                     let ev = ev_gen.GetEvent(wait_ev)?;
                     let t = ev.GetType()?;
+                    if t == MEError.0 as u32 {
+                        let st = ev.GetStatus().unwrap_or_default();
+                        return Err(MediaError::CodecError(format!("async decoder MEError: {st:?}")));
+                    }
+                    if let Ok(st) = ev.GetStatus()
+                        && st.is_err()
+                    {
+                        return Err(MediaError::CodecError(format!("async decoder event error: {st:?}")));
+                    }
                     if t == METransformHaveOutput.0 as u32 {
                         if self.pull_one_output(&mut frames, frame.pts_us)? == PullOutcome::Frame {
                             break;
@@ -284,6 +383,10 @@ impl MfVideoDecoder {
 
                 while let Ok(ev) = ev_gen.GetEvent(no_wait) {
                     let t = ev.GetType()?;
+                    if t == MEError.0 as u32 {
+                        let st = ev.GetStatus().unwrap_or_default();
+                        return Err(MediaError::CodecError(format!("async decoder MEError: {st:?}")));
+                    }
                     if t == METransformNeedInput.0 as u32 {
                         self.need_input_count += 1;
                     } else if t == METransformHaveOutput.0 as u32 {
@@ -397,13 +500,15 @@ impl MfVideoDecoder {
                 )?;
                 if let Some(src_tex) = tex_ptr
                     && let Ok(src_dev) = src_tex.GetDevice()
-                    && Interface::as_raw(&src_dev) == Interface::as_raw(&self.device)
+                    && let (Ok(src_unk), Ok(self_unk)) =
+                        (src_dev.cast::<IUnknown>(), self.device.cast::<IUnknown>())
+                    && src_unk.as_raw() == self_unk.as_raw()
                 {
                     let subresource = dxgi_buf.GetSubresourceIndex()?;
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     src_tex.GetDesc(&mut desc);
-                    let w = self.width.min(desc.Width).max(2);
-                    let h = self.height.min(desc.Height).max(2);
+                    let w = (self.width.min(desc.Width) & !1).max(2);
+                    let h = (self.height.min(desc.Height) & !1).max(2);
 
                     let dst_tex = self.ensure_srv_nv12_texture(w, h)?;
                     let src_box = D3D11_BOX {
@@ -433,9 +538,9 @@ impl MfVideoDecoder {
                 }
             }
 
-            // CPU buffer fallback (software decoder or cross-device): upload NV12 bytes with stride handling.
-            let w = self.width.max(2);
-            let h = self.height.max(2);
+            // CPU buffer fallback (software decoder or cross-device): upload NV12 via staging texture.
+            let w = (self.width & !1).max(2);
+            let h = (self.height & !1).max(2);
             let dst_tex = self.ensure_srv_nv12_texture(w, h)?;
 
             if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
@@ -444,47 +549,26 @@ impl MfVideoDecoder {
                 if buf2d.Lock2D(&mut scan0, &mut pitch_i32).is_ok() {
                     if !scan0.is_null() && pitch_i32 > 0 {
                         let pitch = pitch_i32 as usize;
-                        let wu = w as usize;
                         let hu = h as usize;
-                        let tight_len = (wu * hu * 3) / 2;
-                        if pitch == wu {
-                            self.context
-                                .UpdateSubresource(&dst_tex, 0, None, scan0.cast(), w, 0);
-                        } else {
-                            self.scratch_nv12.resize(tight_len, 0);
-                            for row in 0..hu {
-                                std::ptr::copy_nonoverlapping(
-                                    scan0.add(row * pitch),
-                                    self.scratch_nv12.as_mut_ptr().add(row * wu),
-                                    wu,
-                                );
-                            }
-                            let uv_src = scan0.add(hu * pitch);
-                            let uv_dst = self.scratch_nv12.as_mut_ptr().add(wu * hu);
-                            for row in 0..(hu / 2) {
-                                std::ptr::copy_nonoverlapping(
-                                    uv_src.add(row * pitch),
-                                    uv_dst.add(row * wu),
-                                    wu,
-                                );
-                            }
-                            self.context.UpdateSubresource(
-                                &dst_tex,
-                                0,
-                                None,
-                                self.scratch_nv12.as_ptr().cast(),
-                                w,
-                                0,
-                            );
-                        }
+                        let upload_res = self.upload_nv12_via_staging(
+                            w,
+                            h,
+                            scan0,
+                            pitch,
+                            scan0.add(hu * pitch),
+                            pitch,
+                            &dst_tex,
+                        );
+                        let _ = buf2d.Unlock2D();
+                        upload_res?;
+                        return Ok(Some(GpuNv12Frame {
+                            texture: dst_tex,
+                            width: w,
+                            height: h,
+                            pts_us,
+                        }));
                     }
                     let _ = buf2d.Unlock2D();
-                    return Ok(Some(GpuNv12Frame {
-                        texture: dst_tex,
-                        width: w,
-                        height: h,
-                        pts_us,
-                    }));
                 }
             }
 
@@ -494,31 +578,26 @@ impl MfVideoDecoder {
             let wu = w as usize;
             let hu = h as usize;
             let expected = (wu * hu * 3) / 2;
-            if !ptr.is_null() && (len as usize) >= expected {
-                if (len as usize) == expected {
-                    self.context
-                        .UpdateSubresource(&dst_tex, 0, None, ptr.cast(), w, 0);
+            let upload_res = if !ptr.is_null() && (len as usize) >= expected {
+                let aligned_h = if (len as usize) == expected {
+                    hu
                 } else {
-                    // Derive padded height/stride if decoder produced macroblock-aligned buffer.
-                    let aligned_h = ((len as usize) * 2 / (wu * 3)).max(hu);
-                    self.scratch_nv12.resize(expected, 0);
-                    std::ptr::copy_nonoverlapping(ptr, self.scratch_nv12.as_mut_ptr(), wu * hu);
-                    std::ptr::copy_nonoverlapping(
-                        ptr.add(wu * aligned_h),
-                        self.scratch_nv12.as_mut_ptr().add(wu * hu),
-                        (wu * hu) / 2,
-                    );
-                    self.context.UpdateSubresource(
-                        &dst_tex,
-                        0,
-                        None,
-                        self.scratch_nv12.as_ptr().cast(),
-                        w,
-                        0,
-                    );
-                }
-            }
+                    ((len as usize) * 2 / (wu * 3)).max(hu)
+                };
+                self.upload_nv12_via_staging(
+                    w,
+                    h,
+                    ptr,
+                    wu,
+                    ptr.add(wu * aligned_h),
+                    wu,
+                    &dst_tex,
+                )
+            } else {
+                Ok(())
+            };
             let _ = buffer.Unlock();
+            upload_res?;
 
             Ok(Some(GpuNv12Frame {
                 texture: dst_tex,
@@ -526,6 +605,75 @@ impl MfVideoDecoder {
                 height: h,
                 pts_us,
             }))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn upload_nv12_via_staging(
+        &mut self,
+        w: u32,
+        h: u32,
+        y_src: *const u8,
+        y_pitch: usize,
+        uv_src: *const u8,
+        uv_pitch: usize,
+        dst_tex: &ID3D11Texture2D,
+    ) -> Result<(), MediaError> {
+        unsafe {
+            let recreate = match &self.staging_upload_nv12 {
+                Some((cw, ch, _)) => *cw != w || *ch != h,
+                None => true,
+            };
+            if recreate {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                let tex = tex.ok_or_else(|| MediaError::Win32("null staging NV12 tex".into()))?;
+                self.staging_upload_nv12 = Some((w, h, tex));
+            }
+
+            let staging_tex = &self.staging_upload_nv12.as_ref().expect("created").2;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(staging_tex, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
+
+            let dst_pitch = mapped.RowPitch as usize;
+            let dst_base = mapped.pData.cast::<u8>();
+            let wu = w as usize;
+            let hu = h as usize;
+            for row in 0..hu {
+                std::ptr::copy_nonoverlapping(
+                    y_src.add(row * y_pitch),
+                    dst_base.add(row * dst_pitch),
+                    wu,
+                );
+            }
+            let dst_uv = dst_base.add(hu * dst_pitch);
+            for row in 0..(hu / 2) {
+                std::ptr::copy_nonoverlapping(
+                    uv_src.add(row * uv_pitch),
+                    dst_uv.add(row * dst_pitch),
+                    wu,
+                );
+            }
+
+            self.context.Unmap(staging_tex, 0);
+            self.context.CopyResource(dst_tex, staging_tex);
+            Ok(())
         }
     }
 

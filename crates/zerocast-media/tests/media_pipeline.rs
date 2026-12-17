@@ -2,8 +2,9 @@ use std::{f32::consts::PI, sync::Arc, time::Duration};
 
 use zerocast_media::{
     AUDIO_CHANNELS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, BgraToNv12Converter, D3D11Context,
-    EncodedVideoFrame, MediaFanoutBroker, MfEncoderConfig, MfVideoDecoder, MfVideoEncoder,
-    Nv12StagingReader, OpusAudioDecoder, OpusAudioEncoder, d3d11::create_bgra_texture_from_bytes,
+    EncodedVideoFrame, EncoderMode, MediaFanoutBroker, MfEncoderConfig, MfVideoDecoder,
+    MfVideoEncoder, Nv12StagingReader, OpusAudioDecoder, OpusAudioEncoder,
+    d3d11::create_bgra_texture_from_bytes,
 };
 use zerocast_net::{
     HostIdentity, QuicClient, QuicHost, TofuStore, UdpSessionState, UdpTransport,
@@ -289,4 +290,99 @@ fn shared_gpu_texture_export_and_nv12_copy() {
     let mut shared = zerocast_media::SharedGpuTexture::new(&ctx, 640, 360).unwrap();
     assert_ne!(shared.shared_handle(), 0);
     shared.copy_from_nv12_to_shared_bgra(nv12_tex).unwrap();
+}
+
+#[test]
+fn keyframe_recovery_when_first_frame_dropped_and_sw_decoder_fallback() {
+    let ctx = D3D11Context::default_hardware().expect("hardware D3D11Context");
+    let width = 640u32;
+    let height = 360u32;
+
+    let mut converter = BgraToNv12Converter::new(&ctx, width, height).unwrap();
+    let mut encoder = MfVideoEncoder::new(
+        &ctx,
+        MfEncoderConfig {
+            width,
+            height,
+            fps: 60,
+            bitrate_bps: 6_000_000,
+            codec: VideoCodec::H264,
+        },
+    )
+    .unwrap();
+
+    let mut encoded_frames = Vec::new();
+    for i in 0..8u32 {
+        let pts_us = (i as u64 + 1) * 16_666;
+        let bgra = make_synthetic_bgra(width, height, i);
+        let bgra_tex = create_bgra_texture_from_bytes(&ctx.device, width, height, &bgra).unwrap();
+        let nv12_tex = converter.convert(&bgra_tex).unwrap();
+        // Force IDR on frame 0 and again on frame 2 (simulating RequestIdr after frame 0 loss).
+        if let Some(enc) = encoder.encode_nv12(nv12_tex, pts_us, i == 0 || i == 2).unwrap() {
+            encoded_frames.push(enc);
+        }
+    }
+    assert!(encoded_frames.len() >= 4, "expected >= 4 encoded frames");
+
+    // Drop frame 0 completely (simulating lost first keyframe / NoRemoteAddress).
+    let tail = &encoded_frames[1..];
+    assert!(
+        tail.iter().any(|f| f.is_keyframe),
+        "expected a subsequent forced IDR keyframe after frame 0"
+    );
+
+    let mut hw_dec = MfVideoDecoder::new(&ctx, VideoCodec::H264).unwrap();
+    let mut sw_dec = MfVideoDecoder::new_software(&ctx, VideoCodec::H264).unwrap();
+    let mut hw_decoded = 0usize;
+    let mut sw_decoded = 0usize;
+
+    for f in tail {
+        hw_decoded += hw_dec.decode_to_gpu(f).unwrap().len();
+        sw_decoded += sw_dec.decode_to_gpu(f).unwrap().len();
+    }
+    assert!(hw_decoded >= 1, "HW decoder failed to recover after Frame 0 drop");
+    assert!(sw_decoded >= 1, "SW decoder failed to recover after Frame 0 drop");
+}
+
+#[test]
+fn software_encoder_and_decoder_roundtrip() {
+    let ctx = D3D11Context::default_hardware().expect("hardware D3D11Context");
+    let width = 640u32;
+    let height = 360u32;
+
+    let mut converter = BgraToNv12Converter::new(&ctx, width, height).unwrap();
+    let mut encoder = MfVideoEncoder::new_with_mode(
+        &ctx,
+        MfEncoderConfig {
+            width,
+            height,
+            fps: 30,
+            bitrate_bps: 4_000_000,
+            codec: VideoCodec::H264,
+        },
+        EncoderMode::Software,
+    )
+    .expect("Software MfVideoEncoder");
+    let mut decoder = MfVideoDecoder::new_software(&ctx, VideoCodec::H264)
+        .expect("Software MfVideoDecoder");
+
+    let mut decoded_total = 0usize;
+    for i in 0..8u32 {
+        let pts_us = (i as u64 + 1) * 33_333;
+        let bgra = make_synthetic_bgra(width, height, i);
+        let bgra_tex = create_bgra_texture_from_bytes(&ctx.device, width, height, &bgra).unwrap();
+        let nv12_tex = converter.convert(&bgra_tex).unwrap();
+        if let Some(enc) = encoder.encode_nv12(nv12_tex, pts_us, i == 0 || i == 2).unwrap() {
+            let frames = decoder.decode_to_gpu(&enc).unwrap();
+            for gpu in &frames {
+                assert_eq!(gpu.width, width);
+                assert_eq!(gpu.height, height);
+            }
+            decoded_total += frames.len();
+        }
+    }
+    assert!(
+        decoded_total >= 4,
+        "expected >= 4 frames from software encoder/decoder roundtrip, got {decoded_total}"
+    );
 }

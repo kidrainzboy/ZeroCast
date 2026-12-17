@@ -84,6 +84,9 @@ pub struct SessionMetrics {
     pub codec: Option<VideoCodec>,
     pub monitors: Vec<MonitorInfo>,
     pub active_monitor: u32,
+    pub video_packets_rx: u64,
+    pub video_frames_rx: u64,
+    pub last_video_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -840,6 +843,9 @@ async fn run_active_session(
         m.height = 0;
         m.fps = 0.0;
         m.decode_ms = 0.0;
+        m.video_packets_rx = 0;
+        m.video_frames_rx = 0;
+        m.last_video_error = None;
     }
     *handle.state.write() = ConnectionState::Connected {
         host_name: host_name.clone(),
@@ -880,20 +886,31 @@ async fn run_active_session(
     std::thread::Builder::new()
         .name(format!("zerocast-dec-{session_id}"))
         .spawn(move || {
-            let mut decoder = match MfVideoDecoder::new(&d3d11_ctx, codec) {
-                Ok(d) => d,
-                Err(err) => {
-                    error!(?err, session_id, "failed to initialize MfVideoDecoder");
-                    return;
+            zerocast_media::ensure_com_mta();
+            let (mut decoder, mut using_software) = match MfVideoDecoder::new(&d3d11_ctx, codec) {
+                Ok(d) => (d, false),
+                Err(hw_err) => {
+                    warn!(?hw_err, session_id, "MfVideoDecoder HW init failed; trying software MFT");
+                    match MfVideoDecoder::new_software(&d3d11_ctx, codec) {
+                        Ok(d) => (d, true),
+                        Err(err) => {
+                            error!(?err, session_id, "failed to initialize any MfVideoDecoder");
+                            metrics_dec.write().last_video_error = Some(err.to_string());
+                            let _ = proxy_dec.send_event(AppWakeup::SessionStateChanged(session_id));
+                            return;
+                        }
+                    }
                 }
             };
             let mut fps_frames = 0u32;
             let mut fps_window = Instant::now();
+            let mut consecutive_decode_errors = 0u32;
 
             while let Some(frame) = vid_rx.blocking_recv() {
                 let t0 = Instant::now();
                 match decoder.decode_to_gpu(&frame) {
                     Ok(decoded) => {
+                        consecutive_decode_errors = 0;
                         let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
                         for gpu_frame in decoded {
                             fps_frames += 1;
@@ -907,6 +924,8 @@ async fn run_active_session(
                             m.decode_ms = decode_ms;
                             m.width = w;
                             m.height = h;
+                            m.video_frames_rx = m.video_frames_rx.saturating_add(1);
+                            m.last_video_error = None;
                             let elapsed = fps_window.elapsed().as_secs_f32();
                             if elapsed >= 0.5 {
                                 m.fps = fps_frames as f32 / elapsed;
@@ -916,7 +935,25 @@ async fn run_active_session(
                         }
                     }
                     Err(err) => {
-                        warn!(?err, session_id, "MF decode_to_gpu error");
+                        consecutive_decode_errors += 1;
+                        warn!(?err, session_id, consecutive_decode_errors, "MF decode_to_gpu error");
+                        metrics_dec.write().last_video_error = Some(err.to_string());
+                        if !using_software && consecutive_decode_errors >= 5 {
+                            warn!(session_id, "switching video decoder to software MFT after consecutive errors");
+                            match MfVideoDecoder::new_software(&d3d11_ctx, codec) {
+                                Ok(sw) => {
+                                    decoder = sw;
+                                    using_software = true;
+                                    consecutive_decode_errors = 0;
+                                    received_dec.store(false, Ordering::Release);
+                                    metrics_dec.write().last_video_error = None;
+                                }
+                                Err(sw_err) => {
+                                    error!(?sw_err, session_id, "software decoder fallback failed");
+                                    metrics_dec.write().last_video_error = Some(sw_err.to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -930,6 +967,7 @@ async fn run_active_session(
     };
 
     let mut reassembler = VideoReassembler::new();
+    let mut video_pkt_count = 0u64;
     let epoch = Instant::now();
     let mut ping_tick = tokio::time::interval(Duration::from_millis(500));
     let mut clip_tick = tokio::time::interval(Duration::from_millis(300));
@@ -955,6 +993,7 @@ async fn run_active_session(
                     }
                     Some(RemoteSessionCmd::SwitchMonitor(monitor_index)) => {
                         received_video_frame.store(false, Ordering::Release);
+                        reassembler.reset();
                         handle.metrics.write().active_monitor = monitor_index;
                         send_control_frame(
                             &mut client.control_send,
@@ -1031,21 +1070,57 @@ async fn run_active_session(
                 };
                 match hdr.packet_type {
                     UdpPacketType::VideoData | UdpPacketType::VideoFecParity => {
+                        video_pkt_count = video_pkt_count.saturating_add(1);
+                        if video_pkt_count == 1 || video_pkt_count.is_multiple_of(30) {
+                            handle.metrics.write().video_packets_rx = video_pkt_count;
+                        }
                         if payload.len() >= VideoChunkHeader::SIZE {
-                            let chunk_hdr = VideoChunkHeader::decode(&payload[..VideoChunkHeader::SIZE])?;
-                            let is_parity = hdr.packet_type == UdpPacketType::VideoFecParity;
-                            let out = reassembler.push_chunk(is_parity, chunk_hdr, &payload[VideoChunkHeader::SIZE..])?;
-                            if let Some(last_good) = out.unrecoverable_loss {
-                                let _ = udp.send_feedback(token, &FeedbackPayload::RequestIdr { last_good_frame: last_good }).await;
-                            }
-                            if let Some(frame) = out.completed {
-                                let _ = vid_tx.send(EncodedVideoFrame {
-                                    frame_id: frame.frame_id,
-                                    pts_us: frame.pts_us,
-                                    is_keyframe: frame.is_keyframe,
-                                    codec: frame.codec,
-                                    data: frame.data.into(),
+                            let chunk_res = VideoChunkHeader::decode(&payload[..VideoChunkHeader::SIZE])
+                                .and_then(|chunk_hdr| {
+                                    let is_parity = hdr.packet_type == UdpPacketType::VideoFecParity;
+                                    reassembler.push_chunk(
+                                        is_parity,
+                                        chunk_hdr,
+                                        &payload[VideoChunkHeader::SIZE..],
+                                    )
                                 });
+                            match chunk_res {
+                                Ok(out) => {
+                                    if let Some(last_good) = out.unrecoverable_loss {
+                                        let _ = udp
+                                            .send_feedback(
+                                                token,
+                                                &FeedbackPayload::RequestIdr {
+                                                    last_good_frame: last_good,
+                                                },
+                                            )
+                                            .await;
+                                    }
+                                    if let Some(frame) = out.completed {
+                                        let _ = vid_tx.send(EncodedVideoFrame {
+                                            frame_id: frame.frame_id,
+                                            pts_us: frame.pts_us,
+                                            is_keyframe: frame.is_keyframe,
+                                            codec: frame.codec,
+                                            data: frame.data.into(),
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(?err, session_id, "video chunk reassembly error; resetting and requesting IDR");
+                                    reassembler.reset();
+                                    let _ = udp
+                                        .send_feedback(
+                                            token,
+                                            &FeedbackPayload::RequestIdr { last_good_frame: 0 },
+                                        )
+                                        .await;
+                                    let _ = send_control_frame(
+                                        &mut client.control_send,
+                                        &ControlMessage::RequestIdr { last_good_frame: 0 },
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }

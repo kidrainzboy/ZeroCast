@@ -8,19 +8,20 @@ use windows::Win32::{
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, IMFActivate,
-        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MEError,
         METransformHaveOutput, METransformNeedInput, MF_E_NOTACCEPTING,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGISurfaceBuffer,
-        MFCreateMemoryBuffer, MFCreateMediaType, MFCreateSample, MFMediaType_Video, MFTEnumEx,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
-        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
+        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+        MFCreateDXGISurfaceBuffer, MFCreateMemoryBuffer, MFCreateMediaType, MFCreateSample,
+        MFMediaType_Video, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+        MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFSampleExtension_CleanPoint,
         MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        eAVEncCommonRateControlMode_CBR,
+        eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
     },
     Graphics::Direct3D11::ID3D11Texture2D,
     System::Com::CoTaskMemFree,
@@ -29,8 +30,135 @@ use windows_core::{GUID, Interface, VARIANT};
 
 use crate::{
     D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, Nv12StagingReader, VideoEncoder,
-    ensure_mf_started,
+    ensure_com_mta, ensure_mf_started,
 };
+
+/// Encoder initialization strategy used by [`MfVideoEncoder::new_with_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderMode {
+    /// Try D3D-aware HW -> CPU-staged HW -> Software MFT.
+    Auto,
+    /// D3D11 zero-copy hardware MFT bound to the capture adapter.
+    HardwareZeroCopy,
+    /// Hardware MFT fed via CPU-staged NV12 memory buffers (avoids hybrid GPU D3D conflicts).
+    HardwareCpuStaged,
+    /// Software Media Foundation MFT (`CMSH264EncoderMFT`).
+    Software,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AnnexBInfo {
+    pub has_param_sets: bool,
+    pub has_idr: bool,
+    pub param_sets_bytes: Vec<u8>,
+}
+
+/// Scans an Annex-B H.264/HEVC elementary stream for parameter sets (VPS/SPS/PPS) and IDR/IRAP NALs.
+pub(crate) fn inspect_annex_b(codec: VideoCodec, data: &[u8]) -> AnnexBInfo {
+    let mut nals: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut cur_sc_start: Option<usize> = None;
+    let mut cur_nal_start: Option<usize> = None;
+
+    while i + 2 < data.len() {
+        let sc_len = if i + 3 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            0
+        };
+
+        if sc_len > 0 {
+            if let (Some(sc_start), Some(nal_start)) = (cur_sc_start, cur_nal_start)
+                && nal_start < i
+            {
+                nals.push((sc_start, i));
+            }
+            cur_sc_start = Some(i);
+            cur_nal_start = Some(i + sc_len);
+            i += sc_len;
+        } else {
+            i += 1;
+        }
+    }
+    if let (Some(sc_start), Some(nal_start)) = (cur_sc_start, cur_nal_start)
+        && nal_start < data.len()
+    {
+        nals.push((sc_start, data.len()));
+    }
+
+    let mut seen_vps = false;
+    let mut seen_sps = false;
+    let mut seen_pps = false;
+    let mut has_idr = false;
+    let mut param_sets_bytes = Vec::new();
+
+    for (sc_start, nal_end) in nals {
+        let sc_len = if data.get(sc_start..sc_start + 4) == Some(&[0, 0, 0, 1]) {
+            4
+        } else {
+            3
+        };
+        let nal_start = sc_start + sc_len;
+        if nal_start >= nal_end {
+            continue;
+        }
+        let header = data[nal_start];
+        match codec {
+            VideoCodec::H264 => {
+                let nal_type = header & 0x1F;
+                match nal_type {
+                    7 => {
+                        seen_sps = true;
+                        param_sets_bytes.extend_from_slice(&data[sc_start..nal_end]);
+                    }
+                    8 => {
+                        seen_pps = true;
+                        param_sets_bytes.extend_from_slice(&data[sc_start..nal_end]);
+                    }
+                    5 => has_idr = true,
+                    _ => {}
+                }
+            }
+            VideoCodec::Hevc => {
+                let nal_type = (header >> 1) & 0x3F;
+                match nal_type {
+                    32 => {
+                        seen_vps = true;
+                        param_sets_bytes.extend_from_slice(&data[sc_start..nal_end]);
+                    }
+                    33 => {
+                        seen_sps = true;
+                        param_sets_bytes.extend_from_slice(&data[sc_start..nal_end]);
+                    }
+                    34 => {
+                        seen_pps = true;
+                        param_sets_bytes.extend_from_slice(&data[sc_start..nal_end]);
+                    }
+                    19..=21 => has_idr = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let has_param_sets = match codec {
+        VideoCodec::H264 => seen_sps && seen_pps,
+        VideoCodec::Hevc => seen_vps && seen_sps && seen_pps,
+    };
+
+    AnnexBInfo {
+        has_param_sets,
+        has_idr,
+        param_sets_bytes,
+    }
+}
 
 /// Configuration for [`MfVideoEncoder`].
 #[derive(Debug, Clone)]
@@ -55,12 +183,22 @@ pub struct MfVideoEncoder {
     config: MfEncoderConfig,
     frame_seq: u32,
     idr_pending: AtomicBool,
+    cached_param_sets: Vec<u8>,
 }
 
 unsafe impl Send for MfVideoEncoder {}
 
 impl MfVideoEncoder {
     pub fn new(ctx: &D3D11Context, config: MfEncoderConfig) -> Result<Self, MediaError> {
+        Self::new_with_mode(ctx, config, EncoderMode::Auto)
+    }
+
+    pub fn new_with_mode(
+        ctx: &D3D11Context,
+        config: MfEncoderConfig,
+        mode: EncoderMode,
+    ) -> Result<Self, MediaError> {
+        ensure_com_mta();
         ensure_mf_started();
         let width = (config.width & !1).max(2);
         let height = (config.height & !1).max(2);
@@ -84,29 +222,38 @@ impl MfVideoEncoder {
             guidSubtype: out_subtype,
         };
 
+        let hw_flags = (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+        let sw_flags = (MFT_ENUM_FLAG_SYNCMFT.0
+            | MFT_ENUM_FLAG_ASYNCMFT.0
+            | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+        let sw_sync_only_flags = (MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+
         // Try D3D-aware HW encoder on the capture adapter first, then CPU-backed HW, then SW fallback.
-        let attempts = [
-            (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0, true),
-            (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0, false),
-            (
-                MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
-                false,
-            ),
-        ];
+        let attempts: Vec<(u32, bool, bool)> = match mode {
+            EncoderMode::Auto => vec![
+                (hw_flags, true, true),
+                (hw_flags, false, false),
+                (sw_flags, false, false),
+            ],
+            EncoderMode::HardwareZeroCopy => vec![(hw_flags, true, true)],
+            EncoderMode::HardwareCpuStaged => vec![(hw_flags, false, false)],
+            EncoderMode::Software => vec![(sw_sync_only_flags, false, false), (sw_flags, false, false)],
+        };
 
         let mut last_err = MediaError::EncoderInit("no matching encoder MFT found".into());
-        for (flags, require_d3d) in attempts {
+        for (flags, allow_d3d, require_d3d) in attempts {
             match Self::try_init_with_flags(
                 ctx,
                 &cfg,
                 &in_info,
                 &out_info,
-                flags as u32,
+                flags,
+                allow_d3d,
                 require_d3d,
             ) {
                 Ok(enc) => return Ok(enc),
                 Err(err) => {
-                    warn!(?err, flags, require_d3d, "encoder MFT attempt failed");
+                    warn!(?err, flags, allow_d3d, require_d3d, "encoder MFT attempt failed");
                     last_err = err;
                 }
             }
@@ -120,6 +267,7 @@ impl MfVideoEncoder {
         in_info: &MFT_REGISTER_TYPE_INFO,
         out_info: &MFT_REGISTER_TYPE_INFO,
         flags: u32,
+        allow_d3d: bool,
         require_d3d: bool,
     ) -> Result<Self, MediaError> {
         unsafe {
@@ -140,10 +288,28 @@ impl MfVideoEncoder {
             }
 
             let activates = std::slice::from_raw_parts(activates_ptr, count as usize);
-            for act in activates.iter().flatten() {
+            let target_luid = if allow_d3d { ctx.adapter_luid_u64() } else { None };
+            let mut ordered: Vec<&IMFActivate> = activates.iter().flatten().collect();
+            if let Some(luid) = target_luid {
+                ordered.sort_by_key(|act| {
+                    if act.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok() == Some(luid) {
+                        0u8
+                    } else {
+                        1u8
+                    }
+                });
+            }
+
+            for act in ordered {
                 if let Ok(mft) = act.ActivateObject::<IMFTransform>()
-                    && let Ok(enc) =
-                        Self::configure_mft(ctx, cfg, mft, out_info.guidSubtype, require_d3d)
+                    && let Ok(enc) = Self::configure_mft(
+                        ctx,
+                        cfg,
+                        mft,
+                        out_info.guidSubtype,
+                        allow_d3d,
+                        require_d3d,
+                    )
                 {
                     CoTaskMemFree(Some(activates_ptr.cast()));
                     return Ok(enc);
@@ -163,6 +329,7 @@ impl MfVideoEncoder {
         cfg: &MfEncoderConfig,
         transform: IMFTransform,
         out_subtype: GUID,
+        allow_d3d: bool,
         require_d3d: bool,
     ) -> Result<Self, MediaError> {
         unsafe {
@@ -176,19 +343,24 @@ impl MfVideoEncoder {
                 event_gen = Some(transform.cast::<IMFMediaEventGenerator>()?);
             }
 
-            // Bind D3D11 device manager for zero-copy GPU texture encoding (reject cross-adapter HW MFTs when require_d3d).
-            let raw_mgr = Interface::as_raw(&ctx.dxgi_manager) as usize;
-            let d3d_aware = transform
-                .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_mgr)
-                .is_ok();
-            if !d3d_aware {
-                debug!("MFT_MESSAGE_SET_D3D_MANAGER rejected by encoder MFT");
-                if require_d3d {
-                    return Err(MediaError::EncoderInit(
-                        "HW encoder MFT rejected capture D3D11 manager".into(),
-                    ));
+            // Bind D3D11 device manager for zero-copy GPU texture encoding (skip when CPU-staged).
+            let d3d_aware = if allow_d3d {
+                let raw_mgr = Interface::as_raw(&ctx.dxgi_manager) as usize;
+                let ok = transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, raw_mgr)
+                    .is_ok();
+                if !ok {
+                    debug!("MFT_MESSAGE_SET_D3D_MANAGER rejected by encoder MFT");
+                    if require_d3d {
+                        return Err(MediaError::EncoderInit(
+                            "HW encoder MFT rejected capture D3D11 manager".into(),
+                        ));
+                    }
                 }
-            }
+                ok
+            } else {
+                false
+            };
 
             // Configure mandatory Pitfall 2 low-latency ICodecAPI settings (best-effort per property).
             if let Ok(codec_api) = transform.cast::<windows::Win32::Media::MediaFoundation::ICodecAPI>() {
@@ -212,18 +384,49 @@ impl MfVideoEncoder {
             }
 
             // Output media type MUST be set before input media type on MF video encoders.
-            let out_type: IMFMediaType = MFCreateMediaType()?;
-            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_type.SetGUID(&MF_MT_SUBTYPE, &out_subtype)?;
-            out_type.SetUINT64(
-                &MF_MT_FRAME_SIZE,
-                pack_u32_pair(cfg.width, cfg.height),
-            )?;
-            out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(cfg.fps, 1))?;
-            out_type.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate_bps)?;
-            out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-            transform.SetOutputType(0, &out_type, 0)?;
+            let build_out_type = |with_profile: bool| -> Result<IMFMediaType, MediaError> {
+                let out_type: IMFMediaType = MFCreateMediaType()?;
+                out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                out_type.SetGUID(&MF_MT_SUBTYPE, &out_subtype)?;
+                out_type.SetUINT64(
+                    &MF_MT_FRAME_SIZE,
+                    pack_u32_pair(cfg.width, cfg.height),
+                )?;
+                out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(cfg.fps, 1))?;
+                out_type.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate_bps)?;
+                out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
+                if with_profile && cfg.codec == VideoCodec::H264 {
+                    out_type.SetUINT32(
+                        &MF_MT_MPEG2_PROFILE,
+                        eAVEncH264VProfile_Main.0 as u32,
+                    )?;
+                }
+                Ok(out_type)
+            };
+
+            let out_with_profile = build_out_type(cfg.codec == VideoCodec::H264)?;
+            if transform.SetOutputType(0, &out_with_profile, 0).is_err() {
+                let out_plain = build_out_type(false)?;
+                transform.SetOutputType(0, &out_plain, 0)?;
+            }
+
+            let mut cached_param_sets = Vec::new();
+            if let Ok(cur_out) = transform.GetOutputCurrentType(0)
+                && let Ok(blob_len) = cur_out.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER)
+                && blob_len > 0
+            {
+                let mut hdr_bytes = vec![0u8; blob_len as usize];
+                if cur_out
+                    .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut hdr_bytes, None)
+                    .is_ok()
+                {
+                    let info = inspect_annex_b(cfg.codec, &hdr_bytes);
+                    if !info.param_sets_bytes.is_empty() {
+                        cached_param_sets = info.param_sets_bytes;
+                    }
+                }
+            }
 
             // Input media type (NV12).
             let in_type: IMFMediaType = MFCreateMediaType()?;
@@ -266,6 +469,7 @@ impl MfVideoEncoder {
                 config: cfg.clone(),
                 frame_seq: 0,
                 idr_pending: AtomicBool::new(true),
+                cached_param_sets,
             })
         }
     }
@@ -358,6 +562,15 @@ impl MfVideoEncoder {
                 let mut pending_out: Option<EncodedVideoFrame> = None;
                 while let Ok(ev) = ev_gen.GetEvent(no_wait) {
                     let ev_type = ev.GetType()?;
+                    if ev_type == MEError.0 as u32 {
+                        let st = ev.GetStatus().unwrap_or_default();
+                        return Err(MediaError::CodecError(format!("async encoder MEError: {st:?}")));
+                    }
+                    if let Ok(st) = ev.GetStatus()
+                        && st.is_err()
+                    {
+                        return Err(MediaError::CodecError(format!("async encoder event error: {st:?}")));
+                    }
                     if ev_type == METransformNeedInput.0 as u32 {
                         self.need_input_count += 1;
                     } else if ev_type == METransformHaveOutput.0 as u32
@@ -367,12 +580,24 @@ impl MfVideoEncoder {
                     }
                 }
 
-                // Wait until encoder signals it wants input if our budget is 0.
-                while self.need_input_count == 0 {
+                // Wait until encoder signals it wants input if our budget is 0 (bounded to prevent deadlock).
+                for _ in 0..64 {
+                    if self.need_input_count > 0 {
+                        break;
+                    }
                     let ev = ev_gen
                         .GetEvent(wait_ev)
                         .map_err(|e| MediaError::CodecError(format!("GetEvent(need_input): {e}")))?;
                     let ev_type = ev.GetType()?;
+                    if ev_type == MEError.0 as u32 {
+                        let st = ev.GetStatus().unwrap_or_default();
+                        return Err(MediaError::CodecError(format!("async encoder MEError: {st:?}")));
+                    }
+                    if let Ok(st) = ev.GetStatus()
+                        && st.is_err()
+                    {
+                        return Err(MediaError::CodecError(format!("async encoder event error: {st:?}")));
+                    }
                     if ev_type == METransformNeedInput.0 as u32 {
                         self.need_input_count += 1;
                     } else if ev_type == METransformHaveOutput.0 as u32
@@ -380,6 +605,11 @@ impl MfVideoEncoder {
                     {
                         pending_out = Some(out);
                     }
+                }
+                if self.need_input_count == 0 {
+                    return Err(MediaError::CodecError(
+                        "async encoder stalled waiting for METransformNeedInput".into(),
+                    ));
                 }
 
                 self.need_input_count -= 1;
@@ -393,6 +623,15 @@ impl MfVideoEncoder {
                         .GetEvent(wait_ev)
                         .map_err(|e| MediaError::CodecError(format!("GetEvent(have_output): {e}")))?;
                     let ev_type = ev.GetType()?;
+                    if ev_type == MEError.0 as u32 {
+                        let st = ev.GetStatus().unwrap_or_default();
+                        return Err(MediaError::CodecError(format!("async encoder MEError: {st:?}")));
+                    }
+                    if let Ok(st) = ev.GetStatus()
+                        && st.is_err()
+                    {
+                        return Err(MediaError::CodecError(format!("async encoder event error: {st:?}")));
+                    }
                     if ev_type == METransformHaveOutput.0 as u32 {
                         if let Some(out) = self.pull_output_sample()? {
                             return Ok(Some(out));
@@ -458,23 +697,39 @@ impl MfVideoEncoder {
                 return Ok(None);
             };
 
-            let is_keyframe = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+            let clean_point = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
             let pts_us = (sample.GetSampleTime().unwrap_or(0).max(0) as u64) / 10;
 
             let contiguous = sample.ConvertToContiguousBuffer()?;
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut cur_len = 0u32;
             contiguous.Lock(&mut ptr, None, Some(&mut cur_len))?;
-            let data = if cur_len > 0 && !ptr.is_null() {
-                Bytes::copy_from_slice(std::slice::from_raw_parts(ptr, cur_len as usize))
+            let raw_bytes = if cur_len > 0 && !ptr.is_null() {
+                std::slice::from_raw_parts(ptr, cur_len as usize).to_vec()
             } else {
-                Bytes::new()
+                Vec::new()
             };
             let _ = contiguous.Unlock();
 
-            if data.is_empty() {
+            if raw_bytes.is_empty() {
                 return Ok(None);
             }
+
+            let info = inspect_annex_b(self.config.codec, &raw_bytes);
+            if info.has_param_sets && !info.param_sets_bytes.is_empty() {
+                self.cached_param_sets = info.param_sets_bytes;
+            }
+            let is_keyframe = clean_point || info.has_idr;
+            let data = if is_keyframe && !info.has_param_sets && !self.cached_param_sets.is_empty()
+            {
+                let mut combined =
+                    Vec::with_capacity(self.cached_param_sets.len() + raw_bytes.len());
+                combined.extend_from_slice(&self.cached_param_sets);
+                combined.extend_from_slice(&raw_bytes);
+                Bytes::from(combined)
+            } else {
+                Bytes::from(raw_bytes)
+            };
 
             self.frame_seq = self.frame_seq.wrapping_add(1);
             Ok(Some(EncodedVideoFrame {
@@ -520,4 +775,40 @@ pub(crate) fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
 #[inline]
 pub(crate) fn unpack_u32_pair(val: u64) -> (u32, u32) {
     ((val >> 32) as u32, (val & 0xFFFF_FFFF) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annex_b_detects_h264_and_hevc_param_sets_and_idr() {
+        let h264_idr = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, // SPS
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR
+        ];
+        let info = inspect_annex_b(VideoCodec::H264, &h264_idr);
+        assert!(info.has_param_sets);
+        assert!(info.has_idr);
+        assert_eq!(
+            info.param_sets_bytes,
+            vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]
+        );
+
+        let h264_idr_no_sps = [0, 0, 1, 0x65, 0x88, 0x84];
+        let info_no_sps = inspect_annex_b(VideoCodec::H264, &h264_idr_no_sps);
+        assert!(!info_no_sps.has_param_sets);
+        assert!(info_no_sps.has_idr);
+
+        let hevc_irap = [
+            0, 0, 0, 1, 0x40, 0x01, // VPS (32)
+            0, 0, 0, 1, 0x42, 0x01, // SPS (33)
+            0, 0, 0, 1, 0x44, 0x01, // PPS (34)
+            0, 0, 0, 1, 0x26, 0x01, // IDR_W_RADL (19)
+        ];
+        let hevc_info = inspect_annex_b(VideoCodec::Hevc, &hevc_irap);
+        assert!(hevc_info.has_param_sets);
+        assert!(hevc_info.has_idr);
+    }
 }

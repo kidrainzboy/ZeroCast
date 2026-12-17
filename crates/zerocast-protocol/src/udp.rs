@@ -218,16 +218,16 @@ impl Buffer for SliceTailBuffer<'_> {
     }
 }
 
-/// 256-packet sliding anti-replay window over monotonic `nonce_counter` values.
+/// 1024-packet sliding anti-replay window over monotonic `nonce_counter` values.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayWindow {
     initialized: bool,
     max_seq: u64,
-    bitmap: [u64; 4],
+    bitmap: [u64; 16],
 }
 
 impl ReplayWindow {
-    const WINDOW_SIZE: u64 = 256;
+    const WINDOW_SIZE: u64 = 1024;
 
     pub fn new() -> Self {
         Self::default()
@@ -247,12 +247,12 @@ impl ReplayWindow {
 
     fn shift_left(&mut self, shift: u64) {
         if shift >= Self::WINDOW_SIZE {
-            self.bitmap = [0; 4];
+            self.bitmap = [0; 16];
             return;
         }
         let word_shift = (shift / 64) as usize;
         let bit_shift = (shift % 64) as u32;
-        let mut next = [0u64; 4];
+        let mut next = [0u64; 16];
         for (i, slot) in next.iter_mut().enumerate().skip(word_shift) {
             let src = self.bitmap[i - word_shift];
             *slot |= src << bit_shift;
@@ -263,12 +263,13 @@ impl ReplayWindow {
         self.bitmap = next;
     }
 
-    /// Checks and records `seq`, returning `ReplayDetected` if duplicated or older than 256 packets.
+    /// Checks and records `seq`, returning `ReplayDetected` if duplicated or older than 1024 packets.
     pub fn check_and_accept(&mut self, seq: u64) -> Result<(), ProtocolError> {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
-            self.bitmap = [1, 0, 0, 0];
+            self.bitmap = [0; 16];
+            self.bitmap[0] = 1;
             return Ok(());
         }
 
@@ -440,9 +441,9 @@ mod tests {
         assert!(rw.check_and_accept(8).is_err());
         assert!(rw.check_and_accept(10).is_err());
 
-        assert!(rw.check_and_accept(300).is_ok());
-        assert!(rw.check_and_accept(44).is_err()); // 300 - 44 = 256 >= window
-        assert!(rw.check_and_accept(45).is_ok()); // 300 - 45 = 255 within window
-        assert!(rw.check_and_accept(45).is_err()); // duplicate rejected
+        assert!(rw.check_and_accept(1200).is_ok());
+        assert!(rw.check_and_accept(176).is_err()); // 1200 - 176 = 1024 >= window
+        assert!(rw.check_and_accept(177).is_ok()); // 1200 - 177 = 1023 within window
+        assert!(rw.check_and_accept(177).is_err()); // duplicate rejected
     }
 }

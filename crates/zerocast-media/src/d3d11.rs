@@ -32,6 +32,7 @@ use windows::Win32::{
     Media::MediaFoundation::{
         IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager, MFSTARTUP_NOSOCKET, MFStartup,
     },
+    System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
 };
 use windows_core::{Interface, PCWSTR};
 
@@ -39,8 +40,25 @@ use crate::MediaError;
 
 static MF_INIT: Once = Once::new();
 
+thread_local! {
+    static COM_MTA_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ensures COM is initialized in multithreaded apartment mode on the calling thread.
+pub fn ensure_com_mta() {
+    COM_MTA_INIT.with(|done| {
+        if !done.get() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            done.set(true);
+        }
+    });
+}
+
 /// Starts Windows Media Foundation once per process.
 pub fn ensure_mf_started() {
+    ensure_com_mta();
     MF_INIT.call_once(|| unsafe {
         if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
             warn!(?err, "MFStartup failed");
@@ -282,6 +300,17 @@ impl D3D11Context {
             })
         }
     }
+
+    /// Returns the packed 64-bit DXGI adapter LUID (`HighPart << 32 | LowPart`) if available.
+    pub fn adapter_luid_u64(&self) -> Option<u64> {
+        unsafe {
+            let dxgi_dev: windows::Win32::Graphics::Dxgi::IDXGIDevice = self.device.cast().ok()?;
+            let adapter = dxgi_dev.GetAdapter().ok()?;
+            let desc = adapter.GetDesc().ok()?;
+            let luid = desc.AdapterLuid;
+            Some(((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64))
+        }
+    }
 }
 
 /// GPU-side BGRA -> NV12 color converter using `ID3D11VideoProcessor`.
@@ -291,9 +320,11 @@ pub struct BgraToNv12Converter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     device: ID3D11Device,
+    context: ID3D11DeviceContext,
     width: u32,
     height: u32,
-    nv12_output: ID3D11Texture2D,
+    nv12_ring: [ID3D11Texture2D; 3],
+    ring_idx: usize,
 }
 
 unsafe impl Send for BgraToNv12Converter {}
@@ -350,7 +381,11 @@ impl BgraToNv12Converter {
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
 
-            let nv12_output = create_nv12_vp_output(&ctx.device, width, height)?;
+            let nv12_ring = [
+                create_nv12_vp_output(&ctx.device, width, height)?,
+                create_nv12_vp_output(&ctx.device, width, height)?,
+                create_nv12_vp_output(&ctx.device, width, height)?,
+            ];
 
             Ok(Self {
                 video_device,
@@ -358,9 +393,11 @@ impl BgraToNv12Converter {
                 enumerator,
                 processor,
                 device: ctx.device.clone(),
+                context: ctx.context.clone(),
                 width,
                 height,
-                nv12_output,
+                nv12_ring,
+                ring_idx: 0,
             })
         }
     }
@@ -405,10 +442,12 @@ impl BgraToNv12Converter {
                     },
                 },
             };
+            self.ring_idx = (self.ring_idx + 1) % self.nv12_ring.len();
+            let target_tex = &self.nv12_ring[self.ring_idx];
             let mut out_view = None;
             self.video_device
                 .CreateVideoProcessorOutputView(
-                    &self.nv12_output,
+                    target_tex,
                     &self.enumerator,
                     &out_desc,
                     Some(&mut out_view),
@@ -441,8 +480,9 @@ impl BgraToNv12Converter {
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
             res.map_err(|e| MediaError::Win32(format!("VideoProcessorBlt: {e}")))?;
+            self.context.Flush();
 
-            Ok(&self.nv12_output)
+            Ok(&self.nv12_ring[self.ring_idx])
         }
     }
 
