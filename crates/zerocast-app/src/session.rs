@@ -1,11 +1,12 @@
 use std::{
+    collections::HashMap,
     net::{SocketAddr, UdpSocket},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Child,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -32,12 +33,18 @@ use zerocast_sync::send_file_resumable;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// User event sent to `winit` when a new decoded GPU frame, state update, or egui repaint is ready.
+pub type SessionId = u64;
+
+/// User event sent to `winit` when the Hub or a specific Remote window needs updating/redraw.
 #[derive(Debug, Clone, Copy)]
 pub enum AppWakeup {
-    NewVideoFrame,
-    StateChanged,
-    Repaint,
+    HubStateChanged,
+    HubRepaint,
+    HubRepaintAt(Instant),
+    SessionFrame(SessionId),
+    SessionStateChanged(SessionId),
+    SessionRepaint(SessionId),
+    SessionRepaintAt(SessionId, Instant),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,12 +105,64 @@ pub struct ConnectRequest {
     pub auto_reconnect: bool,
 }
 
-enum SessionCmd {
-    Connect(ConnectRequest),
+enum RemoteSessionCmd {
+    Reconnect(ConnectRequest),
     Disconnect,
     SwitchMonitor(u32),
     Input(InputEventPayload),
     SendFile(PathBuf),
+}
+
+/// Handle to one live remote desktop session (each rendered in its own dedicated window).
+pub struct RemoteSessionHandle {
+    pub id: SessionId,
+    pub addr: SocketAddr,
+    pub _host_key: String,
+    pub display_name: RwLock<String>,
+    pub state: Arc<RwLock<ConnectionState>>,
+    pub metrics: Arc<RwLock<SessionMetrics>>,
+    pub latest_frame: Arc<Mutex<Option<GpuNv12Frame>>>,
+    pub transfers: Arc<RwLock<Vec<TransferStatus>>>,
+    cmd_tx: mpsc::UnboundedSender<RemoteSessionCmd>,
+}
+
+impl RemoteSessionHandle {
+    pub fn is_connected(&self) -> bool {
+        matches!(*self.state.read(), ConnectionState::Connected { .. })
+    }
+
+    pub fn disconnect(&self) {
+        let _ = self.cmd_tx.send(RemoteSessionCmd::Disconnect);
+    }
+
+    pub fn reconnect(&self, req: ConnectRequest) {
+        let _ = self.cmd_tx.send(RemoteSessionCmd::Reconnect(req));
+    }
+
+    pub fn switch_monitor(&self, monitor_index: u32) {
+        let _ = self
+            .cmd_tx
+            .send(RemoteSessionCmd::SwitchMonitor(monitor_index));
+    }
+
+    pub fn send_input(&self, event: InputEventPayload) {
+        let _ = self.cmd_tx.send(RemoteSessionCmd::Input(event));
+    }
+
+    pub fn send_file(&self, path: PathBuf) {
+        let _ = self.cmd_tx.send(RemoteSessionCmd::SendFile(path));
+    }
+}
+
+enum SupervisorCmd {
+    StartSession {
+        id: SessionId,
+        req: ConnectRequest,
+        handle: Arc<RemoteSessionHandle>,
+        cmd_rx: mpsc::UnboundedReceiver<RemoteSessionCmd>,
+    },
+    StopSession(SessionId),
+    StopAllSessions,
     RefreshIpc,
     SendIpc(IpcRequest),
     StartLocalHost {
@@ -114,14 +173,12 @@ enum SessionCmd {
     StopLocalHost,
 }
 
-/// Shared handle between the `winit`/`egui` UI thread and the background Tokio network/media runtime.
+/// Shared handle between the Hub/Remote windows and the background Tokio network/media runtime.
 pub struct SessionBridge {
-    cmd_tx: mpsc::UnboundedSender<SessionCmd>,
+    cmd_tx: mpsc::UnboundedSender<SupervisorCmd>,
+    next_session_id: AtomicU64,
+    pub sessions: Arc<RwLock<HashMap<SessionId, Arc<RemoteSessionHandle>>>>,
     pub discovered: Arc<RwLock<Vec<DiscoveredHost>>>,
-    pub state: Arc<RwLock<ConnectionState>>,
-    pub metrics: Arc<RwLock<SessionMetrics>>,
-    pub latest_frame: Arc<Mutex<Option<GpuNv12Frame>>>,
-    pub transfers: Arc<RwLock<Vec<TransferStatus>>>,
     pub daemon_info: Arc<RwLock<DaemonStatusInfo>>,
     pub sync_folders: Arc<RwLock<Vec<SyncFolderSummary>>>,
     pub stop_flag: Arc<AtomicBool>,
@@ -130,20 +187,13 @@ pub struct SessionBridge {
 impl SessionBridge {
     pub fn start(d3d11_ctx: D3D11Context, proxy: EventLoopProxy<AppWakeup>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let sessions = Arc::new(RwLock::new(HashMap::new()));
         let discovered = Arc::new(RwLock::new(Vec::new()));
-        let state = Arc::new(RwLock::new(ConnectionState::Disconnected));
-        let metrics = Arc::new(RwLock::new(SessionMetrics::default()));
-        let latest_frame = Arc::new(Mutex::new(None));
-        let transfers = Arc::new(RwLock::new(Vec::new()));
         let daemon_info = Arc::new(RwLock::new(DaemonStatusInfo::default()));
         let sync_folders = Arc::new(RwLock::new(Vec::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let disc_bg = discovered.clone();
-        let state_bg = state.clone();
-        let metrics_bg = metrics.clone();
-        let frame_bg = latest_frame.clone();
-        let tx_bg = transfers.clone();
         let status_bg = daemon_info.clone();
         let folders_bg = sync_folders.clone();
         let stop_bg = stop_flag.clone();
@@ -156,28 +206,16 @@ impl SessionBridge {
                     .build()
                     .expect("tokio runtime");
                 rt.block_on(run_session_supervisor(
-                    d3d11_ctx,
-                    proxy,
-                    cmd_rx,
-                    disc_bg,
-                    state_bg,
-                    metrics_bg,
-                    frame_bg,
-                    tx_bg,
-                    status_bg,
-                    folders_bg,
-                    stop_bg,
+                    d3d11_ctx, proxy, cmd_rx, disc_bg, status_bg, folders_bg, stop_bg,
                 ));
             })
             .expect("spawn session thread");
 
         let bridge = Self {
             cmd_tx,
+            next_session_id: AtomicU64::new(1),
+            sessions,
             discovered,
-            state,
-            metrics,
-            latest_frame,
-            transfers,
             daemon_info,
             sync_folders,
             stop_flag,
@@ -186,36 +224,75 @@ impl SessionBridge {
         bridge
     }
 
-    pub fn connect(&self, req: ConnectRequest) {
-        let _ = self.cmd_tx.send(SessionCmd::Connect(req));
+    pub fn open_session(
+        &self,
+        req: ConnectRequest,
+        display_name: String,
+    ) -> Arc<RemoteSessionHandle> {
+        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (sess_tx, sess_rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(RemoteSessionHandle {
+            id,
+            addr: req.addr,
+            _host_key: req.host_key.clone(),
+            display_name: RwLock::new(display_name),
+            state: Arc::new(RwLock::new(ConnectionState::Connecting)),
+            metrics: Arc::new(RwLock::new(SessionMetrics::default())),
+            latest_frame: Arc::new(Mutex::new(None)),
+            transfers: Arc::new(RwLock::new(Vec::new())),
+            cmd_tx: sess_tx,
+        });
+        self.sessions.write().insert(id, handle.clone());
+        let _ = self.cmd_tx.send(SupervisorCmd::StartSession {
+            id,
+            req,
+            handle: handle.clone(),
+            cmd_rx: sess_rx,
+        });
+        handle
     }
 
-    pub fn disconnect(&self) {
-        let _ = self.cmd_tx.send(SessionCmd::Disconnect);
+    pub fn close_session(&self, id: SessionId) {
+        if let Some(handle) = self.sessions.write().remove(&id) {
+            handle.disconnect();
+        }
+        let _ = self.cmd_tx.send(SupervisorCmd::StopSession(id));
     }
 
-    pub fn switch_monitor(&self, monitor_index: u32) {
-        let _ = self.cmd_tx.send(SessionCmd::SwitchMonitor(monitor_index));
+    pub fn close_all_sessions(&self) {
+        let ids: Vec<SessionId> = self.sessions.read().keys().copied().collect();
+        for id in ids {
+            if let Some(handle) = self.sessions.write().remove(&id) {
+                handle.disconnect();
+            }
+        }
+        let _ = self.cmd_tx.send(SupervisorCmd::StopAllSessions);
     }
 
-    pub fn send_input(&self, event: InputEventPayload) {
-        let _ = self.cmd_tx.send(SessionCmd::Input(event));
+    pub fn find_session_by_addr(&self, addr: SocketAddr) -> Option<Arc<RemoteSessionHandle>> {
+        self.sessions
+            .read()
+            .values()
+            .find(|s| s.addr == addr)
+            .cloned()
     }
 
-    pub fn send_file(&self, path: PathBuf) {
-        let _ = self.cmd_tx.send(SessionCmd::SendFile(path));
+    pub fn active_sessions(&self) -> Vec<Arc<RemoteSessionHandle>> {
+        let mut list: Vec<_> = self.sessions.read().values().cloned().collect();
+        list.sort_by_key(|s| s.id);
+        list
     }
 
     pub fn refresh_ipc(&self) {
-        let _ = self.cmd_tx.send(SessionCmd::RefreshIpc);
+        let _ = self.cmd_tx.send(SupervisorCmd::RefreshIpc);
     }
 
     pub fn send_ipc(&self, req: IpcRequest) {
-        let _ = self.cmd_tx.send(SessionCmd::SendIpc(req));
+        let _ = self.cmd_tx.send(SupervisorCmd::SendIpc(req));
     }
 
     pub fn start_local_host(&self, password: String, quic_port: u16, udp_port: u16) {
-        let _ = self.cmd_tx.send(SessionCmd::StartLocalHost {
+        let _ = self.cmd_tx.send(SupervisorCmd::StartLocalHost {
             password,
             quic_port,
             udp_port,
@@ -223,12 +300,50 @@ impl SessionBridge {
     }
 
     pub fn stop_local_host(&self) {
-        let _ = self.cmd_tx.send(SessionCmd::StopLocalHost);
+        let _ = self.cmd_tx.send(SupervisorCmd::StopLocalHost);
     }
 
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(SessionCmd::Disconnect);
+        self.close_all_sessions();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        Self {
+            cmd_tx,
+            next_session_id: AtomicU64::new(1),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            discovered: Arc::new(RwLock::new(Vec::new())),
+            daemon_info: Arc::new(RwLock::new(DaemonStatusInfo::default())),
+            sync_folders: Arc::new(RwLock::new(Vec::new())),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock_session_for_test(
+        &self,
+        addr: SocketAddr,
+        display_name: &str,
+        state: ConnectionState,
+    ) -> Arc<RemoteSessionHandle> {
+        let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(RemoteSessionHandle {
+            id,
+            addr,
+            _host_key: addr.to_string(),
+            display_name: RwLock::new(display_name.to_string()),
+            state: Arc::new(RwLock::new(state)),
+            metrics: Arc::new(RwLock::new(SessionMetrics::default())),
+            latest_frame: Arc::new(Mutex::new(None)),
+            transfers: Arc::new(RwLock::new(Vec::new())),
+            cmd_tx,
+        });
+        self.sessions.write().insert(id, handle.clone());
+        handle
     }
 }
 
@@ -271,7 +386,7 @@ pub fn obs_plugin_installed_path() -> PathBuf {
         .join("zerocast-obs")
         .join("bin")
         .join("64bit")
-        .join("zerocast_obs.dll")
+        .join("zerocast-obs.dll")
 }
 
 fn find_source_obs_dll() -> Option<PathBuf> {
@@ -279,7 +394,9 @@ fn find_source_obs_dll() -> Option<PathBuf> {
         && let Some(dir) = cur.parent()
     {
         for candidate in [
+            dir.join("obs-plugin").join("zerocast-obs.dll"),
             dir.join("obs-plugin").join("zerocast_obs.dll"),
+            dir.join("zerocast-obs.dll"),
             dir.join("zerocast_obs.dll"),
         ] {
             if candidate.exists() {
@@ -300,13 +417,26 @@ fn find_source_obs_dll() -> Option<PathBuf> {
 
 pub fn install_obs_plugin_from_app() -> Result<PathBuf, String> {
     let src = find_source_obs_dll()
-        .ok_or_else(|| "zerocast_obs.dll not found next to app or in target/".to_string())?;
+        .ok_or_else(|| "zerocast-obs.dll not found next to app or in target/".to_string())?;
     let dst = obs_plugin_installed_path();
     let Some(dst_dir) = dst.parent() else {
         return Err("invalid destination path".into());
     };
+    let plugin_root = dst_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .ok_or_else(|| "invalid plugin root path".to_string())?;
+    let locale_dir = plugin_root.join("data").join("locale");
+    let locale_file = locale_dir.join("en-US.ini");
+    let legacy_dll = dst_dir.join("zerocast_obs.dll");
+    let locale_content = "ZeroCast.SourceName=\"ZeroCast Screen\"\r\n";
 
-    if std::fs::create_dir_all(dst_dir).is_ok() && std::fs::copy(&src, &dst).is_ok() {
+    if std::fs::create_dir_all(dst_dir).is_ok()
+        && std::fs::create_dir_all(&locale_dir).is_ok()
+        && std::fs::copy(&src, &dst).is_ok()
+        && std::fs::write(&locale_file, locale_content).is_ok()
+    {
+        let _ = std::fs::remove_file(&legacy_dll);
         return Ok(dst);
     }
 
@@ -314,8 +444,15 @@ pub fn install_obs_plugin_from_app() -> Result<PathBuf, String> {
     let src_esc = src.display().to_string().replace('\'', "''");
     let dst_dir_esc = dst_dir.display().to_string().replace('\'', "''");
     let dst_esc = dst.display().to_string().replace('\'', "''");
+    let legacy_esc = legacy_dll.display().to_string().replace('\'', "''");
+    let locale_dir_esc = locale_dir.display().to_string().replace('\'', "''");
+    let locale_file_esc = locale_file.display().to_string().replace('\'', "''");
     let ps_script = format!(
-        "New-Item -ItemType Directory -Force -Path '{dst_dir_esc}' | Out-Null; Copy-Item -Force '{src_esc}' '{dst_esc}'"
+        "New-Item -ItemType Directory -Force -Path '{dst_dir_esc}' | Out-Null; \
+         New-Item -ItemType Directory -Force -Path '{locale_dir_esc}' | Out-Null; \
+         if (Test-Path '{legacy_esc}') {{ Remove-Item -Force '{legacy_esc}' -ErrorAction SilentlyContinue }}; \
+         Copy-Item -Force '{src_esc}' '{dst_esc}'; \
+         Set-Content -Path '{locale_file_esc}' -Value 'ZeroCast.SourceName=\"ZeroCast Screen\"' -Encoding UTF8"
     );
     let ps_launch = format!(
         "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command',\"{}\"",
@@ -381,19 +518,14 @@ async fn query_ipc_into(
     } else if !daemon_info.read().online {
         sync_folders.write().clear();
     }
-    let _ = proxy.send_event(AppWakeup::StateChanged);
+    let _ = proxy.send_event(AppWakeup::HubStateChanged);
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_session_supervisor(
     d3d11_ctx: D3D11Context,
     proxy: EventLoopProxy<AppWakeup>,
-    mut cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
+    mut cmd_rx: mpsc::UnboundedReceiver<SupervisorCmd>,
     discovered: Arc<RwLock<Vec<DiscoveredHost>>>,
-    state: Arc<RwLock<ConnectionState>>,
-    metrics: Arc<RwLock<SessionMetrics>>,
-    latest_frame: Arc<Mutex<Option<GpuNv12Frame>>>,
-    transfers: Arc<RwLock<Vec<TransferStatus>>>,
     daemon_info: Arc<RwLock<DaemonStatusInfo>>,
     sync_folders: Arc<RwLock<Vec<SyncFolderSummary>>>,
     stop_flag: Arc<AtomicBool>,
@@ -406,16 +538,13 @@ async fn run_session_supervisor(
         tokio::spawn(async move {
             while rx.changed().await.is_ok() {
                 *disc.write() = rx.borrow().clone();
-                let _ = p.send_event(AppWakeup::StateChanged);
+                let _ = p.send_event(AppWakeup::HubStateChanged);
             }
         });
     }
 
     let governor = Arc::new(BandwidthGovernor::default());
-    let mut active_abort: Option<tokio::task::JoinHandle<()>> = None;
-    let mut active_input_tx: Option<mpsc::UnboundedSender<InputEventPayload>> = None;
-    let mut active_ctrl_tx: Option<mpsc::UnboundedSender<ControlMessage>> = None;
-    let mut active_file_tx: Option<mpsc::UnboundedSender<PathBuf>> = None;
+    let mut active_tasks: HashMap<SessionId, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut owned_daemon_child: Option<Child> = None;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -423,104 +552,36 @@ async fn run_session_supervisor(
             break;
         };
         match cmd {
-            SessionCmd::Connect(req) => {
-                if let Some(h) = active_abort.take() {
-                    h.abort();
+            SupervisorCmd::StartSession {
+                id,
+                req,
+                handle,
+                cmd_rx: mut sess_rx,
+            } => {
+                if let Some(prev) = active_tasks.remove(&id) {
+                    prev.abort();
                 }
-                *latest_frame.lock() = None;
-                *state.write() = ConnectionState::Connecting;
-                let _ = proxy.send_event(AppWakeup::StateChanged);
-
-                let (in_tx, mut in_rx) = mpsc::unbounded_channel();
-                let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
-                let (file_tx, mut file_rx) = mpsc::unbounded_channel();
-                active_input_tx = Some(in_tx);
-                active_ctrl_tx = Some(ctrl_tx);
-                active_file_tx = Some(file_tx);
-
                 let ctx = d3d11_ctx.clone();
                 let proxy_c = proxy.clone();
-                let state_c = state.clone();
-                let metrics_c = metrics.clone();
-                let frame_c = latest_frame.clone();
-                let tx_c = transfers.clone();
                 let gov_c = governor.clone();
-
-                active_abort = Some(tokio::spawn(async move {
-                    let mut attempt = 0u32;
-                    let mut backoff_secs = 1u64;
-                    loop {
-                        match run_active_session(
-                            ctx.clone(),
-                            req.clone(),
-                            &mut in_rx,
-                            &mut ctrl_rx,
-                            &mut file_rx,
-                            proxy_c.clone(),
-                            state_c.clone(),
-                            metrics_c.clone(),
-                            frame_c.clone(),
-                            tx_c.clone(),
-                            gov_c.clone(),
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                *state_c.write() = ConnectionState::Disconnected;
-                                break;
-                            }
-                            Err(err) => {
-                                error!(?err, attempt, "session ended with error");
-                                if !req.auto_reconnect || is_fatal_auth_error(&err) {
-                                    *state_c.write() = ConnectionState::Error(err.to_string());
-                                    break;
-                                }
-                                attempt = attempt.saturating_add(1);
-                                *frame_c.lock() = None;
-                                *state_c.write() = ConnectionState::Reconnecting {
-                                    host_name: req.host_key.clone(),
-                                    attempt,
-                                    last_error: err.to_string(),
-                                };
-                                let _ = proxy_c.send_event(AppWakeup::StateChanged);
-
-                                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                                backoff_secs = (backoff_secs * 2).min(10);
-                            }
-                        }
-                    }
-                    let _ = proxy_c.send_event(AppWakeup::StateChanged);
-                }));
+                let task = tokio::spawn(async move {
+                    run_session_worker(ctx, id, req, handle, &mut sess_rx, proxy_c, gov_c).await;
+                });
+                active_tasks.insert(id, task);
             }
-            SessionCmd::Disconnect => {
-                if let Some(tx) = active_ctrl_tx.take() {
-                    let _ = tx.send(ControlMessage::StopStream);
+            SupervisorCmd::StopSession(id) => {
+                if let Some(task) = active_tasks.remove(&id) {
+                    task.abort();
                 }
-                if let Some(h) = active_abort.take() {
-                    h.abort();
-                }
-                active_input_tx = None;
-                active_file_tx = None;
-                *latest_frame.lock() = None;
-                *state.write() = ConnectionState::Disconnected;
-                let _ = proxy.send_event(AppWakeup::StateChanged);
+                let _ = proxy.send_event(AppWakeup::HubStateChanged);
             }
-            SessionCmd::SwitchMonitor(monitor_index) => {
-                if let Some(tx) = &active_ctrl_tx {
-                    let _ = tx.send(ControlMessage::SwitchMonitor { monitor_index });
+            SupervisorCmd::StopAllSessions => {
+                for (_, task) in active_tasks.drain() {
+                    task.abort();
                 }
+                let _ = proxy.send_event(AppWakeup::HubStateChanged);
             }
-            SessionCmd::Input(evt) => {
-                if let Some(tx) = &active_input_tx {
-                    let _ = tx.send(evt);
-                }
-            }
-            SessionCmd::SendFile(path) => {
-                if let Some(tx) = &active_file_tx {
-                    let _ = tx.send(path);
-                }
-            }
-            SessionCmd::RefreshIpc => {
+            SupervisorCmd::RefreshIpc => {
                 let d_w = daemon_info.clone();
                 let fl_w = sync_folders.clone();
                 let p = proxy.clone();
@@ -528,7 +589,7 @@ async fn run_session_supervisor(
                     query_ipc_into(&d_w, &fl_w, &p).await;
                 });
             }
-            SessionCmd::SendIpc(req) => {
+            SupervisorCmd::SendIpc(req) => {
                 let d_w = daemon_info.clone();
                 let fl_w = sync_folders.clone();
                 let p = proxy.clone();
@@ -539,15 +600,15 @@ async fn run_session_supervisor(
                     query_ipc_into(&d_w, &fl_w, &p).await;
                 });
             }
-            SessionCmd::StartLocalHost {
+            SupervisorCmd::StartLocalHost {
                 password,
                 quic_port,
                 udp_port,
             } => {
-                if let Some(mut child) = owned_daemon_child.take() {
-                    if child.try_wait().ok().flatten().is_none() {
-                        owned_daemon_child = Some(child);
-                    }
+                if let Some(mut child) = owned_daemon_child.take()
+                    && child.try_wait().ok().flatten().is_none()
+                {
+                    owned_daemon_child = Some(child);
                 }
                 if owned_daemon_child.is_none() {
                     if let Some(exe) = find_sibling_daemon_exe() {
@@ -583,7 +644,7 @@ async fn run_session_supervisor(
                     query_ipc_into(&d_w, &fl_w, &p).await;
                 });
             }
-            SessionCmd::StopLocalHost => {
+            SupervisorCmd::StopLocalHost => {
                 let mut child_opt = owned_daemon_child.take();
                 let d_w = daemon_info.clone();
                 let fl_w = sync_folders.clone();
@@ -602,6 +663,9 @@ async fn run_session_supervisor(
         }
     }
 
+    for (_, task) in active_tasks.drain() {
+        task.abort();
+    }
     if let Some(mut child) = owned_daemon_child.take() {
         let _ = child.kill();
     }
@@ -610,48 +674,178 @@ async fn run_session_supervisor(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn run_session_worker(
+    d3d11_ctx: D3D11Context,
+    session_id: SessionId,
+    mut req: ConnectRequest,
+    handle: Arc<RemoteSessionHandle>,
+    sess_rx: &mut mpsc::UnboundedReceiver<RemoteSessionCmd>,
+    proxy: EventLoopProxy<AppWakeup>,
+    governor: Arc<BandwidthGovernor>,
+) {
+    loop {
+        *handle.latest_frame.lock() = None;
+        *handle.state.write() = ConnectionState::Connecting;
+        let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+        let _ = proxy.send_event(AppWakeup::HubStateChanged);
+
+        let mut attempt = 0u32;
+        let mut backoff_secs = 1u64;
+        let mut next_req: Option<ConnectRequest> = None;
+
+        loop {
+            match run_active_session(
+                d3d11_ctx.clone(),
+                session_id,
+                req.clone(),
+                &handle,
+                sess_rx,
+                proxy.clone(),
+                governor.clone(),
+            )
+            .await
+            {
+                Ok(SessionOutcome::Disconnected) => {
+                    *handle.latest_frame.lock() = None;
+                    *handle.state.write() = ConnectionState::Disconnected;
+                    let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+                    let _ = proxy.send_event(AppWakeup::HubStateChanged);
+                    return;
+                }
+                Ok(SessionOutcome::Reconnect(new_req)) => {
+                    next_req = Some(new_req);
+                    break;
+                }
+                Err(err) => {
+                    error!(?err, attempt, session_id, "session ended with error");
+                    if !req.auto_reconnect || is_fatal_auth_error(&err) {
+                        *handle.latest_frame.lock() = None;
+                        *handle.state.write() = ConnectionState::Error(err.to_string());
+                        let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+                        let _ = proxy.send_event(AppWakeup::HubStateChanged);
+                        break;
+                    }
+                    attempt = attempt.saturating_add(1);
+                    *handle.latest_frame.lock() = None;
+                    *handle.state.write() = ConnectionState::Reconnecting {
+                        host_name: handle.display_name.read().clone(),
+                        attempt,
+                        last_error: err.to_string(),
+                    };
+                    let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+                    let _ = proxy.send_event(AppWakeup::HubStateChanged);
+
+                    let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+                    tokio::pin!(sleep);
+                    let mut reconnect_now = None;
+                    let mut cancelled = false;
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            cmd = sess_rx.recv() => match cmd {
+                                Some(RemoteSessionCmd::Disconnect) | None => {
+                                    cancelled = true;
+                                    break;
+                                }
+                                Some(RemoteSessionCmd::Reconnect(r)) => {
+                                    reconnect_now = Some(r);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if cancelled {
+                        *handle.state.write() = ConnectionState::Disconnected;
+                        let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+                        let _ = proxy.send_event(AppWakeup::HubStateChanged);
+                        return;
+                    }
+                    if let Some(r) = reconnect_now {
+                        next_req = Some(r);
+                        break;
+                    }
+                    backoff_secs = (backoff_secs * 2).min(10);
+                }
+            }
+        }
+
+        if let Some(r) = next_req {
+            req = r;
+            continue;
+        }
+
+        // Wait in Error state for user to click Retry or close window.
+        while let Some(cmd) = sess_rx.recv().await {
+            match cmd {
+                RemoteSessionCmd::Reconnect(r) => {
+                    req = r;
+                    break;
+                }
+                RemoteSessionCmd::Disconnect => return,
+                _ => {}
+            }
+        }
+        if sess_rx.is_closed() {
+            return;
+        }
+    }
+}
+
+enum SessionOutcome {
+    Disconnected,
+    Reconnect(ConnectRequest),
+}
+
 async fn run_active_session(
     d3d11_ctx: D3D11Context,
+    session_id: SessionId,
     req: ConnectRequest,
-    input_rx: &mut mpsc::UnboundedReceiver<InputEventPayload>,
-    ctrl_rx: &mut mpsc::UnboundedReceiver<ControlMessage>,
-    file_rx: &mut mpsc::UnboundedReceiver<PathBuf>,
+    handle: &Arc<RemoteSessionHandle>,
+    sess_rx: &mut mpsc::UnboundedReceiver<RemoteSessionCmd>,
     proxy: EventLoopProxy<AppWakeup>,
-    state: Arc<RwLock<ConnectionState>>,
-    metrics: Arc<RwLock<SessionMetrics>>,
-    latest_frame: Arc<Mutex<Option<GpuNv12Frame>>>,
-    transfers: Arc<RwLock<Vec<TransferStatus>>>,
     governor: Arc<BandwidthGovernor>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SessionOutcome> {
     let config_dir = HostIdentity::default_config_dir()?;
     let store = TofuStore::open(config_dir.join("known_hosts.json"))?;
 
-    let mut client = QuicClient::connect_and_authenticate(
-        req.addr,
-        &req.host_key,
-        &req.password,
-        ClientRole::Control,
-        "ZeroCast-Client",
-        store,
-        true,
-    )
-    .await?;
+    let mut client = tokio::select! {
+        res = QuicClient::connect_and_authenticate(
+            req.addr,
+            &req.host_key,
+            &req.password,
+            ClientRole::Control,
+            "ZeroCast-Client",
+            store,
+            true,
+        ) => res?,
+        cmd = sess_rx.recv() => match cmd {
+            Some(RemoteSessionCmd::Disconnect) | None => return Ok(SessionOutcome::Disconnected),
+            Some(RemoteSessionCmd::Reconnect(r)) => return Ok(SessionOutcome::Reconnect(r)),
+            _ => anyhow::bail!("connection interrupted"),
+        }
+    };
 
     let host_name = client.session.peer_name.clone();
+    *handle.display_name.write() = host_name.clone();
     let token = client.session.session_token;
     let udp_remote = SocketAddr::new(req.addr.ip(), client.session.host_udp_port);
 
     {
-        let mut m = metrics.write();
+        let mut m = handle.metrics.write();
         m.monitors = client.session.monitors.clone();
         m.active_monitor = req.config.monitor_index;
         m.codec = Some(req.config.codec);
+        m.width = 0;
+        m.height = 0;
+        m.fps = 0.0;
+        m.decode_ms = 0.0;
     }
-    *state.write() = ConnectionState::Connected {
+    *handle.state.write() = ConnectionState::Connected {
         host_name: host_name.clone(),
     };
-    let _ = proxy.send_event(AppWakeup::StateChanged);
+    let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+    let _ = proxy.send_event(AppWakeup::HubStateChanged);
 
     let bind_addr: SocketAddr = if req.addr.is_ipv6() {
         "[::]:0".parse()?
@@ -674,20 +868,22 @@ async fn run_active_session(
     .await?;
 
     governor.add_active_stream();
-    info!(%host_name, %udp_remote, "connected and streaming");
+    info!(session_id, %host_name, %udp_remote, "connected and streaming");
 
     let (vid_tx, mut vid_rx) = mpsc::unbounded_channel::<EncodedVideoFrame>();
-    let frame_slot = latest_frame.clone();
-    let metrics_dec = metrics.clone();
+    let frame_slot = handle.latest_frame.clone();
+    let metrics_dec = handle.metrics.clone();
     let proxy_dec = proxy.clone();
+    let received_video_frame = Arc::new(AtomicBool::new(false));
+    let received_dec = received_video_frame.clone();
     let codec = req.config.codec;
     std::thread::Builder::new()
-        .name("zerocast-client-decode".into())
+        .name(format!("zerocast-dec-{session_id}"))
         .spawn(move || {
             let mut decoder = match MfVideoDecoder::new(&d3d11_ctx, codec) {
                 Ok(d) => d,
                 Err(err) => {
-                    error!(?err, "failed to initialize MfVideoDecoder");
+                    error!(?err, session_id, "failed to initialize MfVideoDecoder");
                     return;
                 }
             };
@@ -703,8 +899,9 @@ async fn run_active_session(
                             fps_frames += 1;
                             let w = gpu_frame.width;
                             let h = gpu_frame.height;
+                            received_dec.store(true, Ordering::Release);
                             *frame_slot.lock() = Some(gpu_frame);
-                            let _ = proxy_dec.send_event(AppWakeup::NewVideoFrame);
+                            let _ = proxy_dec.send_event(AppWakeup::SessionFrame(session_id));
 
                             let mut m = metrics_dec.write();
                             m.decode_ms = decode_ms;
@@ -719,7 +916,7 @@ async fn run_active_session(
                         }
                     }
                     Err(err) => {
-                        warn!(?err, "MF decode_to_gpu error");
+                        warn!(?err, session_id, "MF decode_to_gpu error");
                     }
                 }
             }
@@ -740,61 +937,75 @@ async fn run_active_session(
     let mut clip_seq = 1u64;
     let mut tx_seq = 0u64;
     let mut session_err: Option<anyhow::Error> = None;
+    let mut outcome = SessionOutcome::Disconnected;
 
     loop {
         tokio::select! {
-            Some(input_evt) = input_rx.recv() => {
-                if let Ok(bytes) = encode_input_event(&input_evt) {
-                    let _ = udp.send_packet(token, UdpPacketType::InputEvent, 0, 0, &bytes).await;
-                }
-            }
-            Some(file_path) = file_rx.recv() => {
-                tx_seq += 1;
-                let tid = format!("drop-{tx_seq}");
-                let file_name = file_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file")
-                    .to_string();
-                let total_bytes = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-                transfers.write().push(TransferStatus {
-                    transfer_id: tid.clone(),
-                    file_name,
-                    transferred_bytes: 0,
-                    total_bytes,
-                    done: false,
-                    error: None,
-                });
-                let qconn = client.connection.clone();
-                let gov_t = governor.clone();
-                let tx_list = transfers.clone();
-                let p_tx = proxy.clone();
-                tokio::spawn(async move {
-                    let res = send_file_resumable(&qconn, &file_path, &tid, &gov_t, |prog| {
-                        let mut list = tx_list.write();
-                        if let Some(entry) = list.iter_mut().find(|e| e.transfer_id == tid) {
-                            entry.transferred_bytes = prog.transferred_bytes;
-                            entry.total_bytes = prog.total_bytes;
-                        }
-                        let _ = p_tx.send_event(AppWakeup::StateChanged);
-                    }).await;
-                    let mut list = tx_list.write();
-                    if let Some(entry) = list.iter_mut().find(|e| e.transfer_id == tid) {
-                        entry.done = true;
-                        if let Err(err) = res {
-                            entry.error = Some(err.to_string());
+            cmd = sess_rx.recv() => {
+                match cmd {
+                    Some(RemoteSessionCmd::Disconnect) | None => {
+                        let _ = send_control_frame(&mut client.control_send, &ControlMessage::StopStream).await;
+                        outcome = SessionOutcome::Disconnected;
+                        break;
+                    }
+                    Some(RemoteSessionCmd::Reconnect(new_req)) => {
+                        let _ = send_control_frame(&mut client.control_send, &ControlMessage::StopStream).await;
+                        outcome = SessionOutcome::Reconnect(new_req);
+                        break;
+                    }
+                    Some(RemoteSessionCmd::SwitchMonitor(monitor_index)) => {
+                        received_video_frame.store(false, Ordering::Release);
+                        handle.metrics.write().active_monitor = monitor_index;
+                        send_control_frame(
+                            &mut client.control_send,
+                            &ControlMessage::SwitchMonitor { monitor_index },
+                        ).await?;
+                    }
+                    Some(RemoteSessionCmd::Input(input_evt)) => {
+                        if let Ok(bytes) = encode_input_event(&input_evt) {
+                            let _ = udp.send_packet(token, UdpPacketType::InputEvent, 0, 0, &bytes).await;
                         }
                     }
-                    let _ = p_tx.send_event(AppWakeup::StateChanged);
-                });
-            }
-            Some(ctrl_msg) = ctrl_rx.recv() => {
-                if let ControlMessage::SwitchMonitor { monitor_index } = &ctrl_msg {
-                    metrics.write().active_monitor = *monitor_index;
-                }
-                send_control_frame(&mut client.control_send, &ctrl_msg).await?;
-                if matches!(ctrl_msg, ControlMessage::StopStream) {
-                    break;
+                    Some(RemoteSessionCmd::SendFile(file_path)) => {
+                        tx_seq += 1;
+                        let tid = format!("drop-{session_id}-{tx_seq}");
+                        let file_name = file_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        let total_bytes = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+                        handle.transfers.write().push(TransferStatus {
+                            transfer_id: tid.clone(),
+                            file_name,
+                            transferred_bytes: 0,
+                            total_bytes,
+                            done: false,
+                            error: None,
+                        });
+                        let qconn = client.connection.clone();
+                        let gov_t = governor.clone();
+                        let tx_list = handle.transfers.clone();
+                        let p_tx = proxy.clone();
+                        tokio::spawn(async move {
+                            let res = send_file_resumable(&qconn, &file_path, &tid, &gov_t, |prog| {
+                                let mut list = tx_list.write();
+                                if let Some(entry) = list.iter_mut().find(|e| e.transfer_id == tid) {
+                                    entry.transferred_bytes = prog.transferred_bytes;
+                                    entry.total_bytes = prog.total_bytes;
+                                }
+                                let _ = p_tx.send_event(AppWakeup::SessionStateChanged(session_id));
+                            }).await;
+                            let mut list = tx_list.write();
+                            if let Some(entry) = list.iter_mut().find(|e| e.transfer_id == tid) {
+                                entry.done = true;
+                                if let Err(err) = res {
+                                    entry.error = Some(err.to_string());
+                                }
+                            }
+                            let _ = p_tx.send_event(AppWakeup::SessionStateChanged(session_id));
+                        });
+                    }
                 }
             }
             ctrl_in = recv_control_frame(&mut client.control_recv) => {
@@ -804,7 +1015,7 @@ async fn run_active_session(
                     }
                     Ok(_) => {}
                     Err(err) => {
-                        warn!(?err, "QUIC control channel closed");
+                        warn!(?err, session_id, "QUIC control channel closed");
                         session_err = Some(anyhow::anyhow!("QUIC control channel closed: {err}"));
                         break;
                     }
@@ -850,7 +1061,7 @@ async fn run_active_session(
                         if let Ok(FeedbackPayload::Pong { echoed_sent_us, .. }) = postcard::from_bytes(&payload) {
                             let now_us = epoch.elapsed().as_micros() as u64;
                             if now_us >= echoed_sent_us {
-                                metrics.write().rtt_ms = (now_us - echoed_sent_us) as f32 / 1000.0;
+                                handle.metrics.write().rtt_ms = (now_us - echoed_sent_us) as f32 / 1000.0;
                             }
                         }
                     }
@@ -860,6 +1071,11 @@ async fn run_active_session(
             _ = ping_tick.tick() => {
                 let sent_us = epoch.elapsed().as_micros() as u64;
                 let _ = udp.send_feedback(token, &FeedbackPayload::Ping { sent_us }).await;
+                if !received_video_frame.load(Ordering::Acquire) {
+                    let _ = udp.send_feedback(token, &FeedbackPayload::ClientHelloHolePunch).await;
+                    let _ = udp.send_feedback(token, &FeedbackPayload::RequestIdr { last_good_frame: 0 }).await;
+                    let _ = send_control_frame(&mut client.control_send, &ControlMessage::RequestIdr { last_good_frame: 0 }).await;
+                }
             }
             _ = clip_tick.tick() => {
                 if let Ok(Some(text)) = clipboard.poll_local_change() {
@@ -875,5 +1091,5 @@ async fn run_active_session(
     if let Some(err) = session_err {
         return Err(err);
     }
-    Ok(())
+    Ok(outcome)
 }

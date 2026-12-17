@@ -33,6 +33,7 @@ pub struct DxgiCapturer {
     width: u32,
     height: u32,
     staging_gpu: ID3D11Texture2D,
+    has_frame: bool,
     epoch: Instant,
 }
 
@@ -82,6 +83,7 @@ impl DxgiCapturer {
                 width,
                 height,
                 staging_gpu,
+                has_frame: false,
                 epoch: Instant::now(),
             })
         }
@@ -93,6 +95,20 @@ impl DxgiCapturer {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Returns the most recently captured GPU texture when the desktop is static.
+    pub fn last_frame(&self) -> Option<(ID3D11Texture2D, u32, u32, u64)> {
+        if self.has_frame {
+            Some((
+                self.staging_gpu.clone(),
+                self.width,
+                self.height,
+                self.epoch.elapsed().as_micros() as u64,
+            ))
+        } else {
+            None
+        }
     }
 
     /// Returns `true` if the monitor's current desktop dimensions differ from this capturer's mode.
@@ -133,9 +149,11 @@ impl DxgiCapturer {
                 let res = resource
                     .ok_or_else(|| MediaError::Win32("AcquireNextFrame returned null resource".into()))?;
                 let src_tex: ID3D11Texture2D = res.cast()?;
-                let updated = frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
+                let updated =
+                    !self.has_frame || frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
                 if updated {
                     self.ctx.context.CopyResource(&self.staging_gpu, &src_tex);
+                    self.has_frame = true;
                 }
                 Ok(updated)
             })();

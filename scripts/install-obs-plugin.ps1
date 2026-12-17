@@ -8,12 +8,22 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 Push-Location $RepoRoot
 try {
-    if ($Release) {
-        cargo build -p zerocast-obs --release
-        $DllPath = Join-Path $RepoRoot "target\release\zerocast_obs.dll"
+    $SiblingObsDll = Join-Path $RepoRoot "obs-plugin\zerocast-obs.dll"
+    $SiblingLocale = Join-Path $RepoRoot "obs-plugin\data\locale\en-US.ini"
+    $RepoLocale = Join-Path $RepoRoot "crates\zerocast-obs\data\locale\en-US.ini"
+
+    if (Test-Path $SiblingObsDll) {
+        $DllPath = $SiblingObsDll
+        $LocalePath = $SiblingLocale
     } else {
-        cargo build -p zerocast-obs
-        $DllPath = Join-Path $RepoRoot "target\debug\zerocast_obs.dll"
+        if ($Release) {
+            cargo build -p zerocast-obs --release
+            $DllPath = Join-Path $RepoRoot "target\release\zerocast_obs.dll"
+        } else {
+            cargo build -p zerocast-obs
+            $DllPath = Join-Path $RepoRoot "target\debug\zerocast_obs.dll"
+        }
+        $LocalePath = $RepoLocale
     }
 
     if (-not (Test-Path $DllPath)) {
@@ -21,10 +31,21 @@ try {
     }
 
     $DestDir = Join-Path $ObsPluginsDir "zerocast-obs\bin\64bit"
+    $LocaleDestDir = Join-Path $ObsPluginsDir "zerocast-obs\data\locale"
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
-    Copy-Item -Force $DllPath (Join-Path $DestDir "zerocast_obs.dll")
+    New-Item -ItemType Directory -Force -Path $LocaleDestDir | Out-Null
 
-    Write-Host "Installed zerocast_obs.dll to $DestDir" -ForegroundColor Green
+    $LegacyDll = Join-Path $DestDir "zerocast_obs.dll"
+    if (Test-Path $LegacyDll) {
+        Remove-Item -Force $LegacyDll -ErrorAction SilentlyContinue
+    }
+
+    Copy-Item -Force $DllPath (Join-Path $DestDir "zerocast-obs.dll")
+    if (Test-Path $LocalePath) {
+        Copy-Item -Force $LocalePath (Join-Path $LocaleDestDir "en-US.ini")
+    }
+
+    Write-Host "Installed zerocast-obs.dll + locale data to $ObsPluginsDir\zerocast-obs" -ForegroundColor Green
     Write-Host "Restart OBS Studio and add the 'ZeroCast Screen' source." -ForegroundColor Cyan
 } finally {
     Pop-Location

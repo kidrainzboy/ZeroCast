@@ -17,6 +17,7 @@ pub struct SystemTrayState {
     quit_item: MenuItem,
     show_id: MenuId,
     quit_id: MenuId,
+    host_online: bool,
 }
 
 impl SystemTrayState {
@@ -30,7 +31,7 @@ impl SystemTrayState {
         menu.append(&show_item)?;
         menu.append(&quit_item)?;
 
-        let icon = build_rgba_icon()?;
+        let icon = Icon::from_rgba(crate::brand::render_app_icon_rgba(32, false), 32, 32)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip(s.tray_tooltip)
@@ -43,7 +44,18 @@ impl SystemTrayState {
             quit_item,
             show_id,
             quit_id,
+            host_online: false,
         })
+    }
+
+    pub fn set_host_online(&mut self, online: bool) {
+        if self.host_online == online {
+            return;
+        }
+        self.host_online = online;
+        if let Ok(icon) = Icon::from_rgba(crate::brand::render_app_icon_rgba(32, online), 32, 32) {
+            let _ = self.tray.set_icon(Some(icon));
+        }
     }
 
     pub fn set_language(&self, lang: Language) {
@@ -64,31 +76,4 @@ impl SystemTrayState {
         }
         None
     }
-}
-
-fn build_rgba_icon() -> anyhow::Result<Icon> {
-    let w = 32u32;
-    let h = 32u32;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let idx = ((y * w + x) * 4) as usize;
-            let border = x < 2 || x >= w - 2 || y < 2 || y >= h - 2;
-            let top_bar = (8..=10).contains(&y) && (8..=23).contains(&x);
-            let bot_bar = (21..=23).contains(&y) && (8..=23).contains(&x);
-            let diag = (10..=21).contains(&y) && (22 - (y - 9) * 14 / 12).abs_diff(x) <= 1;
-            let (r, g, b, a) = if border {
-                (56, 189, 248, 255)
-            } else if top_bar || bot_bar || diag {
-                (56, 189, 248, 255)
-            } else {
-                (14, 21, 36, 255)
-            };
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
-        }
-    }
-    Ok(Icon::from_rgba(rgba, w, h)?)
 }

@@ -65,6 +65,13 @@ pub unsafe extern "C" fn obs_module_load() -> bool {
     let info: ObsSourceInfo = build_source_info();
     unsafe {
         (api.obs_register_source_s)(&info, std::mem::size_of::<ObsSourceInfo>());
+        if let Some(blog) = api.blog {
+            blog(
+                200, // LOG_INFO in libobs
+                c"[zerocast-obs] Loaded ZeroCast OBS Source (%s)".as_ptr(),
+                c"zerocast_source".as_ptr(),
+            );
+        }
     }
     true
 }

@@ -51,8 +51,8 @@ Giao diện mặc định **Tiếng Việt** (có thể chuyển **Tiếng Anh**
 
 ### Cách 1: Dùng bộ cài `.exe` hoặc bản Portable ZIP
 1. Tải hoặc build thư mục `dist/`:
-   - **Bộ cài đặt**: `ZeroCast-Setup-0.1.0-x64.exe` (tự tạo shortcut, tuỳ chọn cài sẵn plugin OBS `zerocast_obs.dll` và mở cổng Windows Firewall).
-   - **Bản Portable**: giải nén `ZeroCast-0.1.0-win64-portable.zip` và chạy `zerocast.exe`.
+   - **Bộ cài đặt**: `ZeroCast-Setup-0.2.0-x64.exe` (tự tạo shortcut, tuỳ chọn cài sẵn plugin OBS `zerocast_obs.dll` và mở cổng Windows Firewall).
+   - **Bản Portable**: giải nén `ZeroCast-0.2.0-win64-portable.zip` và chạy `zerocast.exe`.
 
 ### Cách 2: Tự biên dịch từ mã nguồn
 Yêu cầu: **Rust 1.95+ (`x86_64-pc-windows-msvc`)**, Windows 10/11 SDK, và (nếu đóng gói `.exe`) **Inno Setup 6**.

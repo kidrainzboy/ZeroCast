@@ -104,6 +104,15 @@ pub struct D3D11ViewportRenderer {
 impl D3D11ViewportRenderer {
     pub fn new(hwnd: isize, width: u32, height: u32) -> Result<Self> {
         let ctx = D3D11Context::default_hardware().context("init D3D11Context")?;
+        Self::new_with_context(ctx, hwnd, width, height)
+    }
+
+    pub fn new_with_context(
+        ctx: D3D11Context,
+        hwnd: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let width = width.max(1);
         let height = height.max(1);
 
@@ -365,6 +374,7 @@ impl D3D11ViewportRenderer {
     pub fn render_frame<F>(
         &mut self,
         nv12_frame: Option<(&ID3D11Texture2D, u32, u32)>,
+        top_inset_px: f32,
         vsync: bool,
         draw_egui: F,
     ) -> Result<()>
@@ -372,8 +382,8 @@ impl D3D11ViewportRenderer {
         F: FnOnce(&windows::Win32::Graphics::Direct3D11::ID3D11Device, &ID3D11DeviceContext, (u32, u32)) -> Result<()>,
     {
         unsafe {
-            if !self.waitable_object.is_invalid() {
-                let _ = WaitForSingleObjectEx(self.waitable_object, 16, false) == WAIT_OBJECT_0;
+            if vsync && !self.waitable_object.is_invalid() {
+                let _ = WaitForSingleObjectEx(self.waitable_object, 4, false) == WAIT_OBJECT_0;
             }
 
             let Some(rtv) = self.rtv.clone() else {
@@ -398,23 +408,28 @@ impl D3D11ViewportRenderer {
             if let Some((tex, vid_w, vid_h)) = nv12_frame {
                 self.ensure_nv12_srvs(tex)?;
 
-                // Aspect-preserving fit inside client viewport.
-                let win_aspect = self.width as f32 / self.height.max(1) as f32;
+                // Aspect-preserving fit inside client viewport below optional docked HUD inset.
+                let win_w = self.width as f32;
+                let win_h = self.height.max(1) as f32;
+                let top_inset = top_inset_px.clamp(0.0, (win_h - 1.0).max(0.0));
+                let avail_h = (win_h - top_inset).max(1.0);
+                let area_aspect = win_w / avail_h;
                 let vid_aspect = vid_w as f32 / vid_h.max(1) as f32;
-                let (sx, sy) = if win_aspect > vid_aspect {
-                    (vid_aspect / win_aspect, 1.0)
+                let (rect_w, rect_h) = if area_aspect > vid_aspect {
+                    (avail_h * vid_aspect, avail_h)
                 } else {
-                    (1.0, win_aspect / vid_aspect)
+                    (win_w, win_w / vid_aspect)
                 };
+                let rect_x = (win_w - rect_w) * 0.5;
+                let rect_y = top_inset + (avail_h - rect_h) * 0.5;
+                self.video_rect_px = [rect_x, rect_y, rect_w, rect_h];
 
-                let rect_w = self.width as f32 * sx;
-                let rect_h = self.height as f32 * sy;
-                self.video_rect_px = [
-                    (self.width as f32 - rect_w) * 0.5,
-                    (self.height as f32 - rect_h) * 0.5,
-                    rect_w,
-                    rect_h,
-                ];
+                let sx = rect_w / win_w;
+                let sy = rect_h / win_h;
+                let cx = rect_x + rect_w * 0.5;
+                let cy = rect_y + rect_h * 0.5;
+                let ox = (cx / win_w) * 2.0 - 1.0;
+                let oy = 1.0 - (cy / win_h) * 2.0;
 
                 let mut mapped = std::mem::zeroed();
                 if self
@@ -429,7 +444,7 @@ impl D3D11ViewportRenderer {
                     )
                     .is_ok()
                 {
-                    let vals = [sx, sy, 0.0f32, 0.0f32];
+                    let vals = [sx, sy, ox, oy];
                     std::ptr::copy_nonoverlapping(vals.as_ptr(), mapped.pData.cast::<f32>(), 4);
                     self.ctx.context.Unmap(&self.cb_rect, 0);
                 }

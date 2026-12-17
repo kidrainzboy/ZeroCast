@@ -215,6 +215,7 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
         gs_effect_get_param_by_name: None,
         gs_effect_set_texture: None,
         gs_draw_sprite: None,
+        blog: None,
     });
 
     assert!(unsafe { obs_module_load() });

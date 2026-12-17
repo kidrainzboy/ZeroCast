@@ -1,0 +1,27 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="zc_dark_bg" x1="8" y1="6" x2="120" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A101D" />
+      <stop offset="100%" stop-color="#12213D" />
+    </linearGradient>
+    <radialGradient id="zc_dark_glow" cx="76%" cy="22%" r="60%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="zc_dark_sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.12" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="zc_dark_diag" x1="94" y1="28" x2="34" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#zc_dark_bg)" />
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#zc_dark_glow)" />
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#zc_dark_sheen)" />
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#38BDF8" stroke-opacity="0.32" stroke-width="1.5" />
+  <path d="M 24 86 V 42 A 16 16 0 0 1 40 26 H 85 L 71 40 H 42 A 4 4 0 0 0 38 44 V 73 Z" fill="#38BDF8" />
+  <path d="M 104 42 V 86 A 16 16 0 0 1 88 102 H 43 L 57 88 H 86 A 4 4 0 0 0 90 84 V 55 Z" fill="#38BDF8" />
+  <path d="M 91 26 Q 101 27 102 37 L 37 102 Q 27 101 26 91 Z" fill="url(#zc_dark_diag)" />
+</svg>

@@ -494,7 +494,8 @@ pub(crate) async fn run_host_with_cancel(
                                     };
                                     let _ = udp_rx.send_feedback(header.session_token, &pong).await;
                                 }
-                                FeedbackPayload::RequestIdr { .. } => {
+                                FeedbackPayload::ClientHelloHolePunch
+                                | FeedbackPayload::RequestIdr { .. } => {
                                     if let Some(mon) = meta_udp
                                         .read()
                                         .get(&header.session_token)
@@ -754,6 +755,8 @@ fn start_stream_task(
 
     governor.add_active_stream();
     let udp_tx = udp.clone();
+    let fanout_tx = fanout.clone();
+    let monitor_idx = cfg.monitor_index;
     let fec = cfg.fec_parity_packets.min(2);
     let stream_id = cfg.monitor_index as u8;
 
@@ -764,7 +767,7 @@ fn start_stream_task(
                 vid = sub.video_rx.recv() => {
                     match vid {
                         Ok(frame) => {
-                            let _ = udp_tx.send_video_frame(
+                            if let Err(zerocast_net::NetError::NoRemoteAddress) = udp_tx.send_video_frame(
                                 token,
                                 stream_id,
                                 frame.frame_id,
@@ -773,7 +776,10 @@ fn start_stream_task(
                                 frame.codec,
                                 &frame.data,
                                 fec,
-                            ).await;
+                            ).await {
+                                // Client hole-punch packet hasn't arrived yet; keep IDR armed for when it does.
+                                fanout_tx.request_idr(monitor_idx);
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => break,

@@ -243,6 +243,7 @@ pub struct ObsApi {
     pub gs_effect_set_texture: Option<unsafe extern "C" fn(param: *mut c_void, tex: *mut c_void)>,
     pub gs_draw_sprite:
         Option<unsafe extern "C" fn(tex: *mut c_void, flip: u32, width: u32, height: u32)>,
+    pub blog: Option<unsafe extern "C" fn(log_level: c_int, format: *const c_char, ...)>,
 }
 
 static OBS_API: RwLock<Option<ObsApi>> = RwLock::new(None);
@@ -304,6 +305,7 @@ impl ObsApi {
                 gs_effect_get_param_by_name: resolve_sym(module, b"gs_effect_get_param_by_name\0").ok(),
                 gs_effect_set_texture: resolve_sym(module, b"gs_effect_set_texture\0").ok(),
                 gs_draw_sprite: resolve_sym(module, b"gs_draw_sprite\0").ok(),
+                blog: resolve_sym(module, b"blog\0").ok(),
             })
         }
     }

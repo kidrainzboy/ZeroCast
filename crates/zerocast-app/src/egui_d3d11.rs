@@ -41,7 +41,7 @@ cbuffer ScreenSize : register(b0) {
 struct VSIn {
     float2 pos   : POSITION;
     float2 uv    : TEXCOORD0;
-    uint   color : COLOR0;
+    float4 color : COLOR0;
 };
 
 struct VSOut {
@@ -49,14 +49,6 @@ struct VSOut {
     float2 uv    : TEXCOORD0;
     float4 color : COLOR0;
 };
-
-float4 unpack_srgba(uint c) {
-    float r = float((c >>  0) & 0xFF) / 255.0;
-    float g = float((c >>  8) & 0xFF) / 255.0;
-    float b = float((c >> 16) & 0xFF) / 255.0;
-    float a = float((c >> 24) & 0xFF) / 255.0;
-    return float4(r, g, b, a);
-}
 
 VSOut vs_main(VSIn input) {
     VSOut o;
@@ -66,7 +58,7 @@ VSOut vs_main(VSIn input) {
     );
     o.pos = float4(ndc, 0.0, 1.0);
     o.uv = input.uv;
-    o.color = unpack_srgba(input.color);
+    o.color = input.color;
     return o;
 }
 
@@ -84,7 +76,7 @@ float4 ps_main(VSOut input) : SV_Target {
 struct EguiVertex {
     pos: [f32; 2],
     uv: [f32; 2],
-    color: u32,
+    color: [u8; 4],
 }
 
 struct GpuTexture {
@@ -107,6 +99,7 @@ pub struct EguiD3D11Painter {
     vb: Option<(ID3D11Buffer, usize)>,
     ib: Option<(ID3D11Buffer, usize)>,
     textures: HashMap<egui::TextureId, GpuTexture>,
+    scratch_vertices: Vec<EguiVertex>,
 }
 
 impl EguiD3D11Painter {
@@ -236,6 +229,7 @@ impl EguiD3D11Painter {
                 vb: None,
                 ib: None,
                 textures: HashMap::new(),
+                scratch_vertices: Vec::new(),
             })
         }
     }
@@ -388,17 +382,14 @@ impl EguiD3D11Painter {
                     continue;
                 }
 
-                let vertices: Vec<EguiVertex> = mesh
-                    .vertices
-                    .iter()
-                    .map(|v| EguiVertex {
-                        pos: [v.pos.x, v.pos.y],
-                        uv: [v.uv.x, v.uv.y],
-                        color: u32::from_le_bytes(v.color.to_array()),
-                    })
-                    .collect();
+                self.scratch_vertices.clear();
+                self.scratch_vertices.extend(mesh.vertices.iter().map(|v| EguiVertex {
+                    pos: [v.pos.x, v.pos.y],
+                    uv: [v.uv.x, v.uv.y],
+                    color: v.color.to_array(),
+                }));
 
-                let vb_bytes = vertices.len() * std::mem::size_of::<EguiVertex>();
+                let vb_bytes = self.scratch_vertices.len() * std::mem::size_of::<EguiVertex>();
                 let ib_bytes = mesh.indices.len() * std::mem::size_of::<u32>();
                 let vb = self.ensure_dynamic_vb(device, vb_bytes)?;
                 let ib = self.ensure_dynamic_ib(device, ib_bytes)?;
@@ -406,7 +397,7 @@ impl EguiD3D11Painter {
                 let mut m_vb = D3D11_MAPPED_SUBRESOURCE::default();
                 context.Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_vb))?;
                 std::ptr::copy_nonoverlapping(
-                    vertices.as_ptr().cast::<u8>(),
+                    self.scratch_vertices.as_ptr().cast::<u8>(),
                     m_vb.pData.cast::<u8>(),
                     vb_bytes,
                 );
@@ -500,5 +491,135 @@ impl EguiD3D11Painter {
             }
         }
         Ok(self.ib.as_ref().expect("ib").0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::{
+        Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_RENDER_TARGET_VIEW_DESC,
+            D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
+            D3D11_BIND_RENDER_TARGET,
+        },
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+    };
+    use zerocast_media::D3D11Context;
+
+    #[test]
+    fn d3d11_painter_renders_exact_vertex_color() {
+        let Ok(d3d) = D3D11Context::default_hardware() else {
+            return;
+        };
+        let mut painter = EguiD3D11Painter::new(&d3d.device).expect("init painter");
+
+        let tex_id = egui::TextureId::Managed(0);
+        let image_delta = egui::epaint::ImageDelta::full(
+            egui::ImageData::Color(Arc::new(egui::ColorImage::filled(
+                [1, 1],
+                egui::Color32::WHITE,
+            ))),
+            egui::TextureOptions::NEAREST,
+        );
+        painter
+            .set_texture(&d3d.device, &d3d.context, tex_id, &image_delta)
+            .expect("upload 1x1 white texture");
+
+        let w = 4u32;
+        let h = 4u32;
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0) as u32,
+            ..Default::default()
+        };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..rt_desc
+        };
+
+        let bgra = unsafe {
+            let mut rt_tex = None;
+            d3d.device
+                .CreateTexture2D(&rt_desc, None, Some(&mut rt_tex))
+                .expect("rt tex");
+            let rt_tex = rt_tex.unwrap();
+
+            let rtv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut rtv = None;
+            d3d.device
+                .CreateRenderTargetView(&rt_tex, Some(&rtv_desc), Some(&mut rtv))
+                .expect("rtv");
+            let rtv = rtv.unwrap();
+
+            let clear = [0.0f32, 0.0, 0.0, 1.0];
+            d3d.context.ClearRenderTargetView(&rtv, &clear);
+            d3d.context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            d3d.context.RSSetViewports(Some(&[vp]));
+
+            let mut mesh = egui::Mesh::with_texture(tex_id);
+            let col = egui::Color32::from_rgba_premultiplied(240, 120, 60, 255);
+            mesh.add_rect_with_uv(
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w as f32, h as f32)),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                col,
+            );
+            let prims = vec![egui::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: egui::epaint::Primitive::Mesh(mesh),
+            }];
+            painter
+                .paint(&d3d.device, &d3d.context, (w, h), 1.0, &prims)
+                .expect("paint quad");
+            d3d.context.OMSetRenderTargets(None, None);
+
+            let mut staging = None;
+            d3d.device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .expect("staging tex");
+            let staging = staging.unwrap();
+            d3d.context.CopyResource(&staging, &rt_tex);
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            d3d.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map staging");
+            let ptr = mapped.pData.cast::<u8>();
+            let px = [*ptr.add(0), *ptr.add(1), *ptr.add(2), *ptr.add(3)];
+            d3d.context.Unmap(&staging, 0);
+            px
+        };
+
+        assert!(
+            bgra[0].abs_diff(60) <= 2
+                && bgra[1].abs_diff(120) <= 2
+                && bgra[2].abs_diff(240) <= 2
+                && bgra[3].abs_diff(255) <= 2,
+            "expected BGRA ~(60, 120, 240, 255), got {bgra:?}"
+        );
     }
 }

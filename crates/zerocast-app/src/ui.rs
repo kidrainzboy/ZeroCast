@@ -1,16 +1,21 @@
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
-use egui::{Align, CornerRadius, Margin, Stroke, TextWrapMode};
-use shadcn_egui::components::alert::{Alert, AlertVariant, alert_action};
+use egui::{Align, Margin, Stroke, TextWrapMode};
+use shadcn_egui::components::alert::{Alert, AlertVariant};
 use shadcn_egui::components::badge::{Badge, BadgeVariant};
 use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
-use shadcn_egui::components::card::{Card, card_description, card_header, card_title};
-use shadcn_egui::components::field::{Field, FieldGroup, field_description};
-use shadcn_egui::components::icon::{Glyph, IconView};
+use shadcn_egui::components::card::{
+    Card, CardSize, card_content, card_description, card_header, card_header_with_action,
+    card_title,
+};
+use shadcn_egui::components::checkbox::Checkbox;
+use shadcn_egui::components::dialog::{self, Dialog};
+use shadcn_egui::components::field::{Field, FieldGroup, FieldSeparator, field_label};
 use shadcn_egui::components::input::Input;
 use shadcn_egui::components::item::{Item, ItemGroup, ItemSize, ItemVariant, item_separator};
 use shadcn_egui::components::kbd::{KbdGroup, kbd};
@@ -18,44 +23,57 @@ use shadcn_egui::components::label::label;
 use shadcn_egui::components::progress::Progress;
 use shadcn_egui::components::scroll_area::ScrollArea;
 use shadcn_egui::components::select::Select;
-use shadcn_egui::components::separator::separator;
+use shadcn_egui::components::separator::{Separator, separator};
 use shadcn_egui::components::slider::Slider;
 use shadcn_egui::components::spinner::Spinner;
-use shadcn_egui::components::switch::Switch;
+use shadcn_egui::components::switch::{Switch, SwitchSize};
 use shadcn_egui::components::text::TextLook;
 use shadcn_egui::components::tooltip::tooltip;
 use shadcn_egui::icons::lucide;
-use shadcn_egui::style::{Paint, Prop, Recipe, Role, State, TextSize};
+use shadcn_egui::style::{Paint, Prop, Recipe, Role, State, TextSize, Weight};
 use shadcn_egui::{Theme, layout};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use zerocast_net::HostIdentity;
-use zerocast_protocol::{InputEventPayload, IpcRequest, StreamConfig, VideoCodec};
+use zerocast_protocol::{
+    DEFAULT_QUIC_PORT, InputEventPayload, IpcRequest, StreamConfig, VideoCodec,
+};
 
+use crate::brand;
 use crate::i18n::{Language, tr};
 use crate::session::{
-    ConnectRequest, ConnectionState, SessionBridge, detect_local_lan_ip,
-    install_obs_plugin_from_app, obs_plugin_installed_path,
+    ConnectRequest, ConnectionState, RemoteSessionHandle, SessionBridge, SessionId,
+    detect_local_lan_ip, install_obs_plugin_from_app, obs_plugin_installed_path,
 };
 use crate::settings::{ThemeMode, UiSettings};
-use crate::theme::{BADGE_SUCCESS, BADGE_WARNING, DANGER_OUTLINE, apply_theme_mode};
+use crate::theme::{
+    BADGE_SUCCESS, BADGE_TELEMETRY, BADGE_WARNING, DANGER_OUTLINE, NAV_ITEM, apply_theme_mode,
+};
 
 const PAGE_PADDING: i8 = 24; // p-6
 const SIDEBAR_PADDING: i8 = 16; // p-4
-const SIDEBAR_WIDTH: f32 = 232.0; // w-58
+const SIDEBAR_WIDTH: f32 = 244.0;
+const CONTENT_MAX_WIDTH: f32 = 880.0;
+const CONTROL_W: f32 = 300.0;
+const ICON_BTN_W: f32 = 32.0; // Nova ButtonSize::Icon
+const ITEM_GAP: f32 = 8.0; // gap-2
+const PW_INPUT_W: f32 = CONTROL_W - ICON_BTN_W - ITEM_GAP; // 260.0
+const PORT_FIELD_W: f32 = 128.0;
+const TRANSFER_PROGRESS_W: f32 = 140.0;
 const SECTION_GAP: f32 = 16.0; // gap-4
 const CARD_GAP: f32 = 12.0; // gap-3
-const ITEM_GAP: f32 = 8.0; // gap-2
 const COMPACT_GAP: f32 = 4.0; // gap-1
-const HUD_HEIGHT_MARGIN_X: i8 = 12;
-const HUD_HEIGHT_MARGIN_Y: i8 = 6;
+const HUD_MARGIN_X: i8 = 12;
+const HUD_MARGIN_Y: i8 = 6;
+const HUD_FLOATING_TOP_OFFSET: f32 = 8.0;
+const HUD_EDGE_HOTZONE_Y: f32 = 14.0;
+const HUD_AUTO_HIDE_DELAY: Duration = Duration::from_millis(450);
 const TOAST_OFFSET: f32 = 16.0; // bottom-4 right-4
 const TOAST_WIDTH: f32 = 300.0;
-const RECONNECT_CARD_MAX_W: f32 = 420.0;
-const MONO_FIELD_W: f32 = 320.0;
-const PORT_FIELD_W: f32 = 120.0;
-const SELECT_W: f32 = 240.0;
-const ICON_TITLE_PX: f32 = 20.0; // size-5
+const OVERLAY_CARD_W: f32 = 420.0;
+const AUTH_DIALOG_W: f32 = 430.0;
 const SPINNER_LG_PX: f32 = 24.0; // size-6
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+const TWO_COL_BREAKPOINT: f32 = 580.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashboardTab {
@@ -66,19 +84,56 @@ pub enum DashboardTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    LanAddr,
+    ObsPath,
+    ConfigDir,
+}
+
 #[derive(Default)]
 pub struct UiFrameActions {
-    pub toggle_mouse_lock: Option<bool>,
+    pub open_remote: Option<(ConnectRequest, String)>,
+    pub focus_session: Option<SessionId>,
+    pub close_session: Option<SessionId>,
+    pub close_all_sessions: bool,
     pub new_language: Option<Language>,
+    pub new_theme_mode: Option<ThemeMode>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthDialogState {
+    pub open: bool,
+    pub host_name: String,
+    pub addr: String,
+    pub password: String,
+    pub remember_password: bool,
+    pub show_password: bool,
+    pub monitors: u32,
+    pub error: Option<String>,
+}
+
+impl Default for AuthDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            host_name: String::new(),
+            addr: String::new(),
+            password: String::new(),
+            remember_password: true,
+            show_password: false,
+            monitors: 1,
+            error: None,
+        }
+    }
 }
 
 pub struct AppUiState {
     pub active_tab: DashboardTab,
     pub settings: UiSettings,
-    pub show_hud: bool,
-    pub mouse_locked: bool,
     pub show_connect_password: bool,
     pub show_host_password: bool,
+    pub auth_dialog: AuthDialogState,
     pub adhoc_file_path: String,
     pub sync_folder_id: String,
     pub sync_root_dir: String,
@@ -86,8 +141,11 @@ pub struct AppUiState {
     pub sync_peer_addr: String,
     pub host_quic_port_str: String,
     pub host_udp_port_str: String,
-    pub copied_lan_until: Option<Instant>,
+    pub copied_feedback: Option<(CopyTarget, Instant)>,
     pub obs_install_feedback: Option<(bool, String)>,
+    pub obs_plugin_path: PathBuf,
+    pub obs_installed: bool,
+    pub config_dir_cached: String,
     pub lan_ip_cached: String,
 }
 
@@ -97,13 +155,17 @@ impl Default for AppUiState {
         let sync_peer_addr = settings.manual_addr.clone();
         let host_quic_port_str = settings.host_quic_port.to_string();
         let host_udp_port_str = settings.host_udp_port.to_string();
+        let obs_plugin_path = obs_plugin_installed_path();
+        let obs_installed = obs_plugin_path.exists();
+        let config_dir_cached = HostIdentity::default_config_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         Self {
             active_tab: DashboardTab::RemoteDesktop,
             settings,
-            show_hud: true,
-            mouse_locked: false,
             show_connect_password: false,
             show_host_password: false,
+            auth_dialog: AuthDialogState::default(),
             adhoc_file_path: String::new(),
             sync_folder_id: "default-sync".to_string(),
             sync_root_dir: String::new(),
@@ -111,302 +173,338 @@ impl Default for AppUiState {
             sync_peer_addr,
             host_quic_port_str,
             host_udp_port_str,
-            copied_lan_until: None,
+            copied_feedback: None,
             obs_install_feedback: None,
+            obs_plugin_path,
+            obs_installed,
+            config_dir_cached,
             lan_ip_cached: detect_local_lan_ip(),
         }
     }
 }
 
-impl AppUiState {
-    pub fn draw(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) -> UiFrameActions {
-        let mut actions = UiFrameActions::default();
-        let conn_state = bridge.state.read().clone();
+pub fn parse_host_addr(raw: &str) -> Result<SocketAddr, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty address".to_string());
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    if !trimmed.contains(':') {
+        let with_port = format!("{trimmed}:{DEFAULT_QUIC_PORT}");
+        return with_port.parse::<SocketAddr>().map_err(|e| e.to_string());
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let with_port = format!("{trimmed}:{DEFAULT_QUIC_PORT}");
+        return with_port.parse::<SocketAddr>().map_err(|e| e.to_string());
+    }
+    trimmed.parse::<SocketAddr>().map_err(|e| e.to_string())
+}
 
-        match &conn_state {
-            ConnectionState::Connected { host_name } => {
-                self.draw_connected_hud(ui, bridge, host_name, &mut actions);
-            }
-            ConnectionState::Reconnecting {
-                host_name,
-                attempt,
-                last_error,
-            } => {
-                self.draw_reconnecting_overlay(ui, bridge, host_name, *attempt, last_error);
-            }
-            _ => {
-                self.draw_dashboard_shell(ui, bridge, &conn_state, &mut actions);
+struct AddressBookEntry {
+    name: String,
+    addr: String,
+    monitors: u32,
+    is_lan_online: bool,
+    is_saved: bool,
+    remember_password: bool,
+    cert_fp_prefix: Option<String>,
+}
+
+impl AppUiState {
+    fn is_copied(&self, ctx: &egui::Context, target: CopyTarget) -> bool {
+        if let Some((t, until)) = self.copied_feedback
+            && t == target
+        {
+            let now = Instant::now();
+            if until > now {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+                return true;
             }
         }
-
-        actions
+        false
     }
 
-    fn draw_connected_hud(
+    fn set_copied(&mut self, ctx: &egui::Context, target: CopyTarget, text: String) {
+        ctx.copy_text(text);
+        self.copied_feedback = Some((target, Instant::now() + COPY_FEEDBACK_DURATION));
+        ctx.request_repaint_after(COPY_FEEDBACK_DURATION);
+    }
+
+    fn build_connect_request(&self, addr: SocketAddr, password: String) -> ConnectRequest {
+        ConnectRequest {
+            addr,
+            host_key: addr.to_string(),
+            password,
+            config: StreamConfig {
+                monitor_index: 0,
+                codec: self.settings.codec,
+                target_bitrate_kbps: self.settings.target_bitrate_mbps * 1000,
+                target_fps: self.settings.target_fps,
+                fec_parity_packets: self.settings.fec_parity,
+                audio_enabled: self.settings.audio_enabled,
+            },
+            auto_reconnect: self.settings.auto_reconnect,
+        }
+    }
+
+    fn open_auth_dialog(&mut self, host_name: String, addr_norm: String, monitors: u32) {
+        let saved = self
+            .settings
+            .saved_hosts
+            .iter()
+            .find(|h| h.addr == addr_norm);
+        let (pw, remember) = match saved {
+            Some(entry) => (
+                entry
+                    .saved_password
+                    .clone()
+                    .unwrap_or_else(|| self.settings.password.clone()),
+                entry.remember_password,
+            ),
+            None => (self.settings.password.clone(), true),
+        };
+        self.auth_dialog = AuthDialogState {
+            open: true,
+            host_name: if host_name.trim().is_empty() {
+                addr_norm.clone()
+            } else {
+                host_name
+            },
+            addr: addr_norm,
+            password: pw,
+            remember_password: remember,
+            show_password: false,
+            monitors: monitors.max(1),
+            error: None,
+        };
+    }
+
+    fn connect_or_prompt(
         &mut self,
-        ui: &mut egui::Ui,
+        host_name: String,
+        addr_raw: &str,
+        monitors: u32,
+        force_prompt: bool,
         bridge: &SessionBridge,
-        host_name: &str,
         actions: &mut UiFrameActions,
     ) {
         let s = tr(self.settings.language);
-        let t = Theme::current(ui.ctx());
-        let p = t.palette();
-
-        if self.show_hud {
-            let metrics = bridge.metrics.read().clone();
-            egui::Panel::top("zerocast_hud")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(p.card)
-                        .stroke(Stroke::new(t.metrics.border, p.border))
-                        .inner_margin(Margin::symmetric(HUD_HEIGHT_MARGIN_X, HUD_HEIGHT_MARGIN_Y)),
-                )
-                .show(ui, |ui| {
-                    layout::space_between(
-                        ui,
-                        |ui| {
-                            layout::row(ui, ITEM_GAP, |ui| {
-                                ui.add(IconView::new(&lucide::CAST).color(p.primary));
-                                card_title(ui, &format!("ZeroCast • {host_name}"));
-                                ui.add(
-                                    Badge::new(format!(
-                                        "{}x{} • {:.1} FPS • RTT {:.2} ms • Dec {:.2} ms",
-                                        metrics.width,
-                                        metrics.height,
-                                        metrics.fps,
-                                        metrics.rtt_ms,
-                                        metrics.decode_ms
-                                    ))
-                                    .variant(BadgeVariant::Secondary),
-                                );
-
-                                if metrics.monitors.len() > 1 {
-                                    ui.add(
-                                        shadcn_egui::components::separator::Separator::new()
-                                            .vertical(),
-                                    );
-                                    for mon in &metrics.monitors {
-                                        let selected = mon.index == metrics.active_monitor;
-                                        let variant = if selected {
-                                            ButtonVariant::Secondary
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        };
-                                        if ui
-                                            .add(
-                                                Button::new(format!(
-                                                    "{} {}",
-                                                    s.monitor_prefix,
-                                                    mon.index + 1
-                                                ))
-                                                .variant(variant)
-                                                .size(ButtonSize::Sm),
-                                            )
-                                            .clicked()
-                                        {
-                                            bridge.switch_monitor(mon.index);
-                                        }
-                                    }
-                                }
-                            });
-                        },
-                        |ui| {
-                            layout::row(ui, ITEM_GAP, |ui| {
-                                let lock_lbl = if self.mouse_locked {
-                                    s.hud_unlock_mouse
-                                } else {
-                                    s.hud_lock_mouse
-                                };
-                                let lock_icon = if self.mouse_locked {
-                                    lucide::UNLOCK
-                                } else {
-                                    lucide::LOCK
-                                };
-                                let lock_resp = ui.add(
-                                    Button::new(lock_lbl)
-                                        .icon(lock_icon)
-                                        .variant(ButtonVariant::Outline)
-                                        .size(ButtonSize::Sm),
-                                );
-                                tooltip(lock_resp.clone(), "Ctrl + Alt + Shift");
-                                if lock_resp.clicked() {
-                                    actions.toggle_mouse_lock = Some(!self.mouse_locked);
-                                }
-
-                                let vsync_lbl = label(ui, s.hud_vsync);
-                                let vsync_sw = ui
-                                    .add(Switch::new(&mut self.settings.vsync))
-                                    .labelled_by(vsync_lbl.id);
-                                if vsync_sw.changed() {
-                                    self.settings.save();
-                                }
-
-                                let hide_resp = ui.add(
-                                    Button::new(s.hud_hide)
-                                        .icon(lucide::EYE_OFF)
-                                        .variant(ButtonVariant::Ghost)
-                                        .size(ButtonSize::Sm),
-                                );
-                                tooltip(hide_resp.clone(), "Ctrl + Alt + H");
-                                if hide_resp.clicked() {
-                                    self.show_hud = false;
-                                }
-
-                                if ui
-                                    .add(
-                                        Button::new(s.hud_disconnect)
-                                            .variant(ButtonVariant::Destructive)
-                                            .size(ButtonSize::Sm),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.toggle_mouse_lock = Some(false);
-                                    bridge.disconnect();
-                                }
-                            });
-                        },
-                    );
-                });
+        let parsed = match parse_host_addr(addr_raw) {
+            Ok(a) => a,
+            Err(err) => {
+                self.open_auth_dialog(host_name, addr_raw.trim().to_string(), monitors);
+                self.auth_dialog.error = Some(format!("{}: {err}", s.err_invalid_addr));
+                return;
+            }
+        };
+        let addr_norm = parsed.to_string();
+        if let Some(existing) = bridge.find_session_by_addr(parsed) {
+            actions.focus_session = Some(existing.id);
+            return;
         }
 
-        // Floating transfer toast when files are dropped onto the remote viewport.
-        let active_tx: Vec<_> = bridge
-            .transfers
-            .read()
-            .iter()
-            .filter(|t| !t.done || t.error.is_some())
-            .cloned()
-            .collect();
-        if !active_tx.is_empty() {
-            egui::Area::new(egui::Id::unique("zc_viewport_transfers"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, [-TOAST_OFFSET, -TOAST_OFFSET])
-                .show(ui.ctx(), |ui| {
-                    ui.set_width(TOAST_WIDTH);
-                    Card::new().show(ui, |ui| {
-                        layout::vstack(ui, ITEM_GAP, |ui| {
-                            card_title(ui, s.hud_transfers_title);
-                            for tx in active_tx {
-                                let frac = if tx.total_bytes > 0 {
-                                    (tx.transferred_bytes as f32 / tx.total_bytes as f32)
-                                        .clamp(0.0, 1.0)
-                                } else {
-                                    1.0
-                                };
-                                layout::vstack(ui, COMPACT_GAP, |ui| {
-                                    label(ui, &tx.file_name);
-                                    if let Some(err) = &tx.error {
-                                        muted_or_destructive_text(ui, err, true);
-                                    } else {
-                                        ui.add(Progress::new(frac));
-                                    }
-                                });
+        self.settings.manual_addr = addr_norm.clone();
+        self.sync_peer_addr = addr_norm.clone();
+        self.settings.save();
+
+        if !force_prompt
+            && let Some(saved) = self
+                .settings
+                .saved_hosts
+                .iter()
+                .find(|h| h.addr == addr_norm && h.remember_password)
+                .cloned()
+            && let Some(pw) = saved.saved_password
+            && !pw.is_empty()
+        {
+            let name = if host_name.trim().is_empty() {
+                saved.name
+            } else {
+                host_name
+            };
+            self.settings
+                .upsert_saved_host(name.clone(), addr_norm, true, Some(pw.clone()), monitors);
+            let req = self.build_connect_request(parsed, pw);
+            actions.open_remote = Some((req, name));
+            return;
+        }
+
+        self.open_auth_dialog(host_name, addr_norm, monitors);
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) -> UiFrameActions {
+        let mut actions = UiFrameActions::default();
+        self.draw_dashboard_shell(ui, bridge, &mut actions);
+        self.draw_auth_dialog(ui.ctx(), &mut actions);
+        actions
+    }
+
+    fn draw_auth_dialog(&mut self, ctx: &egui::Context, actions: &mut UiFrameActions) {
+        if !self.auth_dialog.open {
+            return;
+        }
+        let s = tr(self.settings.language);
+        let mut open = self.auth_dialog.open;
+        let mut submit = false;
+        let mut cancel = false;
+
+        Dialog::new("zc_auth_dialog", s.auth_dialog_title)
+            .description(s.auth_dialog_desc)
+            .width(AUTH_DIALOG_W)
+            .show(ctx, &mut open, |ui| {
+                layout::vstack(ui, CARD_GAP, |ui| {
+                    Item::new()
+                        .id_salt("zc_auth_target_card")
+                        .variant(ItemVariant::Muted)
+                        .size(ItemSize::Sm)
+                        .icon(lucide::MONITOR)
+                        .title(&self.auth_dialog.host_name)
+                        .description(format!("{} (QUIC / UDP)", self.auth_dialog.addr))
+                        .show(ui, |_| {});
+
+                    Field::new().label(s.password_label).show(ui, |ui| {
+                        layout::row(ui, ITEM_GAP, |ui| {
+                            let resp = ui.add(
+                                Input::new(&mut self.auth_dialog.password)
+                                    .password(!self.auth_dialog.show_password)
+                                    .hint(s.password_hint)
+                                    .max_width(CONTROL_W),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit = true;
+                            }
+                            let eye_icon = if self.auth_dialog.show_password {
+                                lucide::EYE_OFF
+                            } else {
+                                lucide::EYE
+                            };
+                            let eye_btn = ui.add(
+                                Button::new(s.show_pw_tooltip)
+                                    .icon(eye_icon)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Icon),
+                            );
+                            tooltip(eye_btn.clone(), s.show_pw_tooltip);
+                            if eye_btn.clicked() {
+                                self.auth_dialog.show_password = !self.auth_dialog.show_password;
                             }
                         });
                     });
-                });
-        }
-    }
 
-    fn draw_reconnecting_overlay(
-        &mut self,
-        ui: &mut egui::Ui,
-        bridge: &SessionBridge,
-        host_name: &str,
-        attempt: u32,
-        last_error: &str,
-    ) {
-        let s = tr(self.settings.language);
-        let t = Theme::current(ui.ctx());
-        let p = t.palette();
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.background))
-            .show(ui, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.set_max_width(RECONNECT_CARD_MAX_W);
-                    Card::new().show(ui, |ui| {
-                        layout::vstack(ui, CARD_GAP, |ui| {
-                            layout::row(ui, CARD_GAP, |ui| {
-                                ui.add(Spinner::new().size(SPINNER_LG_PX));
-                                layout::vstack(ui, COMPACT_GAP, |ui| {
-                                    card_title(ui, s.reconnecting_title);
-                                    card_description(
-                                        ui,
-                                        &format!(
-                                            "{host_name} • {} #{attempt}",
-                                            s.reconnecting_attempt
-                                        ),
-                                    );
-                                });
-                            });
-                            muted_or_destructive_text(ui, last_error, false);
-                            layout::space_between(
-                                ui,
-                                |_| {},
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            Button::new(s.cancel_btn)
-                                                .variant(ButtonVariant::Outline),
-                                        )
-                                        .clicked()
-                                    {
-                                        bridge.disconnect();
-                                    }
-                                },
-                            );
-                        });
+                    Field::new().horizontal().show(ui, |ui| {
+                        ui.add(Checkbox::new(&mut self.auth_dialog.remember_password));
+                        field_label(ui, s.auth_remember_pw);
                     });
+
+                    if let Some(err) = &self.auth_dialog.error {
+                        ui.add(
+                            Alert::new()
+                                .variant(AlertVariant::Destructive)
+                                .icon(lucide::CIRCLE_ALERT)
+                                .title(s.err_prefix)
+                                .description(err),
+                        );
+                    }
+                });
+
+                dialog::footer(ui, |ui| {
+                    if ui
+                        .add(Button::new(s.cancel_btn).variant(ButtonVariant::Outline))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                    if ui
+                        .add(Button::new(s.connect_btn).icon(lucide::PLUG))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
                 });
             });
+
+        if cancel {
+            self.auth_dialog.open = false;
+            return;
+        }
+        if submit {
+            match parse_host_addr(&self.auth_dialog.addr) {
+                Ok(addr) => {
+                    let addr_norm = addr.to_string();
+                    let name = if self.auth_dialog.host_name.trim().is_empty() {
+                        addr_norm.clone()
+                    } else {
+                        self.auth_dialog.host_name.clone()
+                    };
+                    let pw = self.auth_dialog.password.clone();
+                    let remember = self.auth_dialog.remember_password;
+                    let monitors = self.auth_dialog.monitors;
+                    self.settings.password = pw.clone();
+                    self.settings.manual_addr = addr_norm.clone();
+                    self.settings.upsert_saved_host(
+                        name.clone(),
+                        addr_norm,
+                        remember,
+                        Some(pw.clone()),
+                        monitors,
+                    );
+                    let req = self.build_connect_request(addr, pw);
+                    actions.open_remote = Some((req, name));
+                    self.auth_dialog.open = false;
+                    self.auth_dialog.error = None;
+                }
+                Err(err) => {
+                    self.auth_dialog.error = Some(format!("{}: {err}", s.err_invalid_addr));
+                    self.auth_dialog.open = true;
+                }
+            }
+        } else {
+            self.auth_dialog.open = open;
+        }
     }
 
     fn draw_dashboard_shell(
         &mut self,
         ui: &mut egui::Ui,
         bridge: &SessionBridge,
-        conn_state: &ConnectionState,
         actions: &mut UiFrameActions,
     ) {
         let s = tr(self.settings.language);
         let t = Theme::current(ui.ctx());
         let p = t.palette();
 
-        egui::Panel::left("zc_sidebar")
+        let sidebar_resp = egui::Panel::left("zc_sidebar")
             .resizable(false)
             .exact_size(SIDEBAR_WIDTH)
             .frame(
                 egui::Frame::new()
                     .fill(p.card)
-                    .stroke(Stroke::new(t.metrics.border, p.border))
                     .inner_margin(Margin::same(SIDEBAR_PADDING)),
             )
             .show(ui, |ui| {
+                // Top: Brand header + Primary navigation
                 layout::vstack(ui, SECTION_GAP, |ui| {
-                    // Brand header
                     layout::space_between(
                         ui,
                         |ui| {
                             layout::row(ui, ITEM_GAP, |ui| {
-                                ui.add(
-                                    IconView::new(&lucide::CAST)
-                                        .size(ICON_TITLE_PX)
-                                        .color(p.primary),
-                                );
-                                card_title(ui, "ZeroCast");
+                                brand::draw_logo_mark(ui, 22.0);
+                                brand::draw_wordmark(ui, TextSize::Base);
                             });
                         },
                         |ui| {
-                            ui.add(Badge::new("v0.1.0").variant(BadgeVariant::Secondary));
+                            ui.add(
+                                Badge::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                    .variant(BadgeVariant::Secondary),
+                            );
                         },
                     );
 
                     separator(ui);
 
-                    // Primary navigation
-                    ui.with_layout(egui::Layout::top_down_justified(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = COMPACT_GAP;
+                    layout::vstack(ui, COMPACT_GAP, |ui| {
                         let nav_items = [
                             (DashboardTab::RemoteDesktop, lucide::MONITOR, s.nav_remote),
                             (DashboardTab::HostMode, lucide::RADIO, s.nav_host),
@@ -414,65 +512,97 @@ impl AppUiState {
                             (DashboardTab::ObsPlugin, lucide::CLAPPERBOARD, s.nav_obs),
                             (DashboardTab::Settings, lucide::SETTINGS, s.nav_settings),
                         ];
-                        for (tab, icon, text) in nav_items {
+                        for (idx, (tab, icon, text)) in nav_items.into_iter().enumerate() {
                             let active = self.active_tab == tab;
-                            let variant = if active {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Ghost
-                            };
-                            if ui.add(Button::new(text).icon(icon).variant(variant)).clicked() {
+                            if ui
+                                .add(
+                                    Item::new()
+                                        .id_salt(("zc_nav", idx))
+                                        .variant(NAV_ITEM)
+                                        .size(ItemSize::Xs)
+                                        .icon(icon)
+                                        .title(text)
+                                        .link(true)
+                                        .selected(active),
+                                )
+                                .clicked()
+                            {
                                 self.active_tab = tab;
-                                if matches!(
-                                    tab,
-                                    DashboardTab::HostMode | DashboardTab::FilesAndSync
-                                ) {
-                                    bridge.refresh_ipc();
+                                match tab {
+                                    DashboardTab::HostMode | DashboardTab::FilesAndSync => {
+                                        bridge.refresh_ipc();
+                                    }
+                                    DashboardTab::ObsPlugin => {
+                                        self.obs_installed = self.obs_plugin_path.exists();
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                     });
+                });
 
-                    separator(ui);
+                // Bottom: Host status + Language / Theme quick controls
+                ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
+                    layout::vstack(ui, ITEM_GAP, |ui| {
+                        separator(ui);
 
-                    // Status + quick toggles
-                    let daemon_online = bridge.daemon_info.read().online;
-                    let status_badge = if daemon_online {
-                        Badge::new(s.host_online_badge)
-                            .icon(lucide::RADIO)
-                            .variant(BADGE_SUCCESS)
-                    } else {
-                        Badge::new(s.host_offline_badge)
-                            .icon(lucide::RADIO)
-                            .variant(BadgeVariant::Outline)
-                    };
-                    ui.add(status_badge);
+                        let daemon_online = bridge.daemon_info.read().online;
+                        let status_badge = if daemon_online {
+                            Badge::new(s.host_online_badge)
+                                .icon(lucide::RADIO)
+                                .variant(BADGE_SUCCESS)
+                                .link(true)
+                        } else {
+                            Badge::new(s.host_offline_badge)
+                                .icon(lucide::RADIO)
+                                .variant(BadgeVariant::Outline)
+                                .link(true)
+                        };
+                        if ui.add(status_badge).clicked() {
+                            self.active_tab = DashboardTab::HostMode;
+                            bridge.refresh_ipc();
+                        }
 
-                    layout::row(ui, ITEM_GAP, |ui| {
-                        let lang_btn = ui.add(
-                            Button::new(self.settings.language.code())
-                                .icon(lucide::LANGUAGES)
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::Sm),
+                        let cur_lang = self.settings.language;
+                        let is_dark = ui.ctx().theme() == egui::Theme::Dark;
+                        let mut toggle_lang = false;
+                        let mut toggle_theme = false;
+                        layout::space_between(
+                            ui,
+                            |ui| {
+                                let lang_btn = ui.add(
+                                    Button::new(cur_lang.code())
+                                        .icon(lucide::LANGUAGES)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm),
+                                );
+                                tooltip(lang_btn.clone(), s.toggle_lang_tooltip);
+                                if lang_btn.clicked() {
+                                    toggle_lang = true;
+                                }
+                            },
+                            |ui| {
+                                let theme_icon = if is_dark { lucide::SUN } else { lucide::MOON };
+                                let theme_btn = ui.add(
+                                    Button::new(s.toggle_theme_tooltip)
+                                        .icon(theme_icon)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::IconSm),
+                                );
+                                tooltip(theme_btn.clone(), s.toggle_theme_tooltip);
+                                if theme_btn.clicked() {
+                                    toggle_theme = true;
+                                }
+                            },
                         );
-                        tooltip(lang_btn.clone(), s.toggle_lang_tooltip);
-                        if lang_btn.clicked() {
-                            let next = self.settings.language.toggle();
+                        if toggle_lang {
+                            let next = cur_lang.toggle();
                             self.settings.language = next;
                             self.settings.save();
                             actions.new_language = Some(next);
                         }
-
-                        let is_dark = ui.ctx().theme() == egui::Theme::Dark;
-                        let theme_icon = if is_dark { lucide::SUN } else { lucide::MOON };
-                        let theme_btn = ui.add(
-                            Button::new(s.toggle_theme_tooltip)
-                                .icon(theme_icon)
-                                .variant(ButtonVariant::Outline)
-                                .size(ButtonSize::IconSm),
-                        );
-                        tooltip(theme_btn.clone(), s.toggle_theme_tooltip);
-                        if theme_btn.clicked() {
+                        if toggle_theme {
                             let next_mode = if is_dark {
                                 ThemeMode::Light
                             } else {
@@ -481,12 +611,22 @@ impl AppUiState {
                             self.settings.theme_mode = next_mode;
                             self.settings.save();
                             apply_theme_mode(ui.ctx(), next_mode);
+                            actions.new_theme_mode = Some(next_mode);
                         }
-                    });
 
-                    muted_or_destructive_text(ui, s.app_subtitle, false);
+                        muted_or_destructive_text(ui, s.app_subtitle, false);
+                    });
                 });
             });
+
+        let sidebar_rect = sidebar_resp.response.rect;
+        ui.ctx()
+            .layer_painter(sidebar_resp.response.layer_id)
+            .vline(
+                sidebar_rect.right(),
+                sidebar_rect.y_range(),
+                Stroke::new(t.metrics.border, p.border),
+            );
 
         egui::CentralPanel::default()
             .frame(
@@ -496,23 +636,30 @@ impl AppUiState {
             )
             .show(ui, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
-                    match self.active_tab {
-                        DashboardTab::RemoteDesktop => {
-                            self.draw_remote_desktop_tab(ui, bridge, conn_state);
-                        }
-                        DashboardTab::HostMode => {
-                            self.draw_host_tab(ui, bridge);
-                        }
-                        DashboardTab::FilesAndSync => {
-                            self.draw_files_sync_tab(ui, bridge);
-                        }
-                        DashboardTab::ObsPlugin => {
-                            self.draw_obs_tab(ui);
-                        }
-                        DashboardTab::Settings => {
-                            self.draw_settings_tab(ui, actions);
-                        }
-                    }
+                    ui.vertical_centered(|ui| {
+                        let w = layout::capped_width(ui, CONTENT_MAX_WIDTH, 0.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(w, 0.0),
+                            egui::Layout::top_down(Align::Min),
+                            |ui| match self.active_tab {
+                                DashboardTab::RemoteDesktop => {
+                                    self.draw_remote_desktop_tab(ui, bridge, actions);
+                                }
+                                DashboardTab::HostMode => {
+                                    self.draw_host_tab(ui, bridge);
+                                }
+                                DashboardTab::FilesAndSync => {
+                                    self.draw_files_sync_tab(ui, bridge);
+                                }
+                                DashboardTab::ObsPlugin => {
+                                    self.draw_obs_tab(ui);
+                                }
+                                DashboardTab::Settings => {
+                                    self.draw_settings_tab(ui, actions);
+                                }
+                            },
+                        );
+                    });
                 });
             });
     }
@@ -521,354 +668,594 @@ impl AppUiState {
         &mut self,
         ui: &mut egui::Ui,
         bridge: &SessionBridge,
-        conn_state: &ConnectionState,
+        actions: &mut UiFrameActions,
     ) {
         let s = tr(self.settings.language);
+        let active_sessions = bridge.active_sessions();
+
         layout::vstack(ui, SECTION_GAP, |ui| {
             page_header(ui, s.remote_title, s.remote_desc);
 
-            if let ConnectionState::Error(msg) = conn_state {
-                ui.add(
-                    Alert::new()
-                        .variant(AlertVariant::Destructive)
-                        .icon(lucide::CIRCLE_ALERT)
-                        .title(s.err_prefix)
-                        .description(msg),
-                );
-            } else if matches!(conn_state, ConnectionState::Connecting) {
-                Alert::new()
-                    .title(s.connecting_title)
-                    .description(s.connecting_desc)
-                    .show(ui, |ui| {
-                        alert_action(ui, |ui| {
-                            if ui
-                                .add(Button::new(s.cancel_btn).size(ButtonSize::Xs))
-                                .clicked()
-                            {
-                                bridge.disconnect();
-                            }
-                        });
+            // Card 1: VNC-style Quick Connect Bar
+            let mut quick_submit_enter = false;
+            let mut quick_submit_btn = false;
+            Card::new().size(CardSize::Sm).show(ui, |ui| {
+                card_content(ui, |ui| {
+                    layout::vstack(ui, ITEM_GAP, |ui| {
+                        let addr_trimmed = self.settings.manual_addr.trim();
+                        let addr_invalid =
+                            !addr_trimmed.is_empty() && parse_host_addr(addr_trimmed).is_err();
+                        layout::space_between(
+                            ui,
+                            |ui| {
+                                let resp = ui.add(
+                                    Input::new(&mut self.settings.manual_addr)
+                                        .monospace(true)
+                                        .invalid(addr_invalid)
+                                        .max_width(CONTROL_W + PORT_FIELD_W)
+                                        .hint(s.quick_connect_hint),
+                                );
+                                if resp.changed() {
+                                    self.settings.save();
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    quick_submit_enter = true;
+                                }
+                            },
+                            |ui| {
+                                if ui
+                                    .add(Button::new(s.connect_btn).icon(lucide::PLUG))
+                                    .clicked()
+                                {
+                                    quick_submit_btn = true;
+                                }
+                            },
+                        );
+                        muted_or_destructive_text(ui, s.multi_window_tip, false);
                     });
+                });
+            });
+            if quick_submit_enter || quick_submit_btn {
+                let target_addr = self.settings.manual_addr.clone();
+                self.connect_or_prompt(
+                    target_addr.clone(),
+                    &target_addr,
+                    1,
+                    false,
+                    bridge,
+                    actions,
+                );
             }
 
-            // Card 1: mDNS LAN discovery
-            Card::new().show(ui, |ui| {
-                layout::vstack(ui, CARD_GAP, |ui| {
-                    card_header(ui, s.discovered_title, s.discovered_desc);
-                    let hosts = bridge.discovered.read().clone();
-                    if hosts.is_empty() {
-                        layout::row(ui, ITEM_GAP, |ui| {
-                            ui.add(Spinner::new());
-                            muted_or_destructive_text(ui, s.scanning_mdns, false);
-                        });
-                    } else {
+            // Card 2: Active Remote Windows (shown when >= 1 session is open)
+            if !active_sessions.is_empty() {
+                Card::new().show(ui, |ui| {
+                    card_header_with_action(
+                        ui,
+                        s.active_sessions_title,
+                        s.active_sessions_desc,
+                        |ui| {
+                            layout::row(ui, ITEM_GAP, |ui| {
+                                ui.add(
+                                    Badge::new(active_sessions.len().to_string())
+                                        .variant(BADGE_SUCCESS),
+                                );
+                                if active_sessions.len() >= 2
+                                    && ui
+                                        .add(
+                                            Button::new(s.disconnect_all_btn)
+                                                .variant(DANGER_OUTLINE)
+                                                .size(ButtonSize::Sm),
+                                        )
+                                        .clicked()
+                                {
+                                    actions.close_all_sessions = true;
+                                }
+                            });
+                        },
+                    );
+                    separator(ui);
+                    card_content(ui, |ui| {
                         ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
-                            for (idx, host) in hosts.iter().enumerate() {
+                            for (idx, sess) in active_sessions.iter().enumerate() {
                                 if idx > 0 {
                                     item_separator(ui);
                                 }
-                                let ip_str = host
-                                    .addresses
-                                    .first()
-                                    .map(|a| format!("{a}:{}", host.port))
-                                    .unwrap_or_default();
-                                let desc = format!(
-                                    "{ip_str} • {} {} • fp:{}",
-                                    host.monitors, s.monitors_suffix, host.cert_fp_prefix
-                                );
+                                let st = sess.state.read().clone();
+                                let m = sess.metrics.read().clone();
+                                let host_name = sess.display_name.read().clone();
+                                let desc = match &st {
+                                    ConnectionState::Connected { .. } if m.width > 0 => format!(
+                                        "{} • {}x{} • {:.0} FPS • {:.1} ms",
+                                        sess.addr, m.width, m.height, m.fps, m.rtt_ms
+                                    ),
+                                    ConnectionState::Connected { .. } => {
+                                        format!("{} • {}", sess.addr, s.status_connected)
+                                    }
+                                    ConnectionState::Connecting => {
+                                        format!("{} • {}", sess.addr, s.connecting_title)
+                                    }
+                                    ConnectionState::Reconnecting { attempt, .. } => {
+                                        format!(
+                                            "{} • {} #{attempt}",
+                                            sess.addr, s.reconnecting_attempt
+                                        )
+                                    }
+                                    ConnectionState::Error(e) => {
+                                        format!("{} • {e}", sess.addr)
+                                    }
+                                    ConnectionState::Disconnected => sess.addr.to_string(),
+                                };
                                 Item::new()
+                                    .id_salt(("zc_active_sess", sess.id))
                                     .size(ItemSize::Sm)
-                                    .icon(lucide::LAPTOP)
-                                    .title(&host.host_name)
+                                    .icon(lucide::MONITOR)
+                                    .title(&host_name)
                                     .description(desc)
                                     .show(ui, |ui| {
-                                        if !ip_str.is_empty() {
-                                            if ui
-                                                .add(
-                                                    Button::new(s.select_btn)
-                                                        .variant(ButtonVariant::Outline)
-                                                        .size(ButtonSize::Sm),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.settings.manual_addr = ip_str.clone();
-                                                self.sync_peer_addr = ip_str.clone();
-                                                self.settings.save();
-                                            }
-                                            if ui
-                                                .add(
-                                                    Button::new(s.connect_btn)
-                                                        .icon(lucide::PLUG)
-                                                        .size(ButtonSize::Sm),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.settings.manual_addr = ip_str.clone();
-                                                self.sync_peer_addr = ip_str;
-                                                self.settings.save();
-                                                self.trigger_connect(bridge);
-                                            }
+                                        if ui
+                                            .add(
+                                                Button::new(s.focus_window_btn)
+                                                    .icon(lucide::EXTERNAL_LINK)
+                                                    .variant(ButtonVariant::Outline)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.focus_session = Some(sess.id);
+                                        }
+                                        if ui
+                                            .add(
+                                                Button::new(s.hud_disconnect)
+                                                    .variant(DANGER_OUTLINE)
+                                                    .size(ButtonSize::Sm),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.close_session = Some(sess.id);
                                         }
                                     });
                             }
                         });
+                    });
+                });
+            }
+
+            // Card 3: VNC Address Book & LAN Hosts Grid
+            let discovered = bridge.discovered.read().clone();
+            let mut entries: Vec<AddressBookEntry> = Vec::new();
+            let mut seen_addrs: HashSet<String> = HashSet::new();
+
+            for host in &discovered {
+                let Some(ip) = host.addresses.first() else {
+                    continue;
+                };
+                let addr = format!("{ip}:{}", host.port);
+                let saved = self.settings.saved_hosts.iter().find(|h| h.addr == addr);
+                seen_addrs.insert(addr.clone());
+                entries.push(AddressBookEntry {
+                    name: host.host_name.clone(),
+                    addr,
+                    monitors: host.monitors,
+                    is_lan_online: true,
+                    is_saved: saved.is_some(),
+                    remember_password: saved.is_some_and(|h| h.remember_password),
+                    cert_fp_prefix: Some(host.cert_fp_prefix.clone()),
+                });
+            }
+
+            for saved in &self.settings.saved_hosts {
+                if seen_addrs.insert(saved.addr.clone()) {
+                    entries.push(AddressBookEntry {
+                        name: saved.name.clone(),
+                        addr: saved.addr.clone(),
+                        monitors: saved.monitors.max(1),
+                        is_lan_online: false,
+                        is_saved: true,
+                        remember_password: saved.remember_password,
+                        cert_fp_prefix: None,
+                    });
+                }
+            }
+
+            Card::new().show(ui, |ui| {
+                card_header_with_action(ui, s.address_book_title, s.address_book_desc, |ui| {
+                    layout::row(ui, ITEM_GAP, |ui| {
+                        if discovered.is_empty() {
+                            ui.add(Spinner::new());
+                        }
+                        ui.add(
+                            Badge::new(entries.len().to_string()).variant(BadgeVariant::Secondary),
+                        );
+                    });
+                });
+                separator(ui);
+                card_content(ui, |ui| {
+                    if entries.is_empty() {
+                        layout::row(ui, ITEM_GAP, |ui| {
+                            muted_or_destructive_text(ui, s.scanning_mdns, false);
+                        });
+                    } else {
+                        let cols = if layout::container_at_least(ui, TWO_COL_BREAKPOINT) {
+                            2
+                        } else {
+                            1
+                        };
+                        let mut to_remove: Option<String> = None;
+                        let mut auth_click: Option<(String, String, u32)> = None;
+                        let mut direct_click: Option<(String, String, u32)> = None;
+
+                        layout::vstack(ui, CARD_GAP, |ui| {
+                            for chunk in entries.chunks(cols) {
+                                ui.columns(cols, |columns| {
+                                    for (col_idx, entry) in chunk.iter().enumerate() {
+                                        let col_ui = &mut columns[col_idx];
+                                        let active_sess = parse_host_addr(&entry.addr)
+                                            .ok()
+                                            .and_then(|a| bridge.find_session_by_addr(a));
+
+                                        Card::new()
+                                            .size(CardSize::Sm)
+                                            .footer(|ui| {
+                                                layout::space_between(
+                                                    ui,
+                                                    |ui| {
+                                                        layout::row(ui, COMPACT_GAP, |ui| {
+                                                            let key_btn = ui.add(
+                                                                Button::new(s.edit_auth_tooltip)
+                                                                    .icon(lucide::KEY_ROUND)
+                                                                    .variant(ButtonVariant::Outline)
+                                                                    .size(ButtonSize::IconSm),
+                                                            );
+                                                            tooltip(
+                                                                key_btn.clone(),
+                                                                s.edit_auth_tooltip,
+                                                            );
+                                                            if key_btn.clicked() {
+                                                                auth_click = Some((
+                                                                    entry.name.clone(),
+                                                                    entry.addr.clone(),
+                                                                    entry.monitors,
+                                                                ));
+                                                            }
+
+                                                            if entry.is_saved
+                                                                && !entry.is_lan_online
+                                                            {
+                                                                let del_btn = ui.add(
+                                                                    Button::new(
+                                                                        s.remove_saved_tooltip,
+                                                                    )
+                                                                    .icon(lucide::TRASH_2)
+                                                                    .variant(DANGER_OUTLINE)
+                                                                    .size(ButtonSize::IconSm),
+                                                                );
+                                                                tooltip(
+                                                                    del_btn.clone(),
+                                                                    s.remove_saved_tooltip,
+                                                                );
+                                                                if del_btn.clicked() {
+                                                                    to_remove =
+                                                                        Some(entry.addr.clone());
+                                                                }
+                                                            }
+                                                        });
+                                                    },
+                                                    |ui| {
+                                                        if let Some(sess) = &active_sess {
+                                                            layout::row(ui, ITEM_GAP, |ui| {
+                                                                if ui
+                                                                    .add(
+                                                                        Button::new(
+                                                                            s.focus_window_btn,
+                                                                        )
+                                                                        .icon(
+                                                                            lucide::EXTERNAL_LINK,
+                                                                        )
+                                                                        .variant(
+                                                                            ButtonVariant::Outline,
+                                                                        )
+                                                                        .size(ButtonSize::Sm),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    actions.focus_session =
+                                                                        Some(sess.id);
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        Button::new(
+                                                                            s.hud_disconnect,
+                                                                        )
+                                                                        .variant(DANGER_OUTLINE)
+                                                                        .size(ButtonSize::Sm),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    actions.close_session =
+                                                                        Some(sess.id);
+                                                                }
+                                                            });
+                                                        } else if ui
+                                                            .add(
+                                                                Button::new(s.connect_btn)
+                                                                    .icon(lucide::PLUG)
+                                                                    .size(ButtonSize::Sm),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            direct_click = Some((
+                                                                entry.name.clone(),
+                                                                entry.addr.clone(),
+                                                                entry.monitors,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            })
+                                            .show(col_ui, |ui| {
+                                                card_header_with_action(
+                                                    ui,
+                                                    &entry.name,
+                                                    &entry.addr,
+                                                    |ui| {
+                                                        if active_sess.is_some() {
+                                                            ui.add(
+                                                                Badge::new(s.status_connected)
+                                                                    .icon(lucide::CHECK)
+                                                                    .variant(BADGE_SUCCESS),
+                                                            );
+                                                        } else if entry.is_lan_online {
+                                                            ui.add(
+                                                                Badge::new(s.status_online_lan)
+                                                                    .icon(lucide::WIFI)
+                                                                    .variant(BADGE_TELEMETRY),
+                                                            );
+                                                        } else {
+                                                            ui.add(
+                                                                Badge::new(s.status_saved)
+                                                                    .variant(BadgeVariant::Outline),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                                separator(ui);
+                                                card_content(ui, |ui| {
+                                                    layout::wrap_row(ui, ITEM_GAP, |ui| {
+                                                        ui.add(
+                                                            Badge::new(format!(
+                                                                "{} {}",
+                                                                entry.monitors, s.monitors_suffix
+                                                            ))
+                                                            .icon(lucide::MONITOR)
+                                                            .variant(BadgeVariant::Secondary),
+                                                        );
+                                                        if entry.remember_password {
+                                                            ui.add(
+                                                                Badge::new(s.auth_remember_pw)
+                                                                    .icon(lucide::KEY_ROUND)
+                                                                    .variant(BadgeVariant::Outline),
+                                                            );
+                                                        }
+                                                        if let Some(fp) = &entry.cert_fp_prefix {
+                                                            ui.add(
+                                                                Badge::new(format!("fp:{fp}"))
+                                                                    .variant(BadgeVariant::Outline),
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                    }
+                                });
+                            }
+                        });
+
+                        if let Some(addr) = to_remove {
+                            self.settings.remove_saved_host(&addr);
+                        }
+                        if let Some((name, addr, monitors)) = auth_click {
+                            self.connect_or_prompt(name, &addr, monitors, true, bridge, actions);
+                        } else if let Some((name, addr, monitors)) = direct_click {
+                            self.connect_or_prompt(name, &addr, monitors, false, bridge, actions);
+                        }
                     }
                 });
             });
 
-            // Card 2: Connection & Stream Settings
-            let connecting = matches!(conn_state, ConnectionState::Connecting);
-            let mut do_connect = false;
-            Card::new()
-                .footer(|ui| {
-                    layout::space_between(
-                        ui,
-                        |_| {},
-                        |ui| {
-                            let btn = if connecting {
-                                Button::new(s.connecting_title).icon(Glyph::Spinner)
-                            } else {
-                                Button::new(s.connect_btn).icon(lucide::PLUG)
-                            };
-                            if ui.add_enabled(!connecting, btn).clicked() {
-                                do_connect = true;
-                            }
-                        },
-                    );
-                })
-                .show(ui, |ui| {
-                    layout::vstack(ui, CARD_GAP, |ui| {
-                        card_header(ui, s.connect_settings_title, s.connect_settings_desc);
-                        separator(ui);
-                        FieldGroup::new().show(ui, |ui| {
-                            let mut changed = false;
+            // Card 4: Default Stream Quality Settings (applied to new remote windows)
+            Card::new().show(ui, |ui| {
+                card_header(ui, s.connect_settings_title, s.connect_settings_desc);
+                separator(ui);
+                card_content(ui, |ui| {
+                    FieldGroup::new().show(ui, |ui| {
+                        let mut changed = false;
 
-                            Field::new()
-                                .horizontal()
-                                .label(s.host_addr_label)
-                                .show(ui, |ui| {
+                        Field::new()
+                            .horizontal()
+                            .label(s.password_label)
+                            .show(ui, |ui| {
+                                layout::row(ui, ITEM_GAP, |ui| {
                                     if ui
                                         .add(
-                                            Input::new(&mut self.settings.manual_addr)
-                                                .monospace(true)
-                                                .max_width(MONO_FIELD_W)
-                                                .hint(s.host_addr_hint),
+                                            Input::new(&mut self.settings.password)
+                                                .password(!self.show_connect_password)
+                                                .max_width(PW_INPUT_W)
+                                                .hint(s.password_hint),
                                         )
                                         .changed()
                                     {
                                         changed = true;
                                     }
-                                });
-
-                            Field::new()
-                                .horizontal()
-                                .label(s.password_label)
-                                .show(ui, |ui| {
-                                    layout::row(ui, ITEM_GAP, |ui| {
-                                        if ui
-                                            .add(
-                                                Input::new(&mut self.settings.password)
-                                                    .password(!self.show_connect_password)
-                                                    .max_width(MONO_FIELD_W)
-                                                    .hint(s.password_hint),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                        let eye_icon = if self.show_connect_password {
-                                            lucide::EYE_OFF
-                                        } else {
-                                            lucide::EYE
-                                        };
-                                        let eye_btn = ui.add(
-                                            Button::new(s.show_pw_tooltip)
-                                                .icon(eye_icon)
-                                                .variant(ButtonVariant::Outline)
-                                                .size(ButtonSize::Icon),
-                                        );
-                                        tooltip(eye_btn.clone(), s.show_pw_tooltip);
-                                        if eye_btn.clicked() {
-                                            self.show_connect_password =
-                                                !self.show_connect_password;
-                                        }
-                                    });
-                                });
-
-                            let mut codec_idx = match self.settings.codec {
-                                VideoCodec::H264 => 0,
-                                VideoCodec::Hevc => 1,
-                            };
-                            Field::new().horizontal().label(s.codec_label).show(ui, |ui| {
-                                if ui
-                                    .add(
-                                        Select::new(
-                                            "zc_codec",
-                                            &mut codec_idx,
-                                            &["H.264 (Low Latency)", "HEVC / H.265"],
-                                        )
-                                        .width(SELECT_W),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.codec = if codec_idx == 1 {
-                                        VideoCodec::Hevc
+                                    let eye_icon = if self.show_connect_password {
+                                        lucide::EYE_OFF
                                     } else {
-                                        VideoCodec::H264
+                                        lucide::EYE
                                     };
-                                    changed = true;
-                                }
+                                    let eye_btn = ui.add(
+                                        Button::new(s.show_pw_tooltip)
+                                            .icon(eye_icon)
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Icon),
+                                    );
+                                    tooltip(eye_btn.clone(), s.show_pw_tooltip);
+                                    if eye_btn.clicked() {
+                                        self.show_connect_password = !self.show_connect_password;
+                                    }
+                                });
                             });
 
-                            let mut fps_idx = match self.settings.target_fps {
-                                120 => 1,
-                                144 => 2,
-                                _ => 0,
-                            };
-                            Field::new().horizontal().label(s.fps_label).show(ui, |ui| {
-                                if ui
-                                    .add(
-                                        Select::new(
-                                            "zc_fps",
-                                            &mut fps_idx,
-                                            &["60 FPS", "120 FPS", "144 FPS"],
-                                        )
-                                        .width(SELECT_W),
+                        ui.add(FieldSeparator::new().content(s.section_stream));
+
+                        let mut codec_idx = match self.settings.codec {
+                            VideoCodec::H264 => 0,
+                            VideoCodec::Hevc => 1,
+                        };
+                        Field::new().horizontal().label(s.codec_label).show(ui, |ui| {
+                            if ui
+                                .add(
+                                    Select::new(
+                                        "zc_codec",
+                                        &mut codec_idx,
+                                        &["H.264 (Low Latency)", "HEVC / H.265"],
                                     )
-                                    .changed()
-                                {
-                                    self.settings.target_fps = match fps_idx {
-                                        1 => 120,
-                                        2 => 144,
-                                        _ => 60,
-                                    };
-                                    changed = true;
-                                }
-                            });
-
-                            let mut fec_idx = (self.settings.fec_parity as usize).min(2);
-                            Field::new().horizontal().label(s.fec_label).show(ui, |ui| {
-                                if ui
-                                    .add(
-                                        Select::new(
-                                            "zc_fec",
-                                            &mut fec_idx,
-                                            &[s.fec_lan, s.fec_balanced, s.fec_wifi],
-                                        )
-                                        .width(SELECT_W),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.fec_parity = fec_idx as u8;
-                                    changed = true;
-                                }
-                            });
-
-                            let mut bitrate_f = self.settings.target_bitrate_mbps as f32;
-                            Field::new()
-                                .horizontal()
-                                .label(s.bitrate_label)
-                                .show(ui, |ui| {
-                                    layout::row(ui, ITEM_GAP, |ui| {
-                                        if ui
-                                            .add(
-                                                Slider::new(&mut bitrate_f, 5.0..=100.0)
-                                                    .step(1.0)
-                                                    .label(s.bitrate_label),
-                                            )
-                                            .changed()
-                                        {
-                                            self.settings.target_bitrate_mbps =
-                                                bitrate_f.round() as u32;
-                                            changed = true;
-                                        }
-                                        ui.add(
-                                            Badge::new(format!(
-                                                "{} Mbps",
-                                                self.settings.target_bitrate_mbps
-                                            ))
-                                            .variant(BadgeVariant::Secondary),
-                                        );
-                                    });
-                                });
-
-                            Field::new()
-                                .horizontal()
-                                .label(s.audio_label)
-                                .description(s.audio_desc)
-                                .show(ui, |ui| {
-                                    if ui
-                                        .add(Switch::new(&mut self.settings.audio_enabled))
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                });
-
-                            Field::new()
-                                .horizontal()
-                                .label(s.vsync_label)
-                                .description(s.vsync_desc)
-                                .show(ui, |ui| {
-                                    if ui.add(Switch::new(&mut self.settings.vsync)).changed() {
-                                        changed = true;
-                                    }
-                                });
-
-                            Field::new()
-                                .horizontal()
-                                .label(s.auto_reconnect_label)
-                                .description(s.auto_reconnect_desc)
-                                .show(ui, |ui| {
-                                    if ui
-                                        .add(Switch::new(&mut self.settings.auto_reconnect))
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                });
-
-                            if changed {
-                                self.settings.save();
+                                    .width(CONTROL_W),
+                                )
+                                .changed()
+                            {
+                                self.settings.codec = if codec_idx == 1 {
+                                    VideoCodec::Hevc
+                                } else {
+                                    VideoCodec::H264
+                                };
+                                changed = true;
                             }
                         });
+
+                        let mut fps_idx = match self.settings.target_fps {
+                            120 => 1,
+                            144 => 2,
+                            _ => 0,
+                        };
+                        Field::new().horizontal().label(s.fps_label).show(ui, |ui| {
+                            if ui
+                                .add(
+                                    Select::new(
+                                        "zc_fps",
+                                        &mut fps_idx,
+                                        &["60 FPS", "120 FPS", "144 FPS"],
+                                    )
+                                    .width(CONTROL_W),
+                                )
+                                .changed()
+                            {
+                                self.settings.target_fps = match fps_idx {
+                                    1 => 120,
+                                    2 => 144,
+                                    _ => 60,
+                                };
+                                changed = true;
+                            }
+                        });
+
+                        let mut fec_idx = (self.settings.fec_parity as usize).min(2);
+                        Field::new().horizontal().label(s.fec_label).show(ui, |ui| {
+                            if ui
+                                .add(
+                                    Select::new(
+                                        "zc_fec",
+                                        &mut fec_idx,
+                                        &[s.fec_lan, s.fec_balanced, s.fec_wifi],
+                                    )
+                                    .width(CONTROL_W),
+                                )
+                                .changed()
+                            {
+                                self.settings.fec_parity = fec_idx as u8;
+                                changed = true;
+                            }
+                        });
+
+                        let mut bitrate_f = self.settings.target_bitrate_mbps as f32;
+                        Field::new()
+                            .horizontal()
+                            .label(s.bitrate_label)
+                            .show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        Slider::new(&mut bitrate_f, 5.0..=100.0)
+                                            .step(1.0)
+                                            .label(s.bitrate_label),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.target_bitrate_mbps = bitrate_f.round() as u32;
+                                    changed = true;
+                                }
+                                ui.add(
+                                    Badge::new(format!(
+                                        "{} Mbps",
+                                        self.settings.target_bitrate_mbps
+                                    ))
+                                    .variant(BadgeVariant::Secondary),
+                                );
+                            });
+
+                        Field::new()
+                            .horizontal()
+                            .label(s.audio_label)
+                            .description(s.audio_desc)
+                            .show(ui, |ui| {
+                                if ui
+                                    .add(Switch::new(&mut self.settings.audio_enabled))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+
+                        Field::new()
+                            .horizontal()
+                            .label(s.vsync_label)
+                            .description(s.vsync_desc)
+                            .show(ui, |ui| {
+                                if ui.add(Switch::new(&mut self.settings.vsync)).changed() {
+                                    changed = true;
+                                }
+                            });
+
+                        Field::new()
+                            .horizontal()
+                            .label(s.auto_reconnect_label)
+                            .description(s.auto_reconnect_desc)
+                            .show(ui, |ui| {
+                                if ui
+                                    .add(Switch::new(&mut self.settings.auto_reconnect))
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+
+                        if changed {
+                            self.settings.save();
+                        }
                     });
                 });
-            if do_connect {
-                self.trigger_connect(bridge);
-            }
+            });
         });
-    }
-
-    fn trigger_connect(&self, bridge: &SessionBridge) {
-        let s = tr(self.settings.language);
-        match self.settings.manual_addr.trim().parse::<SocketAddr>() {
-            Ok(addr) => {
-                bridge.connect(ConnectRequest {
-                    addr,
-                    host_key: addr.to_string(),
-                    password: self.settings.password.clone(),
-                    config: StreamConfig {
-                        monitor_index: 0,
-                        codec: self.settings.codec,
-                        target_bitrate_kbps: self.settings.target_bitrate_mbps * 1000,
-                        target_fps: self.settings.target_fps,
-                        fec_parity_packets: self.settings.fec_parity,
-                        audio_enabled: self.settings.audio_enabled,
-                    },
-                    auto_reconnect: self.settings.auto_reconnect,
-                });
-            }
-            Err(err) => {
-                *bridge.state.write() =
-                    ConnectionState::Error(format!("{}: {err}", s.err_invalid_addr));
-            }
-        }
     }
 
     fn draw_host_tab(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) {
         let s = tr(self.settings.language);
         let d = bridge.daemon_info.read().clone();
+
+        let parse_port = |text: &str| text.trim().parse::<u16>().ok().filter(|&p| p > 0);
+        let quic_port = parse_port(&self.host_quic_port_str);
+        let udp_port = parse_port(&self.host_udp_port_str);
+        let ports_valid = quic_port.is_some() && udp_port.is_some();
 
         let mut do_refresh = false;
         let mut do_start_host = false;
@@ -906,7 +1293,10 @@ impl AppUiState {
                                     do_stop_host = true;
                                 }
                             } else if ui
-                                .add(Button::new(s.start_host_btn).icon(lucide::PLAY))
+                                .add_enabled(
+                                    ports_valid,
+                                    Button::new(s.start_host_btn).icon(lucide::PLAY),
+                                )
                                 .clicked()
                             {
                                 do_start_host = true;
@@ -915,113 +1305,111 @@ impl AppUiState {
                     );
                 })
                 .show(ui, |ui| {
-                    layout::vstack(ui, CARD_GAP, |ui| {
-                        layout::space_between(
-                            ui,
-                            |ui| {
-                                layout::vstack(ui, COMPACT_GAP, |ui| {
-                                    card_title(ui, s.host_status_card_title);
-                                    card_description(ui, s.host_status_card_desc);
-                                });
-                            },
-                            |ui| {
-                                if d.online {
-                                    ui.add(
-                                        Badge::new(s.host_running_label)
-                                            .icon(lucide::WIFI)
-                                            .variant(BADGE_SUCCESS),
-                                    );
-                                } else {
-                                    ui.add(
-                                        Badge::new(s.host_stopped_label)
-                                            .variant(BadgeVariant::Outline),
-                                    );
-                                }
-                            },
-                        );
-
-                        separator(ui);
-
-                        let port = if d.online {
-                            d.quic_port
-                        } else {
-                            self.settings.host_quic_port
-                        };
-                        let lan_addr = format!("{}:{port}", self.lan_ip_cached);
-                        let recently_copied = self
-                            .copied_lan_until
-                            .is_some_and(|t| t > Instant::now());
-
-                        Field::new()
-                            .horizontal()
-                            .label(s.lan_address_label)
-                            .show(ui, |ui| {
-                                layout::row(ui, ITEM_GAP, |ui| {
-                                    ui.add(
-                                        Badge::new(&lan_addr).variant(BadgeVariant::Secondary),
-                                    );
-                                    let copy_btn = if recently_copied {
-                                        Button::new(s.copied_btn)
-                                            .icon(lucide::CHECK)
-                                            .variant(ButtonVariant::Outline)
-                                            .size(ButtonSize::Sm)
-                                    } else {
-                                        Button::new(s.copy_btn)
-                                            .icon(lucide::COPY)
-                                            .variant(ButtonVariant::Outline)
-                                            .size(ButtonSize::Sm)
-                                    };
-                                    if ui.add(copy_btn).clicked() {
-                                        ui.ctx().copy_text(lan_addr);
-                                        self.copied_lan_until =
-                                            Some(Instant::now() + Duration::from_secs(2));
-                                    }
-                                });
-                            });
-
-                        if d.online {
-                            let qos_text = d
-                                .qos_limit_bps
-                                .map(|b| format!("{:.1} Mbps", b as f64 / 1_000_000.0))
-                                .unwrap_or_else(|| s.qos_uncapped.to_string());
-                            let qos_variant = if d.qos_limit_bps.is_some() {
-                                BadgeVariant::from(BADGE_WARNING)
+                    card_header_with_action(
+                        ui,
+                        s.host_status_card_title,
+                        s.host_status_card_desc,
+                        |ui| {
+                            if d.online {
+                                ui.add(
+                                    Badge::new(s.host_running_label)
+                                        .icon(lucide::WIFI)
+                                        .variant(BADGE_SUCCESS),
+                                );
                             } else {
-                                BadgeVariant::Secondary
+                                ui.add(
+                                    Badge::new(s.host_stopped_label)
+                                        .variant(BadgeVariant::Outline),
+                                );
+                            }
+                        },
+                    );
+                    separator(ui);
+                    card_content(ui, |ui| {
+                        layout::vstack(ui, CARD_GAP, |ui| {
+                            let port = if d.online {
+                                d.quic_port
+                            } else {
+                                self.settings.host_quic_port
                             };
-                            layout::row(ui, CARD_GAP, |ui| {
-                                if !d.host_name.is_empty() {
+                            let lan_addr = format!("{}:{port}", self.lan_ip_cached);
+                            let recently_copied = self.is_copied(ui.ctx(), CopyTarget::LanAddr);
+
+                            Field::new()
+                                .horizontal()
+                                .label(s.lan_address_label)
+                                .show(ui, |ui| {
+                                    layout::row(ui, ITEM_GAP, |ui| {
+                                        ui.label(egui::RichText::new(&lan_addr).code());
+                                        let copy_btn = if recently_copied {
+                                            Button::new(s.copied_btn)
+                                                .icon(lucide::CHECK)
+                                                .variant(ButtonVariant::Outline)
+                                                .size(ButtonSize::Sm)
+                                        } else {
+                                            Button::new(s.copy_btn)
+                                                .icon(lucide::COPY)
+                                                .variant(ButtonVariant::Outline)
+                                                .size(ButtonSize::Sm)
+                                        };
+                                        if ui.add(copy_btn).clicked() {
+                                            self.set_copied(
+                                                ui.ctx(),
+                                                CopyTarget::LanAddr,
+                                                lan_addr,
+                                            );
+                                        }
+                                    });
+                                });
+
+                            if d.online {
+                                let qos_text = d
+                                    .qos_limit_bps
+                                    .map(|b| format!("{:.1} Mbps", b as f64 / 1_000_000.0))
+                                    .unwrap_or_else(|| s.qos_uncapped.to_string());
+                                let qos_variant = if d.qos_limit_bps.is_some() {
+                                    BadgeVariant::from(BADGE_WARNING)
+                                } else {
+                                    BadgeVariant::Secondary
+                                };
+                                layout::wrap_row(ui, ITEM_GAP, |ui| {
+                                    if !d.host_name.is_empty() {
+                                        ui.add(
+                                            Badge::new(format!(
+                                                "{}: {}",
+                                                s.host_name_label, d.host_name
+                                            ))
+                                            .variant(BadgeVariant::Secondary),
+                                        );
+                                    }
                                     ui.add(
-                                        Badge::new(&d.host_name).variant(BadgeVariant::Secondary),
+                                        Badge::new(format!(
+                                            "{}: {}",
+                                            s.active_streams_label, d.active_streams
+                                        ))
+                                        .variant(BadgeVariant::Outline),
                                     );
-                                }
-                                ui.add(
-                                    Badge::new(format!(
-                                        "{}: {}",
-                                        s.active_streams_label, d.active_streams
-                                    ))
-                                    .variant(BadgeVariant::Outline),
-                                );
-                                ui.add(
-                                    Badge::new(format!("{}: {qos_text}", s.qos_limit_label))
-                                        .variant(qos_variant),
-                                );
-                                ui.add(
-                                    Badge::new(format!(
-                                        "{}: {}",
-                                        s.tracked_folders_label, d.sync_folders
-                                    ))
-                                    .variant(BadgeVariant::Outline),
-                                );
-                            });
-                        }
+                                    ui.add(
+                                        Badge::new(format!("{}: {qos_text}", s.qos_limit_label))
+                                            .variant(qos_variant),
+                                    );
+                                    ui.add(
+                                        Badge::new(format!(
+                                            "{}: {}",
+                                            s.tracked_folders_label, d.sync_folders
+                                        ))
+                                        .variant(BadgeVariant::Outline),
+                                    );
+                                });
+                            }
+                        });
                     });
                 });
 
             Card::new().show(ui, |ui| {
-                layout::vstack(ui, CARD_GAP, |ui| {
-                    card_header(ui, s.host_config_title, s.host_config_desc);
-                    separator(ui);
+                card_header(ui, s.host_config_title, s.host_config_desc);
+                separator(ui);
+                card_content(ui, |ui| {
                     FieldGroup::new().show(ui, |ui| {
                         Field::new()
                             .horizontal()
@@ -1032,7 +1420,7 @@ impl AppUiState {
                                         .add(
                                             Input::new(&mut self.settings.host_password)
                                                 .password(!self.show_host_password)
-                                                .max_width(MONO_FIELD_W),
+                                                .max_width(PW_INPUT_W),
                                         )
                                         .changed()
                                     {
@@ -1043,41 +1431,42 @@ impl AppUiState {
                                     } else {
                                         lucide::EYE
                                     };
-                                    if ui
-                                        .add(
-                                            Button::new(s.show_pw_tooltip)
-                                                .icon(eye_icon)
-                                                .variant(ButtonVariant::Outline)
-                                                .size(ButtonSize::Icon),
-                                        )
-                                        .clicked()
-                                    {
+                                    let eye_btn = ui.add(
+                                        Button::new(s.show_pw_tooltip)
+                                            .icon(eye_icon)
+                                            .variant(ButtonVariant::Outline)
+                                            .size(ButtonSize::Icon),
+                                    );
+                                    tooltip(eye_btn.clone(), s.show_pw_tooltip);
+                                    if eye_btn.clicked() {
                                         self.show_host_password = !self.show_host_password;
                                     }
                                 });
                             });
 
-                        Field::new()
-                            .horizontal()
-                            .label(s.quic_port_label)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    Input::new(&mut self.host_quic_port_str)
-                                        .monospace(true)
-                                        .max_width(PORT_FIELD_W),
-                                );
-                            });
+                        let mut quic_field = Field::new().horizontal().label(s.quic_port_label);
+                        if quic_port.is_none() {
+                            quic_field = quic_field.invalid(true).error(s.err_invalid_port);
+                        }
+                        quic_field.show(ui, |ui| {
+                            ui.add(
+                                Input::new(&mut self.host_quic_port_str)
+                                    .monospace(true)
+                                    .max_width(PORT_FIELD_W),
+                            );
+                        });
 
-                        Field::new()
-                            .horizontal()
-                            .label(s.udp_port_label)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    Input::new(&mut self.host_udp_port_str)
-                                        .monospace(true)
-                                        .max_width(PORT_FIELD_W),
-                                );
-                            });
+                        let mut udp_field = Field::new().horizontal().label(s.udp_port_label);
+                        if udp_port.is_none() {
+                            udp_field = udp_field.invalid(true).error(s.err_invalid_port);
+                        }
+                        udp_field.show(ui, |ui| {
+                            ui.add(
+                                Input::new(&mut self.host_udp_port_str)
+                                    .monospace(true)
+                                    .max_width(PORT_FIELD_W),
+                            );
+                        });
                     });
                 });
             });
@@ -1097,17 +1486,9 @@ impl AppUiState {
         if do_stop_host {
             bridge.stop_local_host();
         }
-        if do_start_host {
-            let qp = self
-                .host_quic_port_str
-                .trim()
-                .parse::<u16>()
-                .unwrap_or(self.settings.host_quic_port);
-            let up = self
-                .host_udp_port_str
-                .trim()
-                .parse::<u16>()
-                .unwrap_or(self.settings.host_udp_port);
+        if do_start_host
+            && let (Some(qp), Some(up)) = (quic_port, udp_port)
+        {
             self.settings.host_quic_port = qp;
             self.settings.host_udp_port = up;
             self.settings.save();
@@ -1132,30 +1513,16 @@ impl AppUiState {
             }
 
             // Card 1: Ad-Hoc File Transfer
-            Card::new().show(ui, |ui| {
-                layout::vstack(ui, CARD_GAP, |ui| {
-                    card_header(ui, s.adhoc_title, s.adhoc_desc);
-                    separator(ui);
-                    Field::new().horizontal().label(s.file_path_label).show(ui, |ui| {
-                        layout::row(ui, ITEM_GAP, |ui| {
-                            ui.add(
-                                Input::new(&mut self.adhoc_file_path)
-                                    .monospace(true)
-                                    .max_width(MONO_FIELD_W)
-                                    .hint(s.file_path_hint),
-                            );
-                            if ui
-                                .add(
-                                    Button::new(s.browse_btn)
-                                        .icon(lucide::FOLDER_OPEN)
-                                        .variant(ButtonVariant::Outline),
-                                )
-                                .clicked()
-                                && let Some(picked) = rfd::FileDialog::new().pick_file()
-                            {
-                                self.adhoc_file_path = picked.display().to_string();
-                            }
-                            let can_send = d.online && !self.adhoc_file_path.trim().is_empty();
+            let can_send = d.online
+                && !self.adhoc_file_path.trim().is_empty()
+                && !self.sync_peer_addr.trim().is_empty();
+            let mut do_send_file = false;
+            Card::new()
+                .footer(|ui| {
+                    layout::space_between(
+                        ui,
+                        |_| {},
+                        |ui| {
                             if ui
                                 .add_enabled(
                                     can_send,
@@ -1163,60 +1530,129 @@ impl AppUiState {
                                 )
                                 .clicked()
                             {
-                                bridge.send_ipc(IpcRequest::TriggerAdHocSend {
-                                    peer_addr: self.sync_peer_addr.trim().to_string(),
-                                    password: self.settings.password.clone(),
-                                    file_path: PathBuf::from(self.adhoc_file_path.trim())
-                                        .display()
-                                        .to_string(),
+                                do_send_file = true;
+                            }
+                        },
+                    );
+                })
+                .show(ui, |ui| {
+                    card_header(ui, s.adhoc_title, s.adhoc_desc);
+                    separator(ui);
+                    card_content(ui, |ui| {
+                        layout::vstack(ui, CARD_GAP, |ui| {
+                            FieldGroup::new().show(ui, |ui| {
+                                Field::new()
+                                    .horizontal()
+                                    .label(s.adhoc_target_label)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Input::new(&mut self.sync_peer_addr)
+                                                .monospace(true)
+                                                .max_width(CONTROL_W)
+                                                .hint(s.host_addr_hint),
+                                        );
+                                    });
+
+                                Field::new()
+                                    .horizontal()
+                                    .label(s.file_path_label)
+                                    .show(ui, |ui| {
+                                        layout::row(ui, ITEM_GAP, |ui| {
+                                            ui.add(
+                                                Input::new(&mut self.adhoc_file_path)
+                                                    .monospace(true)
+                                                    .max_width(CONTROL_W)
+                                                    .hint(s.file_path_hint),
+                                            );
+                                            if ui
+                                                .add(
+                                                    Button::new(s.browse_btn)
+                                                        .icon(lucide::FOLDER_OPEN)
+                                                        .variant(ButtonVariant::Outline),
+                                                )
+                                                .clicked()
+                                                && let Some(picked) =
+                                                    rfd::FileDialog::new().pick_file()
+                                            {
+                                                self.adhoc_file_path =
+                                                    picked.display().to_string();
+                                            }
+                                        });
+                                    });
+                            });
+
+                            let tx_list: Vec<_> = bridge
+                                .active_sessions()
+                                .into_iter()
+                                .flat_map(|sess| sess.transfers.read().clone())
+                                .collect();
+                            if !tx_list.is_empty() {
+                                ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
+                                    for (idx, tx) in tx_list.iter().enumerate() {
+                                        if idx > 0 {
+                                            item_separator(ui);
+                                        }
+                                        let frac = if tx.total_bytes > 0 {
+                                            (tx.transferred_bytes as f32 / tx.total_bytes as f32)
+                                                .clamp(0.0, 1.0)
+                                        } else {
+                                            1.0
+                                        };
+                                        Item::new()
+                                            .id_salt(("zc_tx", idx))
+                                            .size(ItemSize::Sm)
+                                            .icon(lucide::FILE_UP)
+                                            .title(&tx.file_name)
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    Progress::new(frac)
+                                                        .desired_width(TRANSFER_PROGRESS_W),
+                                                );
+                                                if let Some(err) = &tx.error {
+                                                    ui.add(
+                                                        Badge::new(format!(
+                                                            "{}: {err}",
+                                                            s.transfer_failed
+                                                        ))
+                                                        .variant(BadgeVariant::Destructive),
+                                                    );
+                                                } else if tx.done {
+                                                    ui.add(
+                                                        Badge::new(s.transfer_done)
+                                                            .variant(BADGE_SUCCESS),
+                                                    );
+                                                } else {
+                                                    let pct = (frac * 100.0).round() as u32;
+                                                    ui.add(
+                                                        Badge::new(format!(
+                                                            "{} ({pct}%)",
+                                                            s.transfer_sending
+                                                        ))
+                                                        .variant(BadgeVariant::Secondary),
+                                                    );
+                                                }
+                                            });
+                                    }
                                 });
                             }
                         });
                     });
-
-                    let tx_list = bridge.transfers.read().clone();
-                    if !tx_list.is_empty() {
-                        ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
-                            for (idx, t) in tx_list.iter().enumerate() {
-                                if idx > 0 {
-                                    item_separator(ui);
-                                }
-                                let frac = if t.total_bytes > 0 {
-                                    (t.transferred_bytes as f32 / t.total_bytes as f32)
-                                        .clamp(0.0, 1.0)
-                                } else {
-                                    1.0
-                                };
-                                Item::new()
-                                    .size(ItemSize::Sm)
-                                    .icon(lucide::FILE_UP)
-                                    .title(&t.file_name)
-                                    .show(ui, |ui| {
-                                        ui.add(Progress::new(frac).desired_width(140.0));
-                                        if let Some(err) = &t.error {
-                                            ui.add(
-                                                Badge::new(format!("{}: {err}", s.transfer_failed))
-                                                    .variant(BadgeVariant::Destructive),
-                                            );
-                                        } else if t.done {
-                                            ui.add(
-                                                Badge::new(s.transfer_done).variant(BADGE_SUCCESS),
-                                            );
-                                        } else {
-                                            ui.add(
-                                                Badge::new(s.transfer_sending)
-                                                    .variant(BadgeVariant::Secondary),
-                                            );
-                                        }
-                                    });
-                            }
-                        });
-                    }
                 });
-            });
+            if do_send_file {
+                bridge.send_ipc(IpcRequest::TriggerAdHocSend {
+                    peer_addr: self.sync_peer_addr.trim().to_string(),
+                    password: self.settings.password.clone(),
+                    file_path: PathBuf::from(self.adhoc_file_path.trim())
+                        .display()
+                        .to_string(),
+                });
+            }
 
             // Card 2: Continuous Folder Sync
-            let can_add_sync = d.online && !self.sync_root_dir.trim().is_empty();
+            let can_add_sync = d.online
+                && !self.sync_folder_id.trim().is_empty()
+                && !self.sync_root_dir.trim().is_empty()
+                && !self.sync_peer_addr.trim().is_empty();
             let mut do_add_sync = false;
             Card::new()
                 .footer(|ui| {
@@ -1237,105 +1673,110 @@ impl AppUiState {
                     );
                 })
                 .show(ui, |ui| {
-                    layout::vstack(ui, CARD_GAP, |ui| {
-                        card_header(ui, s.folder_sync_title, s.folder_sync_desc);
-                        separator(ui);
-                        FieldGroup::new().show(ui, |ui| {
-                            Field::new()
-                                .horizontal()
-                                .label(s.folder_id_label)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        Input::new(&mut self.sync_folder_id)
-                                            .monospace(true)
-                                            .max_width(MONO_FIELD_W),
-                                    );
-                                });
-                            Field::new()
-                                .horizontal()
-                                .label(s.local_dir_label)
-                                .show(ui, |ui| {
-                                    layout::row(ui, ITEM_GAP, |ui| {
+                    card_header(ui, s.folder_sync_title, s.folder_sync_desc);
+                    separator(ui);
+                    card_content(ui, |ui| {
+                        layout::vstack(ui, CARD_GAP, |ui| {
+                            FieldGroup::new().show(ui, |ui| {
+                                Field::new()
+                                    .horizontal()
+                                    .label(s.folder_id_label)
+                                    .show(ui, |ui| {
                                         ui.add(
-                                            Input::new(&mut self.sync_root_dir)
+                                            Input::new(&mut self.sync_folder_id)
                                                 .monospace(true)
-                                                .max_width(MONO_FIELD_W)
-                                                .hint(s.local_dir_hint),
+                                                .max_width(CONTROL_W),
                                         );
-                                        if ui
-                                            .add(
-                                                Button::new(s.browse_btn)
-                                                    .icon(lucide::FOLDER_OPEN)
-                                                    .variant(ButtonVariant::Outline),
-                                            )
-                                            .clicked()
-                                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                                        {
-                                            self.sync_root_dir = dir.display().to_string();
-                                        }
                                     });
-                                });
-                            Field::new()
-                                .horizontal()
-                                .label(s.peer_addr_label)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        Input::new(&mut self.sync_peer_addr)
-                                            .monospace(true)
-                                            .max_width(MONO_FIELD_W),
-                                    );
-                                });
-                            Field::new()
-                                .horizontal()
-                                .label(s.sync_mode_label)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        Select::new(
-                                            "zc_sync_mode",
-                                            &mut self.sync_mode_idx,
-                                            &[s.sync_two_way, s.sync_send_only, s.sync_recv_only],
-                                        )
-                                        .width(SELECT_W),
-                                    );
-                                });
-                        });
-
-                        separator(ui);
-                        let folders = bridge.sync_folders.read().clone();
-                        if folders.is_empty() {
-                            muted_or_destructive_text(ui, s.no_sync_folders, false);
-                        } else {
-                            ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
-                                for (idx, f) in folders.iter().enumerate() {
-                                    if idx > 0 {
-                                        item_separator(ui);
-                                    }
-                                    Item::new()
-                                        .size(ItemSize::Sm)
-                                        .icon(lucide::FOLDER_OPEN)
-                                        .title(&f.folder_id)
-                                        .description(format!(
-                                            "{} ({}) — {} {}",
-                                            f.root_dir, f.mode, f.file_count, s.tracked_files_unit
-                                        ))
-                                        .show(ui, |ui| {
+                                Field::new()
+                                    .horizontal()
+                                    .label(s.local_dir_label)
+                                    .show(ui, |ui| {
+                                        layout::row(ui, ITEM_GAP, |ui| {
+                                            ui.add(
+                                                Input::new(&mut self.sync_root_dir)
+                                                    .monospace(true)
+                                                    .max_width(CONTROL_W)
+                                                    .hint(s.local_dir_hint),
+                                            );
                                             if ui
                                                 .add(
-                                                    Button::new(s.remove_btn)
-                                                        .icon(lucide::TRASH_2)
-                                                        .variant(DANGER_OUTLINE)
-                                                        .size(ButtonSize::Sm),
+                                                    Button::new(s.browse_btn)
+                                                        .icon(lucide::FOLDER_OPEN)
+                                                        .variant(ButtonVariant::Outline),
                                                 )
                                                 .clicked()
+                                                && let Some(dir) =
+                                                    rfd::FileDialog::new().pick_folder()
                                             {
-                                                bridge.send_ipc(IpcRequest::RemoveSyncFolder {
-                                                    folder_id: f.folder_id.clone(),
-                                                });
+                                                self.sync_root_dir = dir.display().to_string();
                                             }
                                         });
-                                }
+                                    });
+                                Field::new()
+                                    .horizontal()
+                                    .label(s.peer_addr_label)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Input::new(&mut self.sync_peer_addr)
+                                                .monospace(true)
+                                                .max_width(CONTROL_W)
+                                                .hint(s.host_addr_hint),
+                                        );
+                                    });
+                                Field::new()
+                                    .horizontal()
+                                    .label(s.sync_mode_label)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Select::new(
+                                                "zc_sync_mode",
+                                                &mut self.sync_mode_idx,
+                                                &[s.sync_two_way, s.sync_send_only, s.sync_recv_only],
+                                            )
+                                            .width(CONTROL_W),
+                                        );
+                                    });
                             });
-                        }
+
+                            separator(ui);
+                            let folders = bridge.sync_folders.read().clone();
+                            if folders.is_empty() {
+                                muted_or_destructive_text(ui, s.no_sync_folders, false);
+                            } else {
+                                ItemGroup::new().variant(ItemVariant::Outline).show(ui, |ui| {
+                                    for (idx, f) in folders.iter().enumerate() {
+                                        if idx > 0 {
+                                            item_separator(ui);
+                                        }
+                                        Item::new()
+                                            .id_salt(("zc_sync_folder", idx))
+                                            .size(ItemSize::Sm)
+                                            .icon(lucide::FOLDER_OPEN)
+                                            .title(&f.folder_id)
+                                            .description(format!(
+                                                "{} ({}) — {} {}",
+                                                f.root_dir, f.mode, f.file_count, s.tracked_files_unit
+                                            ))
+                                            .show(ui, |ui| {
+                                                if ui
+                                                    .add(
+                                                        Button::new(s.remove_btn)
+                                                            .icon(lucide::TRASH_2)
+                                                            .variant(DANGER_OUTLINE)
+                                                            .size(ButtonSize::Sm),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    bridge.send_ipc(IpcRequest::RemoveSyncFolder {
+                                                        folder_id: f.folder_id.clone(),
+                                                    });
+                                                }
+                                            });
+                                    }
+                                });
+                            }
+                        });
                     });
                 });
             if do_add_sync {
@@ -1357,10 +1798,13 @@ impl AppUiState {
 
     fn draw_obs_tab(&mut self, ui: &mut egui::Ui) {
         let s = tr(self.settings.language);
-        let plugin_path = obs_plugin_installed_path();
-        let installed = plugin_path.exists();
+        let obs_path_str = self.obs_plugin_path.display().to_string();
+        let installed = self.obs_installed;
+        let path_copied = self.is_copied(ui.ctx(), CopyTarget::ObsPath);
 
+        let mut do_refresh_obs = false;
         let mut do_install_obs = false;
+        let mut do_copy_obs_path = false;
         layout::vstack(ui, SECTION_GAP, |ui| {
             page_header(ui, s.obs_title, s.obs_desc);
 
@@ -1368,7 +1812,18 @@ impl AppUiState {
                 .footer(|ui| {
                     layout::space_between(
                         ui,
-                        |_| {},
+                        |ui| {
+                            if ui
+                                .add(
+                                    Button::new(s.refresh_btn)
+                                        .icon(lucide::REFRESH_CW)
+                                        .variant(ButtonVariant::Outline),
+                                )
+                                .clicked()
+                            {
+                                do_refresh_obs = true;
+                            }
+                        },
                         |ui| {
                             if ui
                                 .add(Button::new(s.obs_install_btn).icon(lucide::CLAPPERBOARD))
@@ -1380,84 +1835,95 @@ impl AppUiState {
                     );
                 })
                 .show(ui, |ui| {
-                    layout::vstack(ui, CARD_GAP, |ui| {
-                        layout::space_between(
-                            ui,
-                            |ui| {
-                                layout::vstack(ui, COMPACT_GAP, |ui| {
-                                    card_title(ui, s.obs_status_title);
-                                    card_description(ui, s.obs_status_desc);
+                    card_header_with_action(ui, s.obs_status_title, s.obs_status_desc, |ui| {
+                        if installed {
+                            ui.add(
+                                Badge::new(s.obs_installed_badge)
+                                    .icon(lucide::CHECK)
+                                    .variant(BADGE_SUCCESS),
+                            );
+                        } else {
+                            ui.add(Badge::new(s.obs_missing_badge).variant(BadgeVariant::Outline));
+                        }
+                    });
+                    separator(ui);
+                    card_content(ui, |ui| {
+                        layout::vstack(ui, CARD_GAP, |ui| {
+                            Field::new()
+                                .horizontal()
+                                .label(s.obs_plugin_path_label)
+                                .show(ui, |ui| {
+                                    if copyable_path_block(
+                                        ui,
+                                        &obs_path_str,
+                                        path_copied,
+                                        s.copy_path_tooltip,
+                                        s.copy_btn,
+                                        s.copied_btn,
+                                    ) {
+                                        do_copy_obs_path = true;
+                                    }
                                 });
-                            },
-                            |ui| {
-                                if installed {
+
+                            if let Some((ok, msg)) = &self.obs_install_feedback {
+                                if *ok {
                                     ui.add(
-                                        Badge::new(s.obs_installed_badge)
+                                        Alert::new()
                                             .icon(lucide::CHECK)
-                                            .variant(BADGE_SUCCESS),
+                                            .title(s.obs_installed_badge)
+                                            .description(msg),
                                     );
                                 } else {
                                     ui.add(
-                                        Badge::new(s.obs_missing_badge)
-                                            .variant(BadgeVariant::Outline),
+                                        Alert::new()
+                                            .variant(AlertVariant::Destructive)
+                                            .icon(lucide::CIRCLE_ALERT)
+                                            .title(s.err_prefix)
+                                            .description(msg),
                                     );
                                 }
-                            },
-                        );
-
-                        separator(ui);
-
-                        Field::new()
-                            .horizontal()
-                            .label(s.obs_plugin_path_label)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    Badge::new(plugin_path.display().to_string())
-                                        .variant(BadgeVariant::Secondary),
-                                );
-                            });
-
-                        if let Some((ok, msg)) = &self.obs_install_feedback {
-                            if *ok {
-                                ui.add(
-                                    Alert::new()
-                                        .icon(lucide::CHECK)
-                                        .title(s.obs_installed_badge)
-                                        .description(msg),
-                                );
-                            } else {
-                                ui.add(
-                                    Alert::new()
-                                        .variant(AlertVariant::Destructive)
-                                        .icon(lucide::CIRCLE_ALERT)
-                                        .title(s.err_prefix)
-                                        .description(msg),
-                                );
                             }
-                        }
+                        });
                     });
                 });
 
             Card::new().show(ui, |ui| {
-                layout::vstack(ui, CARD_GAP, |ui| {
-                    card_header(ui, s.obs_guide_title, s.obs_guide_desc);
-                    separator(ui);
+                card_header(ui, s.obs_guide_title, s.obs_guide_desc);
+                separator(ui);
+                card_content(ui, |ui| {
                     layout::vstack(ui, ITEM_GAP, |ui| {
-                        label(ui, s.obs_step_1);
-                        label(ui, s.obs_step_2);
-                        label(ui, s.obs_step_3);
-                        label(ui, s.obs_step_4);
+                        for (idx, step_text) in
+                            [s.obs_step_1, s.obs_step_2, s.obs_step_3, s.obs_step_4]
+                                .into_iter()
+                                .enumerate()
+                        {
+                            layout::row_top(ui, ITEM_GAP, |ui| {
+                                ui.add(
+                                    Badge::new((idx + 1).to_string())
+                                        .variant(BadgeVariant::Secondary),
+                                );
+                                label(ui, step_text);
+                            });
+                        }
                     });
                 });
             });
         });
 
+        if do_copy_obs_path {
+            self.set_copied(ui.ctx(), CopyTarget::ObsPath, obs_path_str);
+        }
+        if do_refresh_obs {
+            self.obs_installed = self.obs_plugin_path.exists();
+        }
         if do_install_obs {
             match install_obs_plugin_from_app() {
                 Ok(p) => {
+                    self.obs_installed = p.exists();
                     self.obs_install_feedback = Some((true, p.display().to_string()));
                 }
                 Err(err) => {
+                    self.obs_installed = self.obs_plugin_path.exists();
                     self.obs_install_feedback = Some((false, err));
                 }
             }
@@ -1466,13 +1932,17 @@ impl AppUiState {
 
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui, actions: &mut UiFrameActions) {
         let s = tr(self.settings.language);
+        let cfg_dir = self.config_dir_cached.clone();
+        let cfg_copied = self.is_copied(ui.ctx(), CopyTarget::ConfigDir);
+        let mut do_copy_cfg = false;
+
         layout::vstack(ui, SECTION_GAP, |ui| {
             page_header(ui, s.settings_title, s.settings_desc);
 
             Card::new().show(ui, |ui| {
-                layout::vstack(ui, CARD_GAP, |ui| {
-                    card_header(ui, s.appearance_title, s.appearance_desc);
-                    separator(ui);
+                card_header(ui, s.appearance_title, s.appearance_desc);
+                separator(ui);
+                card_content(ui, |ui| {
                     FieldGroup::new().show(ui, |ui| {
                         let mut lang_idx = match self.settings.language {
                             Language::Vi => 0,
@@ -1489,7 +1959,7 @@ impl AppUiState {
                                             &mut lang_idx,
                                             &[s.language_vi, s.language_en],
                                         )
-                                        .width(SELECT_W),
+                                        .width(CONTROL_W),
                                     )
                                     .changed()
                                 {
@@ -1517,7 +1987,7 @@ impl AppUiState {
                                         &mut theme_idx,
                                         &[s.theme_dark, s.theme_light, s.theme_system],
                                     )
-                                    .width(SELECT_W),
+                                    .width(CONTROL_W),
                                 )
                                 .changed()
                             {
@@ -1529,6 +1999,7 @@ impl AppUiState {
                                 self.settings.theme_mode = next_mode;
                                 self.settings.save();
                                 apply_theme_mode(ui.ctx(), next_mode);
+                                actions.new_theme_mode = Some(next_mode);
                             }
                         });
                     });
@@ -1536,38 +2007,619 @@ impl AppUiState {
             });
 
             Card::new().show(ui, |ui| {
-                layout::vstack(ui, CARD_GAP, |ui| {
-                    card_header(ui, s.shortcuts_title, s.shortcuts_desc);
-                    separator(ui);
-                    shortcut_row(ui, s.shortcut_mouse_lock, &["Ctrl", "Alt", "Shift"]);
-                    shortcut_row(ui, s.shortcut_toggle_hud, &["Ctrl", "Alt", "H"]);
+                card_header(ui, s.shortcuts_title, s.shortcuts_desc);
+                separator(ui);
+                card_content(ui, |ui| {
+                    layout::vstack(ui, CARD_GAP, |ui| {
+                        shortcut_row(ui, s.shortcut_mouse_lock, &["Ctrl", "Alt", "Shift"]);
+                        separator(ui);
+                        shortcut_row(ui, s.shortcut_toggle_hud, &["Ctrl", "Alt", "H"]);
+                    });
                 });
             });
 
             Card::new().show(ui, |ui| {
-                layout::vstack(ui, CARD_GAP, |ui| {
-                    card_header(ui, s.about_title, s.about_desc);
-                    separator(ui);
-                    let cfg_dir = HostIdentity::default_config_dir()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default();
-                    Field::new()
-                        .horizontal()
-                        .label(s.config_dir_label)
-                        .show(ui, |ui| {
-                            ui.add(Badge::new(cfg_dir).variant(BadgeVariant::Secondary));
+                card_header(ui, s.about_title, s.about_desc);
+                separator(ui);
+                card_content(ui, |ui| {
+                    layout::vstack(ui, CARD_GAP, |ui| {
+                        layout::row(ui, ITEM_GAP, |ui| {
+                            brand::draw_logo_mark(ui, 24.0);
+                            brand::draw_wordmark(ui, TextSize::Base);
+                            ui.add(
+                                Badge::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                    .variant(BadgeVariant::Secondary),
+                            );
                         });
+                        layout::wrap_row(ui, ITEM_GAP, |ui| {
+                            for tag in ["Pure Rust", "D3D11", "QUIC + UDP AEAD"] {
+                                ui.add(Badge::new(tag).variant(BadgeVariant::Secondary));
+                            }
+                        });
+                        Field::new()
+                            .horizontal()
+                            .label(s.config_dir_label)
+                            .show(ui, |ui| {
+                                if copyable_path_block(
+                                    ui,
+                                    &cfg_dir,
+                                    cfg_copied,
+                                    s.copy_path_tooltip,
+                                    s.copy_btn,
+                                    s.copied_btn,
+                                ) {
+                                    do_copy_cfg = true;
+                                }
+                            });
+                    });
                 });
             });
         });
+
+        if do_copy_cfg {
+            self.set_copied(ui.ctx(), CopyTarget::ConfigDir, cfg_dir);
+        }
     }
 }
 
+// =========================================================================
+// Dedicated Remote Desktop Window UI (1 window per Host, VNC-style HUD)
+// =========================================================================
+
+pub struct RemoteWindowUiState {
+    /// Always starts `true` on every new remote window so the toolbar is never lost.
+    pub hud_pinned: bool,
+    pub hud_hover_open: bool,
+    pub hud_hide_deadline: Option<Instant>,
+    pub hud_pinned_height_pts: f32,
+    pub mouse_locked: bool,
+    pub fullscreen: bool,
+    pub vsync: bool,
+    pub retry_password: String,
+    pub show_retry_password: bool,
+}
+
+impl RemoteWindowUiState {
+    pub fn new(vsync: bool, initial_password: String) -> Self {
+        Self {
+            hud_pinned: true,
+            hud_hover_open: false,
+            hud_hide_deadline: None,
+            hud_pinned_height_pts: 0.0,
+            mouse_locked: false,
+            fullscreen: false,
+            vsync,
+            retry_password: initial_password,
+            show_retry_password: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct RemoteFrameActions {
+    pub toggle_mouse_lock: Option<bool>,
+    pub toggle_fullscreen: Option<bool>,
+    pub close_window: bool,
+    pub vsync_changed: Option<bool>,
+}
+
+pub fn draw_remote_window_ui(
+    ui: &mut egui::Ui,
+    remote_ui: &mut RemoteWindowUiState,
+    session: &RemoteSessionHandle,
+    base_req: &ConnectRequest,
+    lang: Language,
+) -> RemoteFrameActions {
+    let mut actions = RemoteFrameActions::default();
+    let s = tr(lang);
+    let t = Theme::current(ui.ctx());
+    let p = t.palette();
+
+    let conn_state = session.state.read().clone();
+    let host_name = session.display_name.read().clone();
+    let metrics = session.metrics.read().clone();
+
+    // Top HUD toolbar (Docked when pinned, or Auto-hide pull-down handle + hover drawer when unpinned).
+    if remote_ui.hud_pinned {
+        let hud_resp = egui::Panel::top("zc_remote_hud")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.card)
+                    .inner_margin(Margin::symmetric(HUD_MARGIN_X, HUD_MARGIN_Y)),
+            )
+            .show(ui, |ui| {
+                draw_remote_toolbar_contents(
+                    ui,
+                    remote_ui,
+                    session,
+                    &host_name,
+                    &metrics,
+                    true,
+                    s,
+                    &mut actions,
+                );
+            });
+        let hud_rect = hud_resp.response.rect;
+        remote_ui.hud_pinned_height_pts = hud_rect.height();
+        ui.ctx().layer_painter(hud_resp.response.layer_id).hline(
+            hud_rect.x_range(),
+            hud_rect.bottom(),
+            Stroke::new(t.metrics.border, p.border),
+        );
+    } else {
+        remote_ui.hud_pinned_height_pts = 0.0;
+        let now = Instant::now();
+        let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        let in_top_hotzone = pointer_pos.is_some_and(|pos| pos.y <= HUD_EDGE_HOTZONE_Y);
+
+        if in_top_hotzone {
+            remote_ui.hud_hover_open = true;
+            remote_ui.hud_hide_deadline = None;
+        }
+
+        if remote_ui.hud_hover_open {
+            let area_resp = egui::Area::new(egui::Id::unique(("zc_remote_hud_float", session.id)))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, HUD_FLOATING_TOP_OFFSET])
+                .show(ui.ctx(), |ui| {
+                    Card::new().size(CardSize::Sm).show(ui, |ui| {
+                        card_content(ui, |ui| {
+                            draw_remote_toolbar_contents(
+                                ui,
+                                remote_ui,
+                                session,
+                                &host_name,
+                                &metrics,
+                                false,
+                                s,
+                                &mut actions,
+                            );
+                        });
+                    });
+                });
+
+            let hover_rect = area_resp.response.rect.expand(CARD_GAP);
+            let inside_drawer = pointer_pos.is_some_and(|pos| hover_rect.contains(pos));
+            if inside_drawer || in_top_hotzone {
+                remote_ui.hud_hide_deadline = None;
+            } else if let Some(deadline) = remote_ui.hud_hide_deadline {
+                if now >= deadline {
+                    remote_ui.hud_hover_open = false;
+                    remote_ui.hud_hide_deadline = None;
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(deadline.saturating_duration_since(now));
+                }
+            } else {
+                remote_ui.hud_hide_deadline = Some(now + HUD_AUTO_HIDE_DELAY);
+                ui.ctx().request_repaint_after(HUD_AUTO_HIDE_DELAY);
+            }
+        } else {
+            // Sleek centered top-edge pull-down handle pill so the user can always bring back the HUD.
+            let handle_resp =
+                egui::Area::new(egui::Id::unique(("zc_remote_hud_handle", session.id)))
+                    .anchor(egui::Align2::CENTER_TOP, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        let btn = ui.add(
+                            Button::new(format!("{} • {}", s.hud_controls, host_name))
+                                .icon(lucide::CHEVRON_DOWN)
+                                .variant(ButtonVariant::Secondary)
+                                .size(ButtonSize::Xs),
+                        );
+                        tooltip(btn.clone(), "Ctrl + Alt + H");
+                        if btn.hovered() || btn.clicked() {
+                            remote_ui.hud_hover_open = true;
+                            remote_ui.hud_hide_deadline = None;
+                        }
+                    });
+            let _ = handle_resp;
+        }
+    }
+
+    // Center overlays for Connecting / Waiting for first frame / Reconnecting / Error.
+    match &conn_state {
+        ConnectionState::Connecting => {
+            draw_status_spinner_overlay(
+                ui.ctx(),
+                session.id,
+                "connecting",
+                s.connecting_title,
+                &format!("{} ({})", host_name, session.addr),
+                s.connecting_desc,
+                s.cancel_btn,
+                &mut actions,
+            );
+        }
+        ConnectionState::Connected { .. } if metrics.width == 0 => {
+            draw_status_spinner_overlay(
+                ui.ctx(),
+                session.id,
+                "waiting_video",
+                s.waiting_video_title,
+                &format!("{} ({})", host_name, session.addr),
+                s.waiting_video_desc,
+                s.hud_disconnect,
+                &mut actions,
+            );
+        }
+        ConnectionState::Reconnecting {
+            host_name: rc_host,
+            attempt,
+            last_error,
+        } => {
+            let sub = format!("{rc_host} • {} #{attempt}", s.reconnecting_attempt);
+            draw_status_spinner_overlay(
+                ui.ctx(),
+                session.id,
+                "reconnecting",
+                s.reconnecting_title,
+                &sub,
+                last_error,
+                s.cancel_btn,
+                &mut actions,
+            );
+        }
+        ConnectionState::Error(err_msg) => {
+            let mut do_retry = false;
+            egui::Area::new(egui::Id::unique(("zc_remote_err", session.id)))
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(OVERLAY_CARD_W);
+                    Card::new()
+                        .footer(|ui| {
+                            layout::space_between(
+                                ui,
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(s.close_window_btn)
+                                                .variant(ButtonVariant::Outline),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.close_window = true;
+                                    }
+                                },
+                                |ui| {
+                                    if ui
+                                        .add(Button::new(s.retry_btn).icon(lucide::REFRESH_CW))
+                                        .clicked()
+                                    {
+                                        do_retry = true;
+                                    }
+                                },
+                            );
+                        })
+                        .show(ui, |ui| {
+                            card_content(ui, |ui| {
+                                layout::vstack(ui, CARD_GAP, |ui| {
+                                    ui.add(
+                                        Alert::new()
+                                            .variant(AlertVariant::Destructive)
+                                            .icon(lucide::CIRCLE_ALERT)
+                                            .title(s.err_title)
+                                            .description(err_msg),
+                                    );
+                                    Field::new().label(s.password_label).show(ui, |ui| {
+                                        layout::row(ui, ITEM_GAP, |ui| {
+                                            ui.add(
+                                                Input::new(&mut remote_ui.retry_password)
+                                                    .password(!remote_ui.show_retry_password)
+                                                    .max_width(PW_INPUT_W),
+                                            );
+                                            let eye_icon = if remote_ui.show_retry_password {
+                                                lucide::EYE_OFF
+                                            } else {
+                                                lucide::EYE
+                                            };
+                                            if ui
+                                                .add(
+                                                    Button::new(s.show_pw_tooltip)
+                                                        .icon(eye_icon)
+                                                        .variant(ButtonVariant::Outline)
+                                                        .size(ButtonSize::Icon),
+                                                )
+                                                .clicked()
+                                            {
+                                                remote_ui.show_retry_password =
+                                                    !remote_ui.show_retry_password;
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        });
+                });
+            if do_retry {
+                let mut retry_req = base_req.clone();
+                retry_req.password = remote_ui.retry_password.clone();
+                session.reconnect(retry_req);
+            }
+        }
+        _ => {}
+    }
+
+    // Floating transfer toast when files are dropped onto this remote viewport.
+    let active_tx: Vec<_> = session
+        .transfers
+        .read()
+        .iter()
+        .filter(|t| !t.done || t.error.is_some())
+        .cloned()
+        .collect();
+    if !active_tx.is_empty() {
+        egui::Area::new(egui::Id::unique(("zc_remote_transfers", session.id)))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-TOAST_OFFSET, -TOAST_OFFSET])
+            .show(ui.ctx(), |ui| {
+                ui.set_width(TOAST_WIDTH);
+                Card::new().show(ui, |ui| {
+                    card_content(ui, |ui| {
+                        layout::vstack(ui, ITEM_GAP, |ui| {
+                            card_title(ui, s.hud_transfers_title);
+                            for tx in active_tx {
+                                let frac = if tx.total_bytes > 0 {
+                                    (tx.transferred_bytes as f32 / tx.total_bytes as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                };
+                                layout::vstack(ui, COMPACT_GAP, |ui| {
+                                    label(ui, &tx.file_name);
+                                    if let Some(err) = &tx.error {
+                                        muted_or_destructive_text(ui, err, true);
+                                    } else {
+                                        ui.add(Progress::new(frac));
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_remote_toolbar_contents(
+    ui: &mut egui::Ui,
+    remote_ui: &mut RemoteWindowUiState,
+    session: &RemoteSessionHandle,
+    host_name: &str,
+    metrics: &crate::session::SessionMetrics,
+    is_pinned: bool,
+    s: &crate::i18n::Strings,
+    actions: &mut RemoteFrameActions,
+) {
+    layout::space_between(
+        ui,
+        |ui| {
+            layout::row(ui, ITEM_GAP, |ui| {
+                brand::draw_logo_mark(ui, 18.0);
+                card_title(ui, host_name);
+                ui.add(
+                    Badge::new(format!(
+                        "{}x{} • {:.1} FPS",
+                        metrics.width, metrics.height, metrics.fps
+                    ))
+                    .variant(BadgeVariant::Secondary),
+                );
+                ui.add(
+                    Badge::new(format!(
+                        "RTT {:.1} ms • Dec {:.1} ms",
+                        metrics.rtt_ms, metrics.decode_ms
+                    ))
+                    .variant(BADGE_TELEMETRY),
+                );
+
+                if metrics.monitors.len() > 1 {
+                    ui.add(Separator::new().vertical());
+                    for mon in &metrics.monitors {
+                        let selected = mon.index == metrics.active_monitor;
+                        let variant = if selected {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Ghost
+                        };
+                        if ui
+                            .add(
+                                Button::new(format!("{} {}", s.monitor_prefix, mon.index + 1))
+                                    .variant(variant)
+                                    .size(ButtonSize::Sm),
+                            )
+                            .clicked()
+                        {
+                            session.switch_monitor(mon.index);
+                        }
+                    }
+                }
+            });
+        },
+        |ui| {
+            layout::row(ui, ITEM_GAP, |ui| {
+                let fs_icon = if remote_ui.fullscreen {
+                    lucide::MINIMIZE
+                } else {
+                    lucide::MAXIMIZE
+                };
+                let fs_tip = if remote_ui.fullscreen {
+                    s.hud_exit_fullscreen
+                } else {
+                    s.hud_fullscreen
+                };
+                let fs_resp = ui.add(
+                    Button::new(fs_tip)
+                        .icon(fs_icon)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::IconSm),
+                );
+                tooltip(fs_resp.clone(), &format!("{fs_tip} (F11)"));
+                if fs_resp.clicked() {
+                    actions.toggle_fullscreen = Some(!remote_ui.fullscreen);
+                }
+
+                let lock_lbl = if remote_ui.mouse_locked {
+                    s.hud_unlock_mouse
+                } else {
+                    s.hud_lock_mouse
+                };
+                let lock_icon = if remote_ui.mouse_locked {
+                    lucide::UNLOCK
+                } else {
+                    lucide::LOCK
+                };
+                let lock_resp = ui.add(
+                    Button::new(lock_lbl)
+                        .icon(lock_icon)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Sm),
+                );
+                tooltip(lock_resp.clone(), "Ctrl + Alt + Shift");
+                if lock_resp.clicked() {
+                    actions.toggle_mouse_lock = Some(!remote_ui.mouse_locked);
+                }
+
+                let vsync_lbl = label(ui, s.hud_vsync);
+                let vsync_sw = ui
+                    .add(Switch::new(&mut remote_ui.vsync).size(SwitchSize::Sm))
+                    .labelled_by(vsync_lbl.id);
+                if vsync_sw.changed() {
+                    actions.vsync_changed = Some(remote_ui.vsync);
+                }
+
+                let (pin_lbl, pin_icon, pin_tip) = if is_pinned {
+                    (s.hud_autohide, lucide::PIN_OFF, "Ctrl + Alt + H")
+                } else {
+                    (s.hud_pin, lucide::PIN, "Ctrl + Alt + H")
+                };
+                let pin_resp = ui.add(
+                    Button::new(pin_lbl)
+                        .icon(pin_icon)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ButtonSize::Sm),
+                );
+                tooltip(pin_resp.clone(), pin_tip);
+                if pin_resp.clicked() {
+                    remote_ui.hud_pinned = !is_pinned;
+                    remote_ui.hud_hover_open = false;
+                    remote_ui.hud_hide_deadline = None;
+                }
+
+                if ui
+                    .add(
+                        Button::new(s.hud_disconnect)
+                            .variant(ButtonVariant::Destructive)
+                            .size(ButtonSize::Sm),
+                    )
+                    .clicked()
+                {
+                    actions.toggle_mouse_lock = Some(false);
+                    actions.close_window = true;
+                }
+            });
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_status_spinner_overlay(
+    ctx: &egui::Context,
+    session_id: SessionId,
+    salt: &str,
+    title: &str,
+    subtitle: &str,
+    detail: &str,
+    cancel_label: &str,
+    actions: &mut RemoteFrameActions,
+) {
+    egui::Area::new(egui::Id::unique(("zc_remote_overlay", session_id, salt)))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(OVERLAY_CARD_W);
+            Card::new()
+                .footer(|ui| {
+                    layout::space_between(
+                        ui,
+                        |_| {},
+                        |ui| {
+                            if ui
+                                .add(Button::new(cancel_label).variant(ButtonVariant::Outline))
+                                .clicked()
+                            {
+                                actions.close_window = true;
+                            }
+                        },
+                    );
+                })
+                .show(ui, |ui| {
+                    card_content(ui, |ui| {
+                        layout::vstack(ui, CARD_GAP, |ui| {
+                            layout::row(ui, CARD_GAP, |ui| {
+                                ui.add(Spinner::new().size(SPINNER_LG_PX));
+                                layout::vstack(ui, COMPACT_GAP, |ui| {
+                                    card_title(ui, title);
+                                    card_description(ui, subtitle);
+                                });
+                            });
+                            if !detail.is_empty() {
+                                muted_or_destructive_text(ui, detail, false);
+                            }
+                        });
+                    });
+                });
+        });
+}
+
 fn page_header(ui: &mut egui::Ui, title: &str, desc: &str) {
+    let title_recipe = Recipe {
+        text_size: Prop::fixed(TextSize::Lg),
+        weight: Prop::fixed(Weight::Semibold),
+        ..Recipe::default()
+    };
     layout::vstack(ui, COMPACT_GAP, |ui| {
-        card_title(ui, title);
-        field_description(ui, desc);
+        TextLook::resolve(ui, &[&title_recipe], State::NONE)
+            .heading(true)
+            .label(ui, title, TextWrapMode::Wrap);
+        muted_or_destructive_text(ui, desc, false);
     });
+}
+
+fn copyable_path_block(
+    ui: &mut egui::Ui,
+    path: &str,
+    copied: bool,
+    copy_tooltip: &str,
+    copy_label: &str,
+    copied_label: &str,
+) -> bool {
+    let mut clicked = false;
+    layout::space_between(
+        ui,
+        |ui| {
+            layout::vstack(ui, 0.0, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(path).code()).wrap());
+            });
+        },
+        |ui| {
+            let btn = if copied {
+                Button::new(copied_label)
+                    .icon(lucide::CHECK)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+            } else {
+                Button::new(copy_label)
+                    .icon(lucide::COPY)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+            };
+            let resp = ui.add(btn);
+            tooltip(resp.clone(), copy_tooltip);
+            if resp.clicked() {
+                clicked = true;
+            }
+        },
+    );
+    clicked
 }
 
 fn shortcut_row(ui: &mut egui::Ui, action_desc: &str, keys: &[&str]) {
@@ -1603,10 +2655,6 @@ fn muted_or_destructive_text(ui: &mut egui::Ui, text: &str, destructive: bool) {
     };
     TextLook::resolve(ui, &[&recipe], State::NONE).label(ui, text, TextWrapMode::Wrap);
 }
-
-/// Keeps `CornerRadius` / `unused` imports clean if needed; helper unused-import guard is avoided.
-#[allow(dead_code)]
-fn _keep_radius_import_clean(_: CornerRadius) {}
 
 /// Converts a `winit::keyboard::PhysicalKey` into a Windows hardware scancode + extended E0 flag.
 pub fn physical_key_to_scancode(key: PhysicalKey) -> Option<(u16, bool)> {
@@ -1731,4 +2779,371 @@ pub fn make_abs_mouse_event(
         x_norm: (nx * 65535.0).round() as u16,
         y_norm: (ny * 65535.0).round() as u16,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use zerocast_net::DiscoveredHost;
+    use zerocast_protocol::{MonitorInfo, SyncFolderSummary};
+
+    use crate::session::{DaemonStatusInfo, TransferStatus};
+    use crate::settings::SavedHost;
+    use crate::theme::setup_theme;
+
+    fn run_passes(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        state: &mut AppUiState,
+        bridge: &SessionBridge,
+        passes: usize,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut last_shapes = Vec::new();
+        for _ in 0..passes {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = state.draw(ui, bridge);
+            });
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        last_shapes
+    }
+
+    fn run_remote_passes(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        remote_ui: &mut RemoteWindowUiState,
+        session: &RemoteSessionHandle,
+        base_req: &ConnectRequest,
+        lang: Language,
+        passes: usize,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut last_shapes = Vec::new();
+        for _ in 0..passes {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = draw_remote_window_ui(ui, remote_ui, session, base_req, lang);
+            });
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        last_shapes
+    }
+
+    fn make_test_state(lang: Language, mode: ThemeMode) -> AppUiState {
+        let mut state = AppUiState::default();
+        state.settings.language = lang;
+        state.settings.theme_mode = mode;
+        state.lan_ip_cached = "192.168.1.50".to_string();
+        state.config_dir_cached = r"C:\Users\Test\AppData\Roaming\ZeroCast".to_string();
+        state
+    }
+
+    #[test]
+    fn parse_host_addr_accepts_bare_ip_and_port() {
+        assert_eq!(
+            parse_host_addr("192.168.9.171").unwrap(),
+            "192.168.9.171:27800".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_host_addr("192.168.9.171:27900").unwrap(),
+            "192.168.9.171:27900".parse::<SocketAddr>().unwrap()
+        );
+        assert!(parse_host_addr("").is_err());
+    }
+
+    #[test]
+    fn all_tabs_render_without_panics_across_themes_and_languages() {
+        let tabs = [
+            DashboardTab::RemoteDesktop,
+            DashboardTab::HostMode,
+            DashboardTab::FilesAndSync,
+            DashboardTab::ObsPlugin,
+            DashboardTab::Settings,
+        ];
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for lang in [Language::Vi, Language::En] {
+                let ctx = egui::Context::default();
+                setup_theme(&ctx, mode);
+                let bridge = SessionBridge::new_for_test();
+                *bridge.discovered.write() = vec![DiscoveredHost {
+                    service_fullname: "Workstation-GPU._zerocast._udp.local.".to_string(),
+                    host_name: "Workstation-GPU".to_string(),
+                    addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))],
+                    port: 27800,
+                    monitors: 2,
+                    cert_fp_prefix: "a1b2c3d4".to_string(),
+                    protocol_ver: 1,
+                }];
+                let sess1 = bridge.new_mock_session_for_test(
+                    "192.168.1.10:27800".parse().unwrap(),
+                    "Workstation-GPU",
+                    ConnectionState::Connected {
+                        host_name: "Workstation-GPU".to_string(),
+                    },
+                );
+                let _sess2 = bridge.new_mock_session_for_test(
+                    "192.168.1.20:27800".parse().unwrap(),
+                    "RenderNode-02",
+                    ConnectionState::Connecting,
+                );
+                *sess1.transfers.write() = vec![
+                    TransferStatus {
+                        transfer_id: "t1".into(),
+                        file_name: "demo.zip".into(),
+                        transferred_bytes: 500,
+                        total_bytes: 1000,
+                        done: false,
+                        error: None,
+                    },
+                    TransferStatus {
+                        transfer_id: "t2".into(),
+                        file_name: "done.png".into(),
+                        transferred_bytes: 256,
+                        total_bytes: 256,
+                        done: true,
+                        error: None,
+                    },
+                ];
+                *bridge.daemon_info.write() = DaemonStatusInfo {
+                    queried: true,
+                    online: true,
+                    host_name: "LocalHost".to_string(),
+                    quic_port: 27800,
+                    active_streams: 2,
+                    qos_limit_bps: Some(15_000_000),
+                    sync_folders: 1,
+                    last_error: None,
+                };
+                *bridge.sync_folders.write() = vec![SyncFolderSummary {
+                    folder_id: "assets".to_string(),
+                    root_dir: r"D:\Projects\Assets".to_string(),
+                    mode: "two-way".to_string(),
+                    peer_addr: "192.168.1.10:27800".to_string(),
+                    file_count: 42,
+                }];
+
+                let mut state = make_test_state(lang, mode);
+                state.settings.saved_hosts.push(SavedHost {
+                    name: "Studio-Archive".to_string(),
+                    addr: "192.168.1.99:27800".to_string(),
+                    remember_password: true,
+                    saved_password: Some("secret".to_string()),
+                    monitors: 1,
+                    last_connected_unix: 100,
+                });
+
+                for tab in tabs {
+                    state.active_tab = tab;
+                    let shapes =
+                        run_passes(&ctx, egui::vec2(1280.0, 780.0), &mut state, &bridge, 3);
+                    assert!(!shapes.is_empty(), "tab {tab:?} produced no shapes");
+                }
+
+                // Also test VNC Authentication Dialog rendering cleanly.
+                state.active_tab = DashboardTab::RemoteDesktop;
+                state.open_auth_dialog(
+                    "RenderNode-02".to_string(),
+                    "192.168.1.20:27800".to_string(),
+                    1,
+                );
+                let dlg_shapes =
+                    run_passes(&ctx, egui::vec2(1280.0, 780.0), &mut state, &bridge, 3);
+                assert!(!dlg_shapes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn wide_and_min_sizes_constrain_cards_and_handle_all_remote_window_states() {
+        let ctx = egui::Context::default();
+        setup_theme(&ctx, ThemeMode::Dark);
+        let bridge = SessionBridge::new_for_test();
+        let mut state = make_test_state(Language::Vi, ThemeMode::Dark);
+
+        // Wide window (1600x900): verify CentralPanel content cards are capped to CONTENT_MAX_WIDTH.
+        state.active_tab = DashboardTab::RemoteDesktop;
+        let shapes = run_passes(&ctx, egui::vec2(1600.0, 900.0), &mut state, &bridge, 3);
+        let mut found_capped_card = false;
+        for clipped in &shapes {
+            let bounds = clipped.shape.visual_bounding_rect();
+            if bounds.min.x >= SIDEBAR_WIDTH
+                && bounds.width() >= 600.0
+                && bounds.width() <= CONTENT_MAX_WIDTH + 2.0
+            {
+                found_capped_card = true;
+            }
+        }
+        assert!(
+            found_capped_card,
+            "expected CentralPanel cards to be capped around CONTENT_MAX_WIDTH ({CONTENT_MAX_WIDTH}) and >= 600px wide"
+        );
+
+        // Minimum window size (960x640) + invalid port error state in HostMode
+        state.active_tab = DashboardTab::HostMode;
+        state.host_quic_port_str = "99999".to_string();
+        state.host_udp_port_str = "0".to_string();
+        run_passes(&ctx, egui::vec2(960.0, 640.0), &mut state, &bridge, 3);
+
+        // Dedicated Remote Window UI across all states & HUD modes
+        let remote_ctx = egui::Context::default();
+        setup_theme(&remote_ctx, ThemeMode::Dark);
+        let addr: SocketAddr = "192.168.1.10:27800".parse().unwrap();
+        let sess = bridge.new_mock_session_for_test(
+            addr,
+            "Studio-PC",
+            ConnectionState::Connecting,
+        );
+        let base_req = state.build_connect_request(addr, "zerocast".to_string());
+        let mut remote_ui = RemoteWindowUiState::new(false, "zerocast".to_string());
+        assert!(remote_ui.hud_pinned, "new remote window HUD must start pinned");
+
+        // 1. Connecting overlay
+        run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+
+        // 2. Connected but waiting for first video frame (width == 0)
+        *sess.state.write() = ConnectionState::Connected {
+            host_name: "Studio-PC".to_string(),
+        };
+        run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+
+        // 3. Error state with inline password retry
+        *sess.state.write() = ConnectionState::Error("Authentication failed".to_string());
+        run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+
+        // 4. Reconnecting modal
+        *sess.state.write() = ConnectionState::Reconnecting {
+            host_name: "Studio-PC".to_string(),
+            attempt: 2,
+            last_error: "QUIC timeout".to_string(),
+        };
+        run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+
+        // 5. Connected with live stream, 2 monitors, transfer toast, and all 3 HUD modes
+        *sess.state.write() = ConnectionState::Connected {
+            host_name: "Studio-PC".to_string(),
+        };
+        *sess.metrics.write() = crate::session::SessionMetrics {
+            fps: 119.8,
+            rtt_ms: 1.4,
+            decode_ms: 0.9,
+            width: 2560,
+            height: 1440,
+            codec: Some(VideoCodec::H264),
+            monitors: vec![
+                MonitorInfo {
+                    index: 0,
+                    name: "Primary".into(),
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 144,
+                    is_primary: true,
+                    origin_x: 0,
+                    origin_y: 0,
+                },
+                MonitorInfo {
+                    index: 1,
+                    name: "Secondary".into(),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    is_primary: false,
+                    origin_x: 2560,
+                    origin_y: 0,
+                },
+            ],
+            active_monitor: 0,
+        };
+        *sess.transfers.write() = vec![TransferStatus {
+            transfer_id: "tx-hud".into(),
+            file_name: "capture.mkv".into(),
+            transferred_bytes: 250,
+            total_bytes: 1000,
+            done: false,
+            error: None,
+        }];
+
+        // Pinned HUD
+        remote_ui.hud_pinned = true;
+        let pinned_shapes = run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+        assert!(!pinned_shapes.is_empty());
+        assert!(remote_ui.hud_pinned_height_pts > 20.0);
+
+        // Unpinned HUD -> pull-down handle pill
+        remote_ui.hud_pinned = false;
+        remote_ui.hud_hover_open = false;
+        let handle_shapes = run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+        assert!(!handle_shapes.is_empty());
+        assert_eq!(remote_ui.hud_pinned_height_pts, 0.0);
+
+        // Unpinned HUD + hover open -> floating toolbar
+        remote_ui.hud_hover_open = true;
+        let float_shapes = run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+        assert!(!float_shapes.is_empty());
+    }
 }

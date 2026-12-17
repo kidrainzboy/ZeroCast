@@ -346,11 +346,18 @@ async fn stream_single_session(
     let mut reassembler = VideoReassembler::new();
     let mut left_plane: Vec<f32> = Vec::with_capacity(960);
     let mut right_plane: Vec<f32> = Vec::with_capacity(960);
+    let mut received_frame = false;
+    let mut idr_tick = tokio::time::interval(Duration::from_millis(500));
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = reload_notify.notified() => break,
+            _ = idr_tick.tick(), if !received_frame => {
+                let _ = udp.send_feedback(token, &FeedbackPayload::ClientHelloHolePunch).await;
+                let _ = udp.send_feedback(token, &FeedbackPayload::RequestIdr { last_good_frame: 0 }).await;
+                let _ = send_control_frame(&mut client.control_send, &ControlMessage::RequestIdr { last_good_frame: 0 }).await;
+            }
             pkt = udp.recv_packet() => {
                 let (hdr, payload, _) = pkt.map_err(|e| e.to_string())?;
                 match hdr.packet_type {
@@ -393,6 +400,7 @@ async fn stream_single_session(
                                             }
                                         }
                                         if let Ok(mut cpu) = staging_reader.read_nv12(&gpu.texture, 0, gpu.pts_us) {
+                                            received_frame = true;
                                             dims.0.store(cpu.width, Ordering::Relaxed);
                                             dims.1.store(cpu.height, Ordering::Relaxed);
                                             if let Some(api) = get_obs_api() {

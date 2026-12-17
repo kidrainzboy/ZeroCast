@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot "dist"
 $PortableDir = Join-Path $DistDir "portable"
-$Version = "0.1.0"
+$Version = "0.2.0"
 
 Push-Location $RepoRoot
 try {
@@ -32,12 +32,13 @@ try {
     if (Test-Path $PortableDir) {
         Remove-Item -Recurse -Force $PortableDir
     }
-    New-Item -ItemType Directory -Force -Path (Join-Path $PortableDir "obs-plugin") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $PortableDir "obs-plugin\data\locale") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $PortableDir "scripts") | Out-Null
 
     Copy-Item -Force $AppExe $PortableDir
     Copy-Item -Force $DaemonExe $PortableDir
-    Copy-Item -Force $ObsDll (Join-Path $PortableDir "obs-plugin\zerocast_obs.dll")
+    Copy-Item -Force $ObsDll (Join-Path $PortableDir "obs-plugin\zerocast-obs.dll")
+    Copy-Item -Force (Join-Path $RepoRoot "crates\zerocast-obs\data\locale\en-US.ini") (Join-Path $PortableDir "obs-plugin\data\locale\en-US.ini")
     Copy-Item -Force (Join-Path $RepoRoot "README.md") $PortableDir
     Copy-Item -Force (Join-Path $RepoRoot "scripts\install-obs-plugin.ps1") (Join-Path $PortableDir "scripts")
 

@@ -99,7 +99,19 @@ pub struct UdpTransport {
 
 impl UdpTransport {
     pub async fn bind(addr: SocketAddr) -> Result<Self, NetError> {
-        let socket = UdpSocket::bind(addr).await?;
+        let domain = if addr.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        sock.set_nonblocking(true)?;
+        // Enlarge OS UDP buffers so large IDR keyframe bursts don't drop on default 64 KB Winsock queues.
+        let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+        sock.bind(&addr.into())?;
+        let std_sock: std::net::UdpSocket = sock.into();
+        let socket = UdpSocket::from_std(std_sock)?;
         Ok(Self {
             socket: Arc::new(socket),
             sessions: RwLock::new(HashMap::new()),
@@ -189,7 +201,10 @@ impl UdpTransport {
         let count = chunks.len();
 
         let mut payload = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
-        for chunk in chunks {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            if idx > 0 && idx % 32 == 0 {
+                tokio::task::yield_now().await;
+            }
             payload.clear();
             payload.extend_from_slice(&chunk.header.encode());
             payload.extend_from_slice(&chunk.payload);

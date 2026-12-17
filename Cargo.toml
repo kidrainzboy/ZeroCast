@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -53,6 +53,7 @@ egui_extras = { version = "0.38.1", default-features = false }
 shadcn-egui = { version = "0.10.1", features = ["font-jetbrains-mono"] }
 rfd = "0.18"
 winresource = "0.1"
+socket2 = "0.5"
 raw-window-handle = "0.6"
 notify = "8"
 rusqlite = { version = "0.32", features = ["bundled"] }

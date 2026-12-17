@@ -341,30 +341,47 @@ fn run_monitor_encode_loop(
         info!(monitor_index, w, h, fps, ?codec, "started 1-to-N monitor encode pipeline");
 
         let mut consecutive_timeouts = 0u32;
+        let mut has_sent_frame = false;
+        let mut consecutive_encode_errors = 0u32;
         while !stop_flag.load(Ordering::Acquire) {
             let tick_start = std::time::Instant::now();
             match capturer.acquire_frame(16) {
                 Ok(CaptureOutcome::Frame { texture, pts_us, .. }) => {
                     backoff_ms = 150;
                     consecutive_timeouts = 0;
-                    let force_idr = idr_flag.swap(false, Ordering::AcqRel);
-                    match converter.convert(&texture) {
-                        Ok(nv12_tex) => match encoder.encode_nv12(nv12_tex, pts_us, force_idr) {
-                            Ok(Some(encoded)) => {
-                                let _ = tx.send(encoded);
-                            }
-                            Ok(None) => {}
-                            Err(err) => {
-                                warn!(?err, "MF encode error");
-                            }
-                        },
-                        Err(err) => {
-                            warn!(?err, "BGRA->NV12 conversion error");
-                        }
+                    let force_idr = idr_flag.swap(false, Ordering::AcqRel) || !has_sent_frame;
+                    if encode_and_broadcast(
+                        &mut converter,
+                        &mut encoder,
+                        &texture,
+                        pts_us,
+                        force_idr,
+                        &tx,
+                        &mut has_sent_frame,
+                        &mut consecutive_encode_errors,
+                    ) {
+                        break;
                     }
                 }
                 Ok(CaptureOutcome::Timeout) => {
                     consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                    if (idr_flag.load(Ordering::Acquire) || !has_sent_frame)
+                        && let Some((tex, _, _, pts_us)) = capturer.last_frame()
+                    {
+                        idr_flag.store(false, Ordering::Release);
+                        if encode_and_broadcast(
+                            &mut converter,
+                            &mut encoder,
+                            &tex,
+                            pts_us,
+                            true,
+                            &tx,
+                            &mut has_sent_frame,
+                            &mut consecutive_encode_errors,
+                        ) {
+                            break;
+                        }
+                    }
                     if consecutive_timeouts >= 30 {
                         consecutive_timeouts = 0;
                         if capturer.dimensions_changed(monitor_index) {
@@ -395,4 +412,42 @@ fn run_monitor_encode_loop(
         drop(capturer);
         idr_flag.store(true, Ordering::Release);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_and_broadcast(
+    converter: &mut BgraToNv12Converter,
+    encoder: &mut MfVideoEncoder,
+    texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pts_us: u64,
+    force_idr: bool,
+    tx: &broadcast::Sender<EncodedVideoFrame>,
+    has_sent_frame: &mut bool,
+    consecutive_encode_errors: &mut u32,
+) -> bool {
+    match converter.convert(texture) {
+        Ok(nv12_tex) => match encoder.encode_nv12(nv12_tex, pts_us, force_idr) {
+            Ok(Some(encoded)) => {
+                *consecutive_encode_errors = 0;
+                *has_sent_frame = true;
+                let _ = tx.send(encoded);
+            }
+            Ok(None) => {
+                *consecutive_encode_errors = 0;
+            }
+            Err(err) => {
+                *consecutive_encode_errors += 1;
+                warn!(?err, count = *consecutive_encode_errors, "MF encode error");
+            }
+        },
+        Err(err) => {
+            *consecutive_encode_errors += 1;
+            warn!(?err, count = *consecutive_encode_errors, "BGRA->NV12 conversion error");
+        }
+    }
+    if *consecutive_encode_errors >= 5 {
+        warn!("consecutive encode errors reached threshold; recreating capture + encoder");
+        return true;
+    }
+    false
 }

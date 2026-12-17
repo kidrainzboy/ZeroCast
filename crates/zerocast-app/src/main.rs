@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brand;
 mod egui_d3d11;
 mod i18n;
 mod renderer;
@@ -10,6 +11,7 @@ mod tray;
 mod ui;
 
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -22,74 +24,254 @@ use winit::{
     event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
-    window::{CursorGrabMode, Window, WindowAttributes, WindowId},
+    window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId},
 };
 use zerocast_input::set_cursor_lock;
+use zerocast_media::D3D11Context;
 use zerocast_protocol::InputEventPayload;
 
 use crate::{
     egui_d3d11::EguiD3D11Painter,
     renderer::D3D11ViewportRenderer,
-    session::{AppWakeup, ConnectionState, SessionBridge},
+    session::{
+        AppWakeup, ConnectRequest, ConnectionState, RemoteSessionHandle, SessionBridge, SessionId,
+    },
     tray::{SystemTrayState, TrayAction},
-    ui::{AppUiState, make_abs_mouse_event, physical_key_to_scancode, winit_button_to_index},
+    ui::{
+        AppUiState, RemoteWindowUiState, draw_remote_window_ui, make_abs_mouse_event,
+        physical_key_to_scancode, winit_button_to_index,
+    },
 };
 
-struct ZeroCastApp {
-    proxy: winit::event_loop::EventLoopProxy<AppWakeup>,
-    window: Option<Arc<Window>>,
+struct HubWindow {
+    window: Arc<Window>,
     hwnd: isize,
-    renderer: Option<D3D11ViewportRenderer>,
-    painter: Option<EguiD3D11Painter>,
+    renderer: D3D11ViewportRenderer,
+    painter: EguiD3D11Painter,
     egui_ctx: egui::Context,
-    egui_state: Option<egui_winit::State>,
-    bridge: Option<SessionBridge>,
-    tray: Option<SystemTrayState>,
-    ui_state: AppUiState,
-    modifiers: ModifiersState,
+    egui_state: egui_winit::State,
     next_repaint_at: Option<Instant>,
 }
 
-impl ZeroCastApp {
-    fn new(proxy: winit::event_loop::EventLoopProxy<AppWakeup>) -> Self {
-        Self {
-            proxy,
-            window: None,
-            hwnd: 0,
-            renderer: None,
-            painter: None,
-            egui_ctx: egui::Context::default(),
-            egui_state: None,
-            bridge: None,
-            tray: None,
-            ui_state: AppUiState::default(),
-            modifiers: ModifiersState::empty(),
-            next_repaint_at: None,
-        }
-    }
+struct RemoteWindow {
+    session: Arc<RemoteSessionHandle>,
+    window: Arc<Window>,
+    hwnd: isize,
+    renderer: D3D11ViewportRenderer,
+    painter: EguiD3D11Painter,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    ui_state: RemoteWindowUiState,
+    modifiers: ModifiersState,
+    next_repaint_at: Option<Instant>,
+    base_request: ConnectRequest,
+    last_title_name: String,
+}
 
+impl RemoteWindow {
     fn apply_mouse_lock(&mut self, locked: bool) {
         self.ui_state.mouse_locked = locked;
-        if let Some(win) = &self.window {
-            if locked {
-                let _ = win
-                    .set_cursor_grab(CursorGrabMode::Locked)
-                    .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined));
-                win.set_cursor_visible(false);
-            } else {
-                let _ = win.set_cursor_grab(CursorGrabMode::None);
-                win.set_cursor_visible(true);
-            }
+        if locked {
+            let _ = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+            self.window.set_cursor_visible(false);
+        } else {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
         }
         if self.hwnd != 0 {
             let _ = set_cursor_lock(self.hwnd, locked);
         }
     }
 
-    fn is_connected(&self) -> bool {
-        self.bridge
-            .as_ref()
-            .is_some_and(|b| matches!(*b.state.read(), ConnectionState::Connected { .. }))
+    fn apply_fullscreen(&mut self, fullscreen: bool) {
+        self.ui_state.fullscreen = fullscreen;
+        if fullscreen {
+            self.window
+                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else {
+            self.window.set_fullscreen(None);
+        }
+    }
+}
+
+struct ZeroCastApp {
+    proxy: winit::event_loop::EventLoopProxy<AppWakeup>,
+    d3d11_ctx: Option<D3D11Context>,
+    window_icon: Option<winit::window::Icon>,
+    hub: Option<HubWindow>,
+    remotes: HashMap<WindowId, RemoteWindow>,
+    session_to_window: HashMap<SessionId, WindowId>,
+    bridge: Option<SessionBridge>,
+    tray: Option<SystemTrayState>,
+    ui_state: AppUiState,
+}
+
+impl ZeroCastApp {
+    fn new(proxy: winit::event_loop::EventLoopProxy<AppWakeup>) -> Self {
+        Self {
+            proxy,
+            d3d11_ctx: None,
+            window_icon: None,
+            hub: None,
+            remotes: HashMap::new(),
+            session_to_window: HashMap::new(),
+            bridge: None,
+            tray: None,
+            ui_state: AppUiState::default(),
+        }
+    }
+
+    fn focus_remote_session(&self, session_id: SessionId) {
+        if let Some(wid) = self.session_to_window.get(&session_id)
+            && let Some(rw) = self.remotes.get(wid)
+        {
+            rw.window.set_minimized(false);
+            rw.window.set_visible(true);
+            rw.window.focus_window();
+            rw.window.request_redraw();
+        }
+    }
+
+    fn open_remote_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        req: ConnectRequest,
+        display_name: String,
+    ) {
+        let Some(bridge) = &self.bridge else {
+            return;
+        };
+        if let Some(existing) = bridge.find_session_by_addr(req.addr) {
+            self.focus_remote_session(existing.id);
+            return;
+        }
+        let Some(d3d_ctx) = &self.d3d11_ctx else {
+            return;
+        };
+
+        let title_name = if display_name.trim().is_empty() {
+            req.addr.to_string()
+        } else {
+            display_name.clone()
+        };
+        let attrs = WindowAttributes::default()
+            .with_title(format!("ZeroCast • {title_name} ({})", req.addr))
+            .with_window_icon(self.window_icon.clone())
+            .with_inner_size(LogicalSize::new(1280.0, 760.0))
+            .with_min_inner_size(LogicalSize::new(640.0, 400.0));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                error!(?err, "failed to create remote desktop window");
+                return;
+            }
+        };
+
+        let hwnd = match window.window_handle().expect("window handle").as_raw() {
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
+            other => panic!("unsupported window handle: {other:?}"),
+        };
+
+        let size = window.inner_size();
+        let renderer = match D3D11ViewportRenderer::new_with_context(
+            d3d_ctx.clone(),
+            hwnd,
+            size.width,
+            size.height,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                error!(?err, "failed to initialize D3D11 SwapChain for remote window");
+                return;
+            }
+        };
+        let painter = match EguiD3D11Painter::new(&renderer.ctx.device) {
+            Ok(p) => p,
+            Err(err) => {
+                error!(?err, "failed to initialize EguiD3D11Painter for remote window");
+                return;
+            }
+        };
+
+        let session = bridge.open_session(req.clone(), title_name.clone());
+        let sess_id = session.id;
+        let egui_ctx = egui::Context::default();
+        theme::setup_theme(&egui_ctx, self.ui_state.settings.theme_mode);
+
+        let repaint_proxy = self.proxy.clone();
+        egui_ctx.set_request_repaint_callback(move |info| {
+            if info.delay <= Duration::from_millis(8) {
+                let _ = repaint_proxy.send_event(AppWakeup::SessionRepaint(sess_id));
+            } else if info.delay < Duration::from_secs(60) {
+                let _ = repaint_proxy
+                    .send_event(AppWakeup::SessionRepaintAt(sess_id, Instant::now() + info.delay));
+            }
+        });
+
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+
+        let wid = window.id();
+        window.request_redraw();
+        let rw = RemoteWindow {
+            session,
+            window,
+            hwnd,
+            renderer,
+            painter,
+            egui_ctx,
+            egui_state,
+            ui_state: RemoteWindowUiState::new(self.ui_state.settings.vsync, req.password.clone()),
+            modifiers: ModifiersState::empty(),
+            next_repaint_at: None,
+            base_request: req,
+            last_title_name: title_name,
+        };
+        self.remotes.insert(wid, rw);
+        self.session_to_window.insert(sess_id, wid);
+        if let Some(hub) = &self.hub {
+            hub.window.request_redraw();
+        }
+    }
+
+    fn close_remote_window(&mut self, window_id: WindowId) {
+        if let Some(mut rw) = self.remotes.remove(&window_id) {
+            if rw.ui_state.mouse_locked {
+                rw.apply_mouse_lock(false);
+            }
+            let sid = rw.session.id;
+            self.session_to_window.remove(&sid);
+            if let Some(b) = &self.bridge {
+                b.close_session(sid);
+            }
+            if let Some(hub) = &self.hub {
+                hub.window.request_redraw();
+            }
+        }
+    }
+
+    fn close_all_remote_windows(&mut self) {
+        for (_, mut rw) in self.remotes.drain() {
+            if rw.ui_state.mouse_locked {
+                rw.apply_mouse_lock(false);
+            }
+        }
+        self.session_to_window.clear();
+        if let Some(b) = &self.bridge {
+            b.close_all_sessions();
+        }
+        if let Some(hub) = &self.hub {
+            hub.window.request_redraw();
+        }
     }
 
     fn poll_tray(&mut self, event_loop: &ActiveEventLoop) {
@@ -98,14 +280,15 @@ impl ZeroCastApp {
         {
             match action {
                 TrayAction::Show => {
-                    if let Some(win) = &self.window {
-                        win.set_visible(true);
-                        win.focus_window();
-                        win.request_redraw();
+                    if let Some(hub) = &self.hub {
+                        hub.window.set_minimized(false);
+                        hub.window.set_visible(true);
+                        hub.window.focus_window();
+                        hub.window.request_redraw();
                     }
                 }
                 TrayAction::Quit => {
-                    self.apply_mouse_lock(false);
+                    self.close_all_remote_windows();
                     if let Some(b) = &self.bridge {
                         b.shutdown();
                     }
@@ -114,20 +297,399 @@ impl ZeroCastApp {
             }
         }
     }
+
+    fn handle_hub_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let Some(hub) = &mut self.hub else {
+            return;
+        };
+
+        let resp = hub.egui_state.on_window_event(&hub.window, &event);
+        if resp.repaint {
+            hub.window.request_redraw();
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                if self.tray.is_some() {
+                    // Hide Hub to System Tray so Host/Sync & open remote sessions stay active.
+                    hub.window.set_visible(false);
+                    return;
+                }
+                self.close_all_remote_windows();
+                if let Some(b) = &self.bridge {
+                    b.shutdown();
+                }
+                event_loop.exit();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.ui_state.adhoc_file_path = path.display().to_string();
+                hub.window.request_redraw();
+            }
+            WindowEvent::Resized(new_size) => {
+                if new_size.width > 0 && new_size.height > 0 {
+                    let _ = hub.renderer.resize(new_size.width, new_size.height);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let Some(bridge) = &self.bridge else {
+                    return;
+                };
+                let raw_input = hub.egui_state.take_egui_input(&hub.window);
+                let mut ui_actions = ui::UiFrameActions::default();
+                let full_output = hub.egui_ctx.run_ui(raw_input, |ui| {
+                    ui_actions = self.ui_state.draw(ui, bridge);
+                });
+                hub.egui_state
+                    .handle_platform_output(&hub.window, full_output.platform_output);
+
+                let delay = full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .map(|v| v.repaint_delay)
+                    .unwrap_or(Duration::MAX);
+                hub.next_repaint_at = if delay < Duration::from_secs(60) {
+                    Some(Instant::now() + delay.max(Duration::from_millis(8)))
+                } else {
+                    None
+                };
+
+                let primitives = hub
+                    .egui_ctx
+                    .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+                let host_online = bridge.daemon_info.read().online;
+                let render_res = hub.renderer.render_frame(
+                    None,
+                    0.0,
+                    self.ui_state.settings.vsync,
+                    |device, context, screen_px| {
+                        hub.painter
+                            .upload_textures(device, context, &full_output.textures_delta)?;
+                        let res = hub.painter.paint(
+                            device,
+                            context,
+                            screen_px,
+                            full_output.pixels_per_point,
+                            &primitives,
+                        );
+                        hub.painter.free_textures(&full_output.textures_delta);
+                        res
+                    },
+                );
+                if let Err(err) = render_res {
+                    error!(?err, "Hub render_frame error; attempting D3D11 SwapChain recovery");
+                    let sz = hub.window.inner_size();
+                    if let Some(ctx) = &self.d3d11_ctx
+                        && let Ok(new_r) = D3D11ViewportRenderer::new_with_context(
+                            ctx.clone(),
+                            hub.hwnd,
+                            sz.width,
+                            sz.height,
+                        )
+                        && let Ok(new_p) = EguiD3D11Painter::new(&new_r.ctx.device)
+                    {
+                        hub.renderer = new_r;
+                        hub.painter = new_p;
+                    }
+                }
+
+                if let Some(tray) = &mut self.tray {
+                    if let Some(new_lang) = ui_actions.new_language {
+                        tray.set_language(new_lang);
+                    }
+                    tray.set_host_online(host_online);
+                }
+
+                if ui_actions.new_language.is_some() || ui_actions.new_theme_mode.is_some() {
+                    for rw in self.remotes.values() {
+                        if let Some(mode) = ui_actions.new_theme_mode {
+                            theme::apply_theme_mode(&rw.egui_ctx, mode);
+                        }
+                        rw.window.request_redraw();
+                    }
+                }
+
+                if ui_actions.close_all_sessions {
+                    self.close_all_remote_windows();
+                } else if let Some(sid) = ui_actions.close_session {
+                    if let Some(&wid) = self.session_to_window.get(&sid) {
+                        self.close_remote_window(wid);
+                    }
+                } else if let Some(sid) = ui_actions.focus_session {
+                    self.focus_remote_session(sid);
+                }
+
+                if let Some((req, display_name)) = ui_actions.open_remote {
+                    self.open_remote_window(event_loop, req, display_name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_remote_event(&mut self, window_id: WindowId, event: WindowEvent) {
+        let mut close_this_window = false;
+        let mut sync_vsync = None;
+
+        {
+            let Some(rw) = self.remotes.get_mut(&window_id) else {
+                return;
+            };
+
+            let resp = rw.egui_state.on_window_event(&rw.window, &event);
+            let egui_consumed = resp.consumed && !rw.ui_state.mouse_locked;
+            if resp.repaint {
+                rw.window.request_redraw();
+            }
+
+            let is_connected = rw.session.is_connected();
+
+            match event {
+                WindowEvent::CloseRequested => {
+                    close_this_window = true;
+                }
+                WindowEvent::DroppedFile(path) => {
+                    if is_connected {
+                        info!(file = %path.display(), "dropped file queued for resumable QUIC transfer");
+                        rw.session.send_file(path);
+                    }
+                }
+                WindowEvent::Resized(new_size) => {
+                    if new_size.width > 0 && new_size.height > 0 {
+                        let _ = rw.renderer.resize(new_size.width, new_size.height);
+                    }
+                }
+                WindowEvent::ModifiersChanged(new_mods) => {
+                    rw.modifiers = new_mods.state();
+                }
+                WindowEvent::Focused(false) => {
+                    if rw.ui_state.mouse_locked {
+                        rw.apply_mouse_lock(false);
+                    }
+                }
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            physical_key,
+                            state,
+                            repeat: false,
+                            ..
+                        },
+                    ..
+                } => {
+                    let pressed = state == ElementState::Pressed;
+                    if pressed
+                        && matches!(physical_key, PhysicalKey::Code(KeyCode::F11))
+                        && !rw.modifiers.control_key()
+                        && !rw.modifiers.alt_key()
+                    {
+                        rw.apply_fullscreen(!rw.ui_state.fullscreen);
+                        rw.window.request_redraw();
+                        return;
+                    }
+                    if pressed
+                        && rw.modifiers.control_key()
+                        && rw.modifiers.alt_key()
+                        && is_connected
+                    {
+                        match physical_key {
+                            PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight) => {
+                                rw.apply_mouse_lock(!rw.ui_state.mouse_locked);
+                                return;
+                            }
+                            PhysicalKey::Code(KeyCode::KeyH) => {
+                                rw.ui_state.hud_pinned = !rw.ui_state.hud_pinned;
+                                rw.ui_state.hud_hover_open = false;
+                                rw.ui_state.hud_hide_deadline = None;
+                                rw.window.request_redraw();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if is_connected
+                        && (!egui_consumed || rw.ui_state.mouse_locked)
+                        && let Some((scancode, extended)) = physical_key_to_scancode(physical_key)
+                    {
+                        rw.session.send_input(InputEventPayload::KeyScancode {
+                            scancode,
+                            extended,
+                            pressed,
+                        });
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    if is_connected
+                        && !rw.ui_state.mouse_locked
+                        && !egui_consumed
+                        && let Some(evt) =
+                            make_abs_mouse_event(position.x, position.y, rw.renderer.video_rect_px)
+                    {
+                        rw.session.send_input(evt);
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    if is_connected
+                        && (!egui_consumed || rw.ui_state.mouse_locked)
+                        && let Some(btn_idx) = winit_button_to_index(button)
+                    {
+                        rw.session.send_input(InputEventPayload::MouseButton {
+                            button: btn_idx,
+                            pressed: state == ElementState::Pressed,
+                        });
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    if is_connected && (!egui_consumed || rw.ui_state.mouse_locked) {
+                        let (dx, dy) = match delta {
+                            MouseScrollDelta::LineDelta(x, y) => {
+                                ((x * 120.0) as i16, (y * 120.0) as i16)
+                            }
+                            MouseScrollDelta::PixelDelta(p) => (p.x as i16, p.y as i16),
+                        };
+                        if dx != 0 || dy != 0 {
+                            rw.session.send_input(InputEventPayload::MouseWheel {
+                                delta_x: dx,
+                                delta_y: dy,
+                            });
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    let cur_name = rw.session.display_name.read().clone();
+                    if cur_name != rw.last_title_name {
+                        rw.last_title_name = cur_name.clone();
+                        rw.window
+                            .set_title(&format!("ZeroCast • {cur_name} ({})", rw.session.addr));
+                    }
+
+                    let raw_input = rw.egui_state.take_egui_input(&rw.window);
+                    let mut remote_actions = ui::RemoteFrameActions::default();
+                    let lang = self.ui_state.settings.language;
+                    let full_output = rw.egui_ctx.run_ui(raw_input, |ui| {
+                        remote_actions = draw_remote_window_ui(
+                            ui,
+                            &mut rw.ui_state,
+                            &rw.session,
+                            &rw.base_request,
+                            lang,
+                        );
+                    });
+                    rw.egui_state
+                        .handle_platform_output(&rw.window, full_output.platform_output);
+
+                    let delay = full_output
+                        .viewport_output
+                        .get(&egui::ViewportId::ROOT)
+                        .map(|v| v.repaint_delay)
+                        .unwrap_or(Duration::MAX);
+                    rw.next_repaint_at = if delay < Duration::from_secs(60) {
+                        Some(Instant::now() + delay.max(Duration::from_millis(8)))
+                    } else {
+                        None
+                    };
+
+                    let primitives = rw
+                        .egui_ctx
+                        .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+                    let is_connected = matches!(
+                        *rw.session.state.read(),
+                        ConnectionState::Connected { .. }
+                    );
+                    let frame_opt = if is_connected {
+                        rw.session.latest_frame.lock().clone()
+                    } else {
+                        None
+                    };
+                    let nv12_ref = frame_opt
+                        .as_ref()
+                        .map(|f| (&f.texture, f.width, f.height));
+                    let top_inset_px = if rw.ui_state.hud_pinned {
+                        rw.ui_state.hud_pinned_height_pts * full_output.pixels_per_point
+                    } else {
+                        0.0
+                    };
+
+                    let render_res = rw.renderer.render_frame(
+                        nv12_ref,
+                        top_inset_px,
+                        rw.ui_state.vsync,
+                        |device, context, screen_px| {
+                            rw.painter
+                                .upload_textures(device, context, &full_output.textures_delta)?;
+                            let res = rw.painter.paint(
+                                device,
+                                context,
+                                screen_px,
+                                full_output.pixels_per_point,
+                                &primitives,
+                            );
+                            rw.painter.free_textures(&full_output.textures_delta);
+                            res
+                        },
+                    );
+                    if let Err(err) = render_res {
+                        error!(?err, "Remote render_frame error; attempting D3D11 SwapChain recovery");
+                        let sz = rw.window.inner_size();
+                        if let Some(ctx) = &self.d3d11_ctx
+                            && let Ok(new_r) = D3D11ViewportRenderer::new_with_context(
+                                ctx.clone(),
+                                rw.hwnd,
+                                sz.width,
+                                sz.height,
+                            )
+                            && let Ok(new_p) = EguiD3D11Painter::new(&new_r.ctx.device)
+                        {
+                            rw.renderer = new_r;
+                            rw.painter = new_p;
+                        }
+                    }
+
+                    if let Some(new_lock) = remote_actions.toggle_mouse_lock {
+                        rw.apply_mouse_lock(new_lock);
+                    }
+                    if let Some(new_fs) = remote_actions.toggle_fullscreen {
+                        rw.apply_fullscreen(new_fs);
+                    }
+                    if let Some(v) = remote_actions.vsync_changed {
+                        sync_vsync = Some(v);
+                    }
+                    if remote_actions.close_window {
+                        close_this_window = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(v) = sync_vsync {
+            self.ui_state.settings.vsync = v;
+            self.ui_state.settings.save();
+        }
+        if close_this_window {
+            self.close_remote_window(window_id);
+        }
+    }
 }
 
 impl ApplicationHandler<AppWakeup> for ZeroCastApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.hub.is_some() {
             return;
         }
+        let window_icon =
+            winit::window::Icon::from_rgba(brand::render_app_icon_rgba(64, false), 64, 64).ok();
         let attrs = WindowAttributes::default()
             .with_title("ZeroCast")
-            .with_inner_size(LogicalSize::new(1280.0, 780.0));
+            .with_window_icon(window_icon.clone())
+            .with_inner_size(LogicalSize::new(1280.0, 780.0))
+            .with_min_inner_size(LogicalSize::new(960.0, 640.0));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
-                .expect("create main window"),
+                .expect("create main hub window"),
         );
 
         let hwnd = match window.window_handle().expect("window handle").as_raw() {
@@ -138,8 +700,9 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         let size = window.inner_size();
         let renderer = D3D11ViewportRenderer::new(hwnd, size.width, size.height)
             .expect("initialize Direct D3D11 SwapChain renderer");
-        let painter = EguiD3D11Painter::new(&renderer.ctx.device).expect("init egui D3D11 painter");
-        let bridge = SessionBridge::start(renderer.ctx.clone(), self.proxy.clone());
+        let shared_d3d = renderer.ctx.clone();
+        let painter = EguiD3D11Painter::new(&shared_d3d.device).expect("init egui D3D11 painter");
+        let bridge = SessionBridge::start(shared_d3d.clone(), self.proxy.clone());
 
         let tray = match SystemTrayState::create(self.ui_state.settings.language) {
             Ok(t) => Some(t),
@@ -149,23 +712,20 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
             }
         };
 
-        theme::setup_theme(&self.egui_ctx, self.ui_state.settings.theme_mode);
+        let egui_ctx = egui::Context::default();
+        theme::setup_theme(&egui_ctx, self.ui_state.settings.theme_mode);
         let repaint_proxy = self.proxy.clone();
-        self.egui_ctx.set_request_repaint_callback(move |info| {
+        egui_ctx.set_request_repaint_callback(move |info| {
             if info.delay <= Duration::from_millis(8) {
-                let _ = repaint_proxy.send_event(AppWakeup::Repaint);
-            } else {
-                let proxy_delayed = repaint_proxy.clone();
-                let delay = info.delay;
-                std::thread::spawn(move || {
-                    std::thread::sleep(delay);
-                    let _ = proxy_delayed.send_event(AppWakeup::Repaint);
-                });
+                let _ = repaint_proxy.send_event(AppWakeup::HubRepaint);
+            } else if info.delay < Duration::from_secs(60) {
+                let _ = repaint_proxy
+                    .send_event(AppWakeup::HubRepaintAt(Instant::now() + info.delay));
             }
         });
 
         let egui_state = egui_winit::State::new(
-            self.egui_ctx.clone(),
+            egui_ctx.clone(),
             egui::ViewportId::ROOT,
             &window,
             Some(window.scale_factor() as f32),
@@ -174,36 +734,92 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         );
 
         window.request_redraw();
-        self.window = Some(window);
-        self.hwnd = hwnd;
-        self.renderer = Some(renderer);
-        self.painter = Some(painter);
-        self.egui_state = Some(egui_state);
+        self.d3d11_ctx = Some(shared_d3d);
+        self.window_icon = window_icon;
+        self.hub = Some(HubWindow {
+            window,
+            hwnd,
+            renderer,
+            painter,
+            egui_ctx,
+            egui_state,
+            next_repaint_at: None,
+        });
         self.bridge = Some(bridge);
         self.tray = tray;
-        info!("ZeroCast Pure-Rust D3D11 + shadcn-egui viewport + System Tray ready");
+        info!("ZeroCast Multi-Host D3D11 + VNC Hub + Remote Windows ready");
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_tray(event_loop);
-        if let Some(at) = self.next_repaint_at {
-            if Instant::now() >= at {
-                self.next_repaint_at = None;
-                if let Some(win) = &self.window {
-                    win.request_redraw();
-                }
-                event_loop.set_control_flow(ControlFlow::Wait);
+        let now = Instant::now();
+        let mut earliest: Option<Instant> = None;
+
+        if let Some(hub) = &mut self.hub
+            && let Some(at) = hub.next_repaint_at
+        {
+            if now >= at {
+                hub.next_repaint_at = None;
+                hub.window.request_redraw();
             } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                earliest = Some(earliest.map_or(at, |e| e.min(at)));
             }
+        }
+
+        for rw in self.remotes.values_mut() {
+            if let Some(at) = rw.next_repaint_at {
+                if now >= at {
+                    rw.next_repaint_at = None;
+                    rw.window.request_redraw();
+                } else {
+                    earliest = Some(earliest.map_or(at, |e| e.min(at)));
+                }
+            }
+        }
+
+        if let Some(at) = earliest {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppWakeup) {
-        if let Some(win) = &self.window {
-            win.request_redraw();
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppWakeup) {
+        match event {
+            AppWakeup::HubRepaintAt(at) => {
+                if let Some(hub) = &mut self.hub {
+                    hub.next_repaint_at = Some(hub.next_repaint_at.map_or(at, |prev| prev.min(at)));
+                }
+            }
+            AppWakeup::HubStateChanged | AppWakeup::HubRepaint => {
+                if let Some(hub) = &self.hub {
+                    hub.window.request_redraw();
+                }
+            }
+            AppWakeup::SessionRepaintAt(sid, at) => {
+                if let Some(wid) = self.session_to_window.get(&sid)
+                    && let Some(rw) = self.remotes.get_mut(wid)
+                {
+                    rw.next_repaint_at = Some(rw.next_repaint_at.map_or(at, |prev| prev.min(at)));
+                }
+            }
+            AppWakeup::SessionFrame(sid) | AppWakeup::SessionRepaint(sid) => {
+                if let Some(wid) = self.session_to_window.get(&sid)
+                    && let Some(rw) = self.remotes.get(wid)
+                {
+                    rw.window.request_redraw();
+                }
+            }
+            AppWakeup::SessionStateChanged(sid) => {
+                if let Some(wid) = self.session_to_window.get(&sid)
+                    && let Some(rw) = self.remotes.get(wid)
+                {
+                    rw.window.request_redraw();
+                }
+                if let Some(hub) = &self.hub {
+                    hub.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -213,15 +829,18 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         _device_id: DeviceId,
         event: DeviceEvent,
     ) {
-        if self.ui_state.mouse_locked
-            && self.is_connected()
-            && let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && let Some(bridge) = &self.bridge
-        {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
             let rdx = dx.round() as i32;
             let rdy = dy.round() as i32;
-            if rdx != 0 || rdy != 0 {
-                bridge.send_input(InputEventPayload::MouseMoveRel { dx: rdx, dy: rdy });
+            if rdx == 0 && rdy == 0 {
+                return;
+            }
+            for rw in self.remotes.values() {
+                if rw.ui_state.mouse_locked && rw.session.is_connected() {
+                    rw.session
+                        .send_input(InputEventPayload::MouseMoveRel { dx: rdx, dy: rdy });
+                    break;
+                }
             }
         }
     }
@@ -229,230 +848,19 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
         self.poll_tray(event_loop);
 
-        let mut egui_consumed = false;
-        if let (Some(win), Some(es)) = (&self.window, &mut self.egui_state) {
-            let resp = es.on_window_event(win, &event);
-            egui_consumed = resp.consumed && !self.ui_state.mouse_locked;
-            if resp.repaint {
-                win.request_redraw();
-            }
-        }
-
-        match event {
-            WindowEvent::CloseRequested => {
-                self.apply_mouse_lock(false);
-                if self.tray.is_some()
-                    && let Some(win) = &self.window
-                {
-                    // Hide to System Tray so Host/Sync background tasks stay active.
-                    win.set_visible(false);
-                    return;
-                }
-                if let Some(b) = &self.bridge {
-                    b.shutdown();
-                }
-                event_loop.exit();
-            }
-            WindowEvent::DroppedFile(path) => {
-                if self.is_connected()
-                    && let Some(bridge) = &self.bridge
-                {
-                    info!(file = %path.display(), "dropped file queued for resumable QUIC transfer");
-                    bridge.send_file(path);
-                } else {
-                    self.ui_state.adhoc_file_path = path.display().to_string();
-                }
-            }
-            WindowEvent::Resized(new_size) => {
-                if let Some(r) = &mut self.renderer
-                    && new_size.width > 0
-                    && new_size.height > 0
-                {
-                    let _ = r.resize(new_size.width, new_size.height);
-                }
-            }
-            WindowEvent::ModifiersChanged(new_mods) => {
-                self.modifiers = new_mods.state();
-            }
-            WindowEvent::Focused(false) => {
-                if self.ui_state.mouse_locked {
-                    self.apply_mouse_lock(false);
-                }
-            }
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        physical_key,
-                        state,
-                        repeat: false,
-                        ..
-                    },
-                ..
-            } => {
-                let pressed = state == ElementState::Pressed;
-                if pressed
-                    && self.modifiers.control_key()
-                    && self.modifiers.alt_key()
-                    && self.is_connected()
-                {
-                    match physical_key {
-                        PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight) => {
-                            self.apply_mouse_lock(!self.ui_state.mouse_locked);
-                            return;
-                        }
-                        PhysicalKey::Code(KeyCode::KeyH) => {
-                            self.ui_state.show_hud = !self.ui_state.show_hud;
-                            if let Some(w) = &self.window {
-                                w.request_redraw();
-                            }
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-
-                if self.is_connected()
-                    && (!egui_consumed || self.ui_state.mouse_locked)
-                    && let Some((scancode, extended)) = physical_key_to_scancode(physical_key)
-                    && let Some(bridge) = &self.bridge
-                {
-                    bridge.send_input(InputEventPayload::KeyScancode {
-                        scancode,
-                        extended,
-                        pressed,
-                    });
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                if self.is_connected()
-                    && !self.ui_state.mouse_locked
-                    && !egui_consumed
-                    && let (Some(r), Some(bridge)) = (&self.renderer, &self.bridge)
-                    && let Some(evt) = make_abs_mouse_event(position.x, position.y, r.video_rect_px)
-                {
-                    bridge.send_input(evt);
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                if self.is_connected()
-                    && (!egui_consumed || self.ui_state.mouse_locked)
-                    && let Some(btn_idx) = winit_button_to_index(button)
-                    && let Some(bridge) = &self.bridge
-                {
-                    bridge.send_input(InputEventPayload::MouseButton {
-                        button: btn_idx,
-                        pressed: state == ElementState::Pressed,
-                    });
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                if self.is_connected()
-                    && (!egui_consumed || self.ui_state.mouse_locked)
-                    && let Some(bridge) = &self.bridge
-                {
-                    let (dx, dy) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => {
-                            ((x * 120.0) as i16, (y * 120.0) as i16)
-                        }
-                        MouseScrollDelta::PixelDelta(p) => (p.x as i16, p.y as i16),
-                    };
-                    if dx != 0 || dy != 0 {
-                        bridge.send_input(InputEventPayload::MouseWheel {
-                            delta_x: dx,
-                            delta_y: dy,
-                        });
-                    }
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                let (Some(win), Some(renderer), Some(painter), Some(es), Some(bridge)) = (
-                    &self.window,
-                    &mut self.renderer,
-                    &mut self.painter,
-                    &mut self.egui_state,
-                    &self.bridge,
-                ) else {
-                    return;
-                };
-
-                let raw_input = es.take_egui_input(win);
-                let mut ui_actions = ui::UiFrameActions::default();
-                let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-                    ui_actions = self.ui_state.draw(ui, bridge);
-                });
-                es.handle_platform_output(win, full_output.platform_output);
-
-                let delay = full_output
-                    .viewport_output
-                    .get(&egui::ViewportId::ROOT)
-                    .map(|v| v.repaint_delay)
-                    .unwrap_or(Duration::MAX);
-                self.next_repaint_at = if delay < Duration::from_secs(60) {
-                    Some(Instant::now() + delay.max(Duration::from_millis(8)))
-                } else {
-                    None
-                };
-
-                let primitives = self
-                    .egui_ctx
-                    .tessellate(full_output.shapes, full_output.pixels_per_point);
-
-                let is_connected = matches!(
-                    *bridge.state.read(),
-                    ConnectionState::Connected { .. }
-                );
-                let frame_opt = if is_connected {
-                    bridge.latest_frame.lock().clone()
-                } else {
-                    None
-                };
-                let nv12_ref = frame_opt
-                    .as_ref()
-                    .map(|f| (&f.texture, f.width, f.height));
-
-                let render_res = renderer.render_frame(
-                    nv12_ref,
-                    self.ui_state.settings.vsync,
-                    |device, context, screen_px| {
-                        painter.upload_textures(device, context, &full_output.textures_delta)?;
-                        let res = painter.paint(
-                            device,
-                            context,
-                            screen_px,
-                            full_output.pixels_per_point,
-                            &primitives,
-                        );
-                        painter.free_textures(&full_output.textures_delta);
-                        res
-                    },
-                );
-                if let Err(err) = render_res {
-                    error!(?err, "render_frame error; attempting D3D11 SwapChain recovery");
-                    let sz = win.inner_size();
-                    if let Ok(new_r) =
-                        D3D11ViewportRenderer::new(self.hwnd, sz.width, sz.height)
-                        && let Ok(new_p) = EguiD3D11Painter::new(&new_r.ctx.device)
-                    {
-                        self.renderer = Some(new_r);
-                        self.painter = Some(new_p);
-                    }
-                }
-
-                if let Some(new_lock) = ui_actions.toggle_mouse_lock {
-                    self.apply_mouse_lock(new_lock);
-                }
-                if let Some(new_lang) = ui_actions.new_language
-                    && let Some(tray) = &self.tray
-                {
-                    tray.set_language(new_lang);
-                }
-            }
-            _ => {}
+        let is_hub = self
+            .hub
+            .as_ref()
+            .is_some_and(|hub| hub.window.id() == window_id);
+        if is_hub {
+            self.handle_hub_event(event_loop, event);
+        } else if self.remotes.contains_key(&window_id) {
+            self.handle_remote_event(window_id, event);
         }
     }
 }

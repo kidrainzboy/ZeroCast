@@ -218,50 +218,78 @@ impl Buffer for SliceTailBuffer<'_> {
     }
 }
 
-/// 64-packet sliding anti-replay window over monotonic `nonce_counter` values.
+/// 256-packet sliding anti-replay window over monotonic `nonce_counter` values.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayWindow {
     initialized: bool,
     max_seq: u64,
-    bitmap: u64,
+    bitmap: [u64; 4],
 }
 
 impl ReplayWindow {
+    const WINDOW_SIZE: u64 = 256;
+
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Checks and records `seq`, returning `ReplayDetected` if duplicated or older than 64 packets.
+    fn test_bit(&self, diff: u64) -> bool {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.bitmap[word] & (1u64 << bit)) != 0
+    }
+
+    fn set_bit(&mut self, diff: u64) {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        self.bitmap[word] |= 1u64 << bit;
+    }
+
+    fn shift_left(&mut self, shift: u64) {
+        if shift >= Self::WINDOW_SIZE {
+            self.bitmap = [0; 4];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        let mut next = [0u64; 4];
+        for (i, slot) in next.iter_mut().enumerate().skip(word_shift) {
+            let src = self.bitmap[i - word_shift];
+            *slot |= src << bit_shift;
+            if bit_shift > 0 && i > word_shift {
+                *slot |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+            }
+        }
+        self.bitmap = next;
+    }
+
+    /// Checks and records `seq`, returning `ReplayDetected` if duplicated or older than 256 packets.
     pub fn check_and_accept(&mut self, seq: u64) -> Result<(), ProtocolError> {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
-            self.bitmap = 1;
+            self.bitmap = [1, 0, 0, 0];
             return Ok(());
         }
 
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
-            if shift >= 64 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
+            self.shift_left(shift);
+            self.set_bit(0);
             self.max_seq = seq;
             return Ok(());
         }
 
         let diff = self.max_seq - seq;
-        if diff >= 64 {
+        if diff >= Self::WINDOW_SIZE {
             return Err(ProtocolError::ReplayDetected(seq));
         }
 
-        let mask = 1u64 << diff;
-        if (self.bitmap & mask) != 0 {
+        if self.test_bit(diff) {
             return Err(ProtocolError::ReplayDetected(seq));
         }
 
-        self.bitmap |= mask;
+        self.set_bit(diff);
         Ok(())
     }
 }
@@ -412,8 +440,9 @@ mod tests {
         assert!(rw.check_and_accept(8).is_err());
         assert!(rw.check_and_accept(10).is_err());
 
-        assert!(rw.check_and_accept(100).is_ok());
-        assert!(rw.check_and_accept(36).is_err()); // 100 - 36 = 64 >= window
-        assert!(rw.check_and_accept(37).is_ok()); // 100 - 37 = 63 within window
+        assert!(rw.check_and_accept(300).is_ok());
+        assert!(rw.check_and_accept(44).is_err()); // 300 - 44 = 256 >= window
+        assert!(rw.check_and_accept(45).is_ok()); // 300 - 45 = 255 within window
+        assert!(rw.check_and_accept(45).is_err()); // duplicate rejected
     }
 }

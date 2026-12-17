@@ -1,5 +1,5 @@
 #define MyAppName "ZeroCast"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "ZeroCast"
 #define MyAppExeName "zerocast.exe"
 
@@ -18,6 +18,8 @@ PrivilegesRequiredOverridesAllowed=commandline
 OutputDir=..\dist
 OutputBaseFilename=ZeroCast-Setup-{#MyAppVersion}-x64
 SetupIconFile=..\assets\zerocast.ico
+WizardImageFile=..\assets\installer-wizard.bmp
+WizardSmallImageFile=..\assets\installer-small.bmp
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -28,15 +30,20 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon} (ZeroCast)"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "install_obs"; Description: "Install OBS Studio 64-bit Source Plugin (zerocast_obs.dll)"; GroupDescription: "Plugins & Network:"
+Name: "install_obs"; Description: "Install OBS Studio 64-bit Source Plugin (zerocast-obs.dll)"; GroupDescription: "Plugins & Network:"
 Name: "firewall_rules"; Description: "Add Windows Firewall rules (UDP 27800, 27801, 5353)"; GroupDescription: "Plugins & Network:"
 Name: "autostart_daemon"; Description: "Start ZeroCast Host Daemon automatically at Windows logon"; GroupDescription: "Background Service:"; Flags: unchecked
+
+[InstallDelete]
+Type: files; Name: "{commonappdata}\obs-studio\plugins\zerocast-obs\bin\64bit\zerocast_obs.dll"
 
 [Files]
 Source: "..\target\release\zerocast.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\zerocast-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\zerocast_obs.dll"; DestDir: "{app}\obs-plugin"; Flags: ignoreversion
-Source: "..\target\release\zerocast_obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\zerocast-obs\bin\64bit"; Tasks: install_obs; Flags: ignoreversion
+Source: "..\target\release\zerocast_obs.dll"; DestDir: "{app}\obs-plugin"; DestName: "zerocast-obs.dll"; Flags: ignoreversion
+Source: "..\crates\zerocast-obs\data\locale\en-US.ini"; DestDir: "{app}\obs-plugin\data\locale"; Flags: ignoreversion
+Source: "..\target\release\zerocast_obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\zerocast-obs\bin\64bit"; DestName: "zerocast-obs.dll"; Tasks: install_obs; Flags: ignoreversion
+Source: "..\crates\zerocast-obs\data\locale\en-US.ini"; DestDir: "{commonappdata}\obs-studio\plugins\zerocast-obs\data\locale"; Tasks: install_obs; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\install-obs-plugin.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
