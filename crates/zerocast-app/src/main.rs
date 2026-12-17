@@ -36,6 +36,7 @@ use crate::{
     session::{
         AppWakeup, ConnectRequest, ConnectionState, RemoteSessionHandle, SessionBridge, SessionId,
     },
+    settings::ServerStreamSettings,
     tray::{SystemTrayState, TrayAction},
     ui::{
         AppUiState, RemoteWindowUiState, draw_remote_window_ui, make_abs_mouse_event,
@@ -222,6 +223,14 @@ impl ZeroCastApp {
 
         let wid = window.id();
         window.request_redraw();
+        let effective_stream = self
+            .ui_state
+            .settings
+            .effective_stream_settings(&req.server_key);
+        let has_custom_stream = self
+            .ui_state
+            .settings
+            .has_custom_stream_settings(&req.server_key);
         let rw = RemoteWindow {
             session,
             window,
@@ -230,7 +239,11 @@ impl ZeroCastApp {
             painter,
             egui_ctx,
             egui_state,
-            ui_state: RemoteWindowUiState::new(self.ui_state.settings.vsync, req.password.clone()),
+            ui_state: RemoteWindowUiState::new(
+                effective_stream,
+                has_custom_stream,
+                req.password.clone(),
+            ),
             modifiers: ModifiersState::empty(),
             next_repaint_at: None,
             base_request: req,
@@ -428,6 +441,17 @@ impl ZeroCastApp {
                     self.focus_remote_session(sid);
                 }
 
+                if let Some((addr_str, new_cfg, has_custom)) = ui_actions.apply_server_stream_settings
+                {
+                    for rw in self.remotes.values_mut() {
+                        if rw.base_request.server_key == addr_str
+                            || rw.session.addr.to_string() == addr_str
+                        {
+                            Self::apply_live_stream_settings_to_window(rw, new_cfg, has_custom);
+                        }
+                    }
+                }
+
                 if let Some((req, display_name)) = ui_actions.open_remote {
                     self.open_remote_window(event_loop, req, display_name);
                 }
@@ -436,9 +460,32 @@ impl ZeroCastApp {
         }
     }
 
+    fn apply_live_stream_settings_to_window(
+        rw: &mut RemoteWindow,
+        new_cfg: ServerStreamSettings,
+        has_custom: bool,
+    ) {
+        rw.ui_state.stream_settings = new_cfg;
+        rw.ui_state.has_custom_stream_settings = has_custom;
+        rw.ui_state.vsync = new_cfg.vsync;
+        let active_mon = rw.session.metrics.read().active_monitor;
+        let new_stream_cfg = new_cfg.to_stream_config(active_mon);
+        if rw.base_request.config != new_stream_cfg
+            || rw.base_request.auto_reconnect != new_cfg.auto_reconnect
+        {
+            rw.base_request.config = new_stream_cfg;
+            rw.base_request.auto_reconnect = new_cfg.auto_reconnect;
+            rw.session.reconnect(rw.base_request.clone());
+        }
+        rw.window.request_redraw();
+    }
+
     fn handle_remote_event(&mut self, window_id: WindowId, event: WindowEvent) {
         let mut close_this_window = false;
         let mut sync_vsync = None;
+        let mut save_stream_cfg: Option<(String, String, u32, ServerStreamSettings)> = None;
+        let mut reset_stream_cfg: Option<(String, String, u32)> = None;
+        let mut retry_pw_update: Option<(String, String)> = None;
 
         {
             let Some(rw) = self.remotes.get_mut(&window_id) else {
@@ -670,7 +717,33 @@ impl ZeroCastApp {
                         rw.apply_fullscreen(new_fs);
                     }
                     if let Some(v) = remote_actions.vsync_changed {
-                        sync_vsync = Some(v);
+                        let addr_str = rw.base_request.server_key.clone();
+                        let display_name = rw.session.display_name.read().clone();
+                        let monitors = rw.session.metrics.read().monitors.len().max(1) as u32;
+                        rw.ui_state.stream_settings.vsync = v;
+                        sync_vsync = Some((
+                            addr_str,
+                            display_name,
+                            monitors,
+                            rw.ui_state.has_custom_stream_settings,
+                            rw.ui_state.stream_settings,
+                            v,
+                        ));
+                    }
+                    if let Some(pw) = remote_actions.retry_password_submitted {
+                        rw.base_request.password = pw.clone();
+                        retry_pw_update = Some((rw.base_request.server_key.clone(), pw));
+                    }
+                    if let Some(new_cfg) = remote_actions.save_stream_settings {
+                        let addr_str = rw.base_request.server_key.clone();
+                        let display_name = rw.session.display_name.read().clone();
+                        let monitors = rw.session.metrics.read().monitors.len().max(1) as u32;
+                        save_stream_cfg = Some((display_name, addr_str, monitors, new_cfg));
+                    } else if remote_actions.reset_stream_settings {
+                        let addr_str = rw.base_request.server_key.clone();
+                        let display_name = rw.session.display_name.read().clone();
+                        let monitors = rw.session.metrics.read().monitors.len().max(1) as u32;
+                        reset_stream_cfg = Some((display_name, addr_str, monitors));
                     }
                     if remote_actions.close_window {
                         close_this_window = true;
@@ -680,9 +753,58 @@ impl ZeroCastApp {
             }
         }
 
-        if let Some(v) = sync_vsync {
-            self.ui_state.settings.vsync = v;
-            self.ui_state.settings.save();
+        if let Some((addr_str, new_pw)) = retry_pw_update
+            && self
+                .ui_state
+                .settings
+                .update_saved_password_if_remembered(&addr_str, new_pw)
+            && let Some(hub) = &self.hub
+        {
+            hub.window.request_redraw();
+        }
+        if let Some((display_name, addr_str, monitors, new_cfg)) = save_stream_cfg {
+            self.ui_state.settings.set_server_stream_settings(
+                display_name,
+                addr_str,
+                monitors,
+                Some(new_cfg),
+            );
+            if let Some(rw) = self.remotes.get_mut(&window_id) {
+                Self::apply_live_stream_settings_to_window(rw, new_cfg, true);
+            }
+            if let Some(hub) = &self.hub {
+                hub.window.request_redraw();
+            }
+        } else if let Some((display_name, addr_str, monitors)) = reset_stream_cfg {
+            self.ui_state.settings.set_server_stream_settings(
+                display_name,
+                addr_str,
+                monitors,
+                None,
+            );
+            let default_cfg = self.ui_state.settings.default_stream_settings();
+            if let Some(rw) = self.remotes.get_mut(&window_id) {
+                Self::apply_live_stream_settings_to_window(rw, default_cfg, false);
+            }
+            if let Some(hub) = &self.hub {
+                hub.window.request_redraw();
+            }
+        } else if let Some((addr_str, display_name, monitors, has_custom, custom_cfg, v)) = sync_vsync
+        {
+            if has_custom {
+                self.ui_state.settings.set_server_stream_settings(
+                    display_name,
+                    addr_str,
+                    monitors,
+                    Some(custom_cfg),
+                );
+            } else {
+                self.ui_state.settings.vsync = v;
+                self.ui_state.settings.save();
+            }
+            if let Some(hub) = &self.hub {
+                hub.window.request_redraw();
+            }
         }
         if close_this_window {
             self.close_remote_window(window_id);

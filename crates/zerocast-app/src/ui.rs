@@ -36,8 +36,8 @@ use shadcn_egui::{Theme, layout};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use zerocast_net::ServerIdentity;
 use zerocast_protocol::{
-    DEFAULT_QUIC_PORT, InputEventPayload, IpcRequest, StreamConfig, SyncFolderSummary,
-    SyncPeerConfig, VideoCodec,
+    DEFAULT_QUIC_PORT, InputEventPayload, IpcRequest, SyncFolderSummary, SyncPeerConfig,
+    VideoCodec,
 };
 
 use crate::brand;
@@ -46,7 +46,7 @@ use crate::session::{
     ConnectRequest, ConnectionState, RemoteSessionHandle, SessionBridge, SessionId,
     detect_local_lan_ip, install_obs_plugin_from_app, obs_plugin_installed_path, open_in_explorer,
 };
-use crate::settings::{ThemeMode, UiSettings};
+use crate::settings::{ServerStreamSettings, StreamPreset, ThemeMode, UiSettings};
 use crate::theme::{
     BADGE_SUCCESS, BADGE_TELEMETRY, BADGE_WARNING, DANGER_OUTLINE, NAV_ITEM, apply_theme_mode,
 };
@@ -75,14 +75,15 @@ const HUD_MARGIN_Y: i8 = 6;
 const HUD_FLOATING_TOP_OFFSET: f32 = 8.0;
 const HUD_FLOATING_INSET_X: f32 = 12.0;
 const HUD_MIN_WIDTH: f32 = 320.0;
-const HUD_SINGLE_ROW_MIN_W: f32 = 820.0;
-const HUD_SINGLE_ROW_MULTI_MON_MIN_W: f32 = 960.0;
+const HUD_SINGLE_ROW_MIN_W: f32 = 860.0;
+const HUD_SINGLE_ROW_MULTI_MON_MIN_W: f32 = 1000.0;
 const HUD_EDGE_HOTZONE_Y: f32 = 14.0;
 const HUD_AUTO_HIDE_DELAY: Duration = Duration::from_millis(450);
 const TOAST_OFFSET: f32 = 16.0; // bottom-4 right-4
 const TOAST_WIDTH: f32 = 300.0;
 const OVERLAY_CARD_W: f32 = 420.0;
 const AUTH_DIALOG_W: f32 = 430.0;
+const STREAM_DIALOG_W: f32 = 520.0;
 const SYNC_DIALOG_W: f32 = 580.0;
 const SPINNER_LG_PX: f32 = 24.0; // size-6
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
@@ -110,6 +111,7 @@ pub struct UiFrameActions {
     pub focus_session: Option<SessionId>,
     pub close_session: Option<SessionId>,
     pub close_all_sessions: bool,
+    pub apply_server_stream_settings: Option<(String, ServerStreamSettings, bool)>,
     pub new_language: Option<Language>,
     pub new_theme_mode: Option<ThemeMode>,
 }
@@ -139,6 +141,16 @@ impl Default for AuthDialogState {
             error: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StreamSettingsDialogState {
+    pub open: bool,
+    pub server_name: String,
+    pub addr: String,
+    pub monitors: u32,
+    pub has_custom: bool,
+    pub draft: ServerStreamSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -185,10 +197,10 @@ impl Default for SyncFolderDialogState {
 pub struct AppUiState {
     pub active_tab: DashboardTab,
     pub settings: UiSettings,
-    pub show_connect_password: bool,
     pub show_server_password: bool,
     pub show_sync_server_password: bool,
     pub auth_dialog: AuthDialogState,
+    pub stream_dialog: StreamSettingsDialogState,
     pub sync_dialog: SyncFolderDialogState,
     pub files_sub_tab: usize,
     pub adhoc_files: Vec<PathBuf>,
@@ -228,10 +240,10 @@ impl Default for AppUiState {
         Self {
             active_tab: DashboardTab::RemoteDesktop,
             settings,
-            show_connect_password: false,
             show_server_password: false,
             show_sync_server_password: false,
             auth_dialog: AuthDialogState::default(),
+            stream_dialog: StreamSettingsDialogState::default(),
             sync_dialog: SyncFolderDialogState::default(),
             files_sub_tab: 0,
             adhoc_files: Vec::new(),
@@ -279,6 +291,7 @@ struct AddressBookEntry {
     is_lan_online: bool,
     is_saved: bool,
     remember_password: bool,
+    custom_stream_summary: Option<String>,
     cert_fp_prefix: Option<String>,
 }
 
@@ -426,19 +439,14 @@ impl AppUiState {
     }
 
     fn build_connect_request(&self, addr: SocketAddr, password: String) -> ConnectRequest {
+        let addr_key = addr.to_string();
+        let effective = self.settings.effective_stream_settings(&addr_key);
         ConnectRequest {
             addr,
-            server_key: addr.to_string(),
+            server_key: addr_key,
             password,
-            config: StreamConfig {
-                monitor_index: 0,
-                codec: self.settings.codec,
-                target_bitrate_kbps: self.settings.target_bitrate_mbps * 1000,
-                target_fps: self.settings.target_fps,
-                fec_parity_packets: self.settings.fec_parity,
-                audio_enabled: self.settings.audio_enabled,
-            },
-            auto_reconnect: self.settings.auto_reconnect,
+            config: effective.to_stream_config(0),
+            auto_reconnect: effective.auto_reconnect,
         }
     }
 
@@ -450,13 +458,10 @@ impl AppUiState {
             .find(|h| h.addr == addr_norm);
         let (pw, remember) = match saved {
             Some(entry) => (
-                entry
-                    .saved_password
-                    .clone()
-                    .unwrap_or_else(|| self.settings.password.clone()),
+                entry.saved_password.clone().unwrap_or_default(),
                 entry.remember_password,
             ),
-            None => (self.settings.password.clone(), true),
+            None => (String::new(), true),
         };
         self.auth_dialog = AuthDialogState {
             open: true,
@@ -471,6 +476,28 @@ impl AppUiState {
             show_password: false,
             monitors: monitors.max(1),
             error: None,
+        };
+    }
+
+    pub fn open_stream_settings_dialog(
+        &mut self,
+        server_name: String,
+        addr_norm: String,
+        monitors: u32,
+    ) {
+        let has_custom = self.settings.has_custom_stream_settings(&addr_norm);
+        let draft = self.settings.effective_stream_settings(&addr_norm);
+        self.stream_dialog = StreamSettingsDialogState {
+            open: true,
+            server_name: if server_name.trim().is_empty() {
+                addr_norm.clone()
+            } else {
+                server_name
+            },
+            addr: addr_norm,
+            monitors: monitors.max(1),
+            has_custom,
+            draft,
         };
     }
 
@@ -575,6 +602,7 @@ impl AppUiState {
         let mut actions = UiFrameActions::default();
         self.draw_dashboard_shell(ui, bridge, &mut actions);
         self.draw_auth_dialog(ui.ctx(), &mut actions);
+        self.draw_stream_settings_dialog(ui.ctx(), &mut actions);
         self.draw_sync_folder_dialog(ui.ctx(), bridge);
         actions
     }
@@ -679,7 +707,6 @@ impl AppUiState {
                     let pw = self.auth_dialog.password.clone();
                     let remember = self.auth_dialog.remember_password;
                     let monitors = self.auth_dialog.monitors;
-                    self.settings.password = pw.clone();
                     self.settings.manual_addr = addr_norm.clone();
                     self.settings.upsert_saved_server(
                         name.clone(),
@@ -700,6 +727,114 @@ impl AppUiState {
             }
         } else {
             self.auth_dialog.open = open;
+        }
+    }
+
+    fn draw_stream_settings_dialog(&mut self, ctx: &egui::Context, actions: &mut UiFrameActions) {
+        if !self.stream_dialog.open {
+            return;
+        }
+        let s = tr(self.settings.language);
+        let mut open = self.stream_dialog.open;
+        let mut save_clicked = false;
+        let mut reset_clicked = false;
+        let mut cancel_clicked = false;
+
+        Dialog::new("zc_server_stream_dialog", s.server_stream_dialog_title)
+            .description(s.server_stream_dialog_desc)
+            .width(STREAM_DIALOG_W)
+            .show(ctx, &mut open, |ui| {
+                layout::vstack(ui, CARD_GAP, |ui| {
+                    Item::new()
+                        .id_salt("zc_stream_target_card")
+                        .variant(ItemVariant::Muted)
+                        .size(ItemSize::Sm)
+                        .icon(lucide::MONITOR)
+                        .title(&self.stream_dialog.server_name)
+                        .description(format!("{} (QUIC / UDP)", self.stream_dialog.addr))
+                        .show(ui, |ui| {
+                            if self.stream_dialog.has_custom {
+                                ui.add(
+                                    Badge::new(s.server_stream_mode_custom_badge)
+                                        .variant(BADGE_TELEMETRY),
+                                );
+                            } else {
+                                ui.add(
+                                    Badge::new(s.server_stream_mode_default_badge)
+                                        .variant(BadgeVariant::Outline),
+                                );
+                            }
+                        });
+
+                    FieldGroup::new().show(ui, |ui| {
+                        draw_stream_settings_fields(
+                            ui,
+                            "zc_srv_dlg",
+                            &mut self.stream_dialog.draft,
+                            s,
+                        );
+                    });
+                });
+
+                dialog::footer(ui, |ui| {
+                    layout::space_between(
+                        ui,
+                        |ui| {
+                            if ui
+                                .add(
+                                    Button::new(s.reset_to_default_btn)
+                                        .icon(lucide::REFRESH_CW)
+                                        .variant(ButtonVariant::Outline),
+                                )
+                                .clicked()
+                            {
+                                reset_clicked = true;
+                            }
+                        },
+                        |ui| {
+                            layout::row(ui, ITEM_GAP, |ui| {
+                                if ui
+                                    .add(Button::new(s.cancel_btn).variant(ButtonVariant::Outline))
+                                    .clicked()
+                                {
+                                    cancel_clicked = true;
+                                }
+                                if ui
+                                    .add(Button::new(s.save_settings_btn).icon(lucide::CHECK))
+                                    .clicked()
+                                {
+                                    save_clicked = true;
+                                }
+                            });
+                        },
+                    );
+                });
+            });
+
+        if cancel_clicked {
+            self.stream_dialog.open = false;
+            return;
+        }
+        if reset_clicked {
+            let addr = self.stream_dialog.addr.clone();
+            let name = self.stream_dialog.server_name.clone();
+            let monitors = self.stream_dialog.monitors;
+            self.settings
+                .set_server_stream_settings(name, addr.clone(), monitors, None);
+            let default_cfg = self.settings.default_stream_settings();
+            actions.apply_server_stream_settings = Some((addr, default_cfg, false));
+            self.stream_dialog.open = false;
+        } else if save_clicked {
+            let addr = self.stream_dialog.addr.clone();
+            let name = self.stream_dialog.server_name.clone();
+            let monitors = self.stream_dialog.monitors;
+            let draft = self.stream_dialog.draft;
+            self.settings
+                .set_server_stream_settings(name, addr.clone(), monitors, Some(draft));
+            actions.apply_server_stream_settings = Some((addr, draft, true));
+            self.stream_dialog.open = false;
+        } else {
+            self.stream_dialog.open = open;
         }
     }
 
@@ -1459,6 +1594,9 @@ impl AppUiState {
                     is_lan_online: true,
                     is_saved: saved.is_some(),
                     remember_password: saved.is_some_and(|h| h.remember_password),
+                    custom_stream_summary: saved
+                        .and_then(|h| h.stream_settings)
+                        .map(|cfg| cfg.summary_badge()),
                     cert_fp_prefix: Some(srv.cert_fp_prefix.clone()),
                 });
             }
@@ -1472,6 +1610,9 @@ impl AppUiState {
                         is_lan_online: false,
                         is_saved: true,
                         remember_password: saved.remember_password,
+                        custom_stream_summary: saved
+                            .stream_settings
+                            .map(|cfg| cfg.summary_badge()),
                         cert_fp_prefix: None,
                     });
                 }
@@ -1506,6 +1647,7 @@ impl AppUiState {
                         };
                         let mut to_remove: Option<String> = None;
                         let mut auth_click: Option<(String, String, u32)> = None;
+                        let mut settings_click: Option<(String, String, u32)> = None;
                         let mut direct_click: Option<(String, String, u32)> = None;
 
                         layout::vstack(ui, CARD_GAP, |ui| {
@@ -1536,6 +1678,34 @@ impl AppUiState {
                                                             );
                                                             if key_btn.clicked() {
                                                                 auth_click = Some((
+                                                                    entry.name.clone(),
+                                                                    entry.addr.clone(),
+                                                                    entry.monitors,
+                                                                ));
+                                                            }
+
+                                                            let gear_variant = if entry
+                                                                .custom_stream_summary
+                                                                .is_some()
+                                                            {
+                                                                ButtonVariant::Secondary
+                                                            } else {
+                                                                ButtonVariant::Outline
+                                                            };
+                                                            let gear_btn = ui.add(
+                                                                Button::new(
+                                                                    s.server_stream_settings_tooltip,
+                                                                )
+                                                                .icon(lucide::SETTINGS)
+                                                                .variant(gear_variant)
+                                                                .size(ButtonSize::IconSm),
+                                                            );
+                                                            tooltip(
+                                                                gear_btn.clone(),
+                                                                s.server_stream_settings_tooltip,
+                                                            );
+                                                            if gear_btn.clicked() {
+                                                                settings_click = Some((
                                                                     entry.name.clone(),
                                                                     entry.addr.clone(),
                                                                     entry.monitors,
@@ -1660,6 +1830,19 @@ impl AppUiState {
                                                                     .variant(BadgeVariant::Outline),
                                                             );
                                                         }
+                                                        if let Some(summary) =
+                                                            &entry.custom_stream_summary
+                                                        {
+                                                            let custom_badge = ui.add(
+                                                                Badge::new(summary)
+                                                                    .icon(lucide::SETTINGS)
+                                                                    .variant(BADGE_TELEMETRY),
+                                                            );
+                                                            tooltip(
+                                                                custom_badge,
+                                                                s.server_stream_mode_custom_badge,
+                                                            );
+                                                        }
                                                         if let Some(fp) = &entry.cert_fp_prefix {
                                                             ui.add(
                                                                 Badge::new(format!("fp:{fp}"))
@@ -1677,7 +1860,9 @@ impl AppUiState {
                         if let Some(addr) = to_remove {
                             self.settings.remove_saved_server(&addr);
                         }
-                        if let Some((name, addr, monitors)) = auth_click {
+                        if let Some((name, addr, monitors)) = settings_click {
+                            self.open_stream_settings_dialog(name, addr, monitors);
+                        } else if let Some((name, addr, monitors)) = auth_click {
                             self.connect_or_prompt(name, &addr, monitors, true, bridge, actions);
                         } else if let Some((name, addr, monitors)) = direct_click {
                             self.connect_or_prompt(name, &addr, monitors, false, bridge, actions);
@@ -1686,181 +1871,15 @@ impl AppUiState {
                 });
             });
 
-            // Card 4: Default Stream Quality Settings (applied to new remote windows)
+            // Card 4: Default Stream Quality Settings (applied to servers without custom settings)
             Card::new().show(ui, |ui| {
                 card_header(ui, s.connect_settings_title, s.connect_settings_desc);
                 separator(ui);
                 card_content(ui, |ui| {
                     FieldGroup::new().show(ui, |ui| {
-                        let mut changed = false;
-
-                        Field::new()
-                            .horizontal()
-                            .label(s.password_label)
-                            .show(ui, |ui| {
-                                layout::row(ui, ITEM_GAP, |ui| {
-                                    if ui
-                                        .add(
-                                            Input::new(&mut self.settings.password)
-                                                .password(!self.show_connect_password)
-                                                .max_width(PW_INPUT_W)
-                                                .hint(s.password_hint),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                    let eye_icon = if self.show_connect_password {
-                                        lucide::EYE_OFF
-                                    } else {
-                                        lucide::EYE
-                                    };
-                                    let eye_btn = ui.add(
-                                        Button::new(s.show_pw_tooltip)
-                                            .icon(eye_icon)
-                                            .variant(ButtonVariant::Outline)
-                                            .size(ButtonSize::Icon),
-                                    );
-                                    tooltip(eye_btn.clone(), s.show_pw_tooltip);
-                                    if eye_btn.clicked() {
-                                        self.show_connect_password = !self.show_connect_password;
-                                    }
-                                });
-                            });
-
-                        ui.add(FieldSeparator::new().content(s.section_stream));
-
-                        let mut codec_idx = match self.settings.codec {
-                            VideoCodec::H264 => 0,
-                            VideoCodec::Hevc => 1,
-                        };
-                        Field::new().horizontal().label(s.codec_label).show(ui, |ui| {
-                            if ui
-                                .add(
-                                    Select::new(
-                                        "zc_codec",
-                                        &mut codec_idx,
-                                        &["H.264 (Low Latency)", "HEVC / H.265"],
-                                    )
-                                    .width(CONTROL_W),
-                                )
-                                .changed()
-                            {
-                                self.settings.codec = if codec_idx == 1 {
-                                    VideoCodec::Hevc
-                                } else {
-                                    VideoCodec::H264
-                                };
-                                changed = true;
-                            }
-                        });
-
-                        let mut fps_idx = match self.settings.target_fps {
-                            120 => 1,
-                            144 => 2,
-                            _ => 0,
-                        };
-                        Field::new().horizontal().label(s.fps_label).show(ui, |ui| {
-                            if ui
-                                .add(
-                                    Select::new(
-                                        "zc_fps",
-                                        &mut fps_idx,
-                                        &["60 FPS", "120 FPS", "144 FPS"],
-                                    )
-                                    .width(CONTROL_W),
-                                )
-                                .changed()
-                            {
-                                self.settings.target_fps = match fps_idx {
-                                    1 => 120,
-                                    2 => 144,
-                                    _ => 60,
-                                };
-                                changed = true;
-                            }
-                        });
-
-                        let mut fec_idx = (self.settings.fec_parity as usize).min(2);
-                        Field::new().horizontal().label(s.fec_label).show(ui, |ui| {
-                            if ui
-                                .add(
-                                    Select::new(
-                                        "zc_fec",
-                                        &mut fec_idx,
-                                        &[s.fec_lan, s.fec_balanced, s.fec_wifi],
-                                    )
-                                    .width(CONTROL_W),
-                                )
-                                .changed()
-                            {
-                                self.settings.fec_parity = fec_idx as u8;
-                                changed = true;
-                            }
-                        });
-
-                        let mut bitrate_f = self.settings.target_bitrate_mbps as f32;
-                        Field::new()
-                            .horizontal()
-                            .label(s.bitrate_label)
-                            .show(ui, |ui| {
-                                if ui
-                                    .add(
-                                        Slider::new(&mut bitrate_f, 5.0..=100.0)
-                                            .step(1.0)
-                                            .label(s.bitrate_label),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.target_bitrate_mbps = bitrate_f.round() as u32;
-                                    changed = true;
-                                }
-                                ui.add(
-                                    Badge::new(format!(
-                                        "{} Mbps",
-                                        self.settings.target_bitrate_mbps
-                                    ))
-                                    .variant(BadgeVariant::Secondary),
-                                );
-                            });
-
-                        Field::new()
-                            .horizontal()
-                            .label(s.audio_label)
-                            .description(s.audio_desc)
-                            .show(ui, |ui| {
-                                if ui
-                                    .add(Switch::new(&mut self.settings.audio_enabled))
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            });
-
-                        Field::new()
-                            .horizontal()
-                            .label(s.vsync_label)
-                            .description(s.vsync_desc)
-                            .show(ui, |ui| {
-                                if ui.add(Switch::new(&mut self.settings.vsync)).changed() {
-                                    changed = true;
-                                }
-                            });
-
-                        Field::new()
-                            .horizontal()
-                            .label(s.auto_reconnect_label)
-                            .description(s.auto_reconnect_desc)
-                            .show(ui, |ui| {
-                                if ui
-                                    .add(Switch::new(&mut self.settings.auto_reconnect))
-                                    .changed()
-                                {
-                                    changed = true;
-                                }
-                            });
-
-                        if changed {
+                        let mut default_cfg = self.settings.default_stream_settings();
+                        if draw_stream_settings_fields(ui, "zc_default", &mut default_cfg, s) {
+                            self.settings.set_default_stream_settings(default_cfg);
                             self.settings.save();
                         }
                     });
@@ -3403,6 +3422,166 @@ impl AppUiState {
 // Dedicated Remote Desktop Window UI (1 window per Server, VNC-style HUD)
 // =========================================================================
 
+fn draw_stream_settings_fields(
+    ui: &mut egui::Ui,
+    id_prefix: &str,
+    cfg: &mut ServerStreamSettings,
+    s: &Strings,
+) -> bool {
+    let mut changed = false;
+
+    Field::new()
+        .horizontal()
+        .label(s.preset_label)
+        .show(ui, |ui| {
+            layout::wrap_row(ui, COMPACT_GAP, |ui| {
+                for (preset, lbl) in [
+                    (StreamPreset::LanUltra, s.preset_lan_ultra),
+                    (StreamPreset::Balanced, s.preset_balanced),
+                    (StreamPreset::WifiSaver, s.preset_wifi_saver),
+                ] {
+                    if ui
+                        .add(
+                            Button::new(lbl)
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm),
+                        )
+                        .clicked()
+                    {
+                        cfg.apply_preset(preset);
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+    let codec_id = format!("{id_prefix}_codec");
+    let mut codec_idx = match cfg.codec {
+        VideoCodec::H264 => 0,
+        VideoCodec::Hevc => 1,
+    };
+    Field::new().horizontal().label(s.codec_label).show(ui, |ui| {
+        if ui
+            .add(
+                Select::new(
+                    &codec_id,
+                    &mut codec_idx,
+                    &["H.264 (Low Latency)", "HEVC / H.265"],
+                )
+                .width(CONTROL_W),
+            )
+            .changed()
+        {
+            cfg.codec = if codec_idx == 1 {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            };
+            changed = true;
+        }
+    });
+
+    let fps_id = format!("{id_prefix}_fps");
+    let mut fps_idx = match cfg.target_fps {
+        120 => 1,
+        144 => 2,
+        _ => 0,
+    };
+    Field::new().horizontal().label(s.fps_label).show(ui, |ui| {
+        if ui
+            .add(
+                Select::new(
+                    &fps_id,
+                    &mut fps_idx,
+                    &["60 FPS", "120 FPS", "144 FPS"],
+                )
+                .width(CONTROL_W),
+            )
+            .changed()
+        {
+            cfg.target_fps = match fps_idx {
+                1 => 120,
+                2 => 144,
+                _ => 60,
+            };
+            changed = true;
+        }
+    });
+
+    let fec_id = format!("{id_prefix}_fec");
+    let mut fec_idx = (cfg.fec_parity as usize).min(2);
+    Field::new().horizontal().label(s.fec_label).show(ui, |ui| {
+        if ui
+            .add(
+                Select::new(
+                    &fec_id,
+                    &mut fec_idx,
+                    &[s.fec_lan, s.fec_balanced, s.fec_wifi],
+                )
+                .width(CONTROL_W),
+            )
+            .changed()
+        {
+            cfg.fec_parity = fec_idx as u8;
+            changed = true;
+        }
+    });
+
+    let mut bitrate_f = cfg.target_bitrate_mbps as f32;
+    Field::new()
+        .horizontal()
+        .label(s.bitrate_label)
+        .show(ui, |ui| {
+            if ui
+                .add(
+                    Slider::new(&mut bitrate_f, 5.0..=100.0)
+                        .step(1.0)
+                        .label(s.bitrate_label),
+                )
+                .changed()
+            {
+                cfg.target_bitrate_mbps = bitrate_f.round() as u32;
+                changed = true;
+            }
+            ui.add(
+                Badge::new(format!("{} Mbps", cfg.target_bitrate_mbps))
+                    .variant(BadgeVariant::Secondary),
+            );
+        });
+
+    Field::new()
+        .horizontal()
+        .label(s.audio_label)
+        .description(s.audio_desc)
+        .show(ui, |ui| {
+            if ui.add(Switch::new(&mut cfg.audio_enabled)).changed() {
+                changed = true;
+            }
+        });
+
+    Field::new()
+        .horizontal()
+        .label(s.vsync_label)
+        .description(s.vsync_desc)
+        .show(ui, |ui| {
+            if ui.add(Switch::new(&mut cfg.vsync)).changed() {
+                changed = true;
+            }
+        });
+
+    Field::new()
+        .horizontal()
+        .label(s.auto_reconnect_label)
+        .description(s.auto_reconnect_desc)
+        .show(ui, |ui| {
+            if ui.add(Switch::new(&mut cfg.auto_reconnect)).changed() {
+                changed = true;
+            }
+        });
+
+    changed
+}
+
 pub struct RemoteWindowUiState {
     /// Always starts `true` on every new remote window so the toolbar is never lost.
     pub hud_pinned: bool,
@@ -3412,12 +3591,20 @@ pub struct RemoteWindowUiState {
     pub mouse_locked: bool,
     pub fullscreen: bool,
     pub vsync: bool,
+    pub stream_settings: ServerStreamSettings,
+    pub has_custom_stream_settings: bool,
+    pub stream_dialog_open: bool,
+    pub stream_dialog_draft: ServerStreamSettings,
     pub retry_password: String,
     pub show_retry_password: bool,
 }
 
 impl RemoteWindowUiState {
-    pub fn new(vsync: bool, initial_password: String) -> Self {
+    pub fn new(
+        stream_settings: ServerStreamSettings,
+        has_custom_stream_settings: bool,
+        initial_password: String,
+    ) -> Self {
         Self {
             hud_pinned: true,
             hud_hover_open: false,
@@ -3425,7 +3612,11 @@ impl RemoteWindowUiState {
             hud_pinned_height_pts: 0.0,
             mouse_locked: false,
             fullscreen: false,
-            vsync,
+            vsync: stream_settings.vsync,
+            stream_settings,
+            has_custom_stream_settings,
+            stream_dialog_open: false,
+            stream_dialog_draft: stream_settings,
             retry_password: initial_password,
             show_retry_password: false,
         }
@@ -3438,6 +3629,9 @@ pub struct RemoteFrameActions {
     pub toggle_fullscreen: Option<bool>,
     pub close_window: bool,
     pub vsync_changed: Option<bool>,
+    pub save_stream_settings: Option<ServerStreamSettings>,
+    pub reset_stream_settings: bool,
+    pub retry_password_submitted: Option<String>,
 }
 
 pub fn draw_remote_window_ui(
@@ -3688,10 +3882,101 @@ pub fn draw_remote_window_ui(
             if do_retry {
                 let mut retry_req = base_req.clone();
                 retry_req.password = remote_ui.retry_password.clone();
+                actions.retry_password_submitted = Some(remote_ui.retry_password.clone());
                 session.reconnect(retry_req);
             }
         }
         _ => {}
+    }
+
+    if remote_ui.stream_dialog_open {
+        let mut open = remote_ui.stream_dialog_open;
+        let mut save_clicked = false;
+        let mut reset_clicked = false;
+        let mut cancel_clicked = false;
+
+        Dialog::new("zc_remote_stream_dialog", s.server_stream_dialog_title)
+            .description(s.server_stream_dialog_desc)
+            .width(STREAM_DIALOG_W)
+            .show(ui.ctx(), &mut open, |ui| {
+                layout::vstack(ui, CARD_GAP, |ui| {
+                    Item::new()
+                        .id_salt(("zc_remote_stream_target", session.id))
+                        .variant(ItemVariant::Muted)
+                        .size(ItemSize::Sm)
+                        .icon(lucide::MONITOR)
+                        .title(&server_name)
+                        .description(format!("{} (QUIC / UDP)", session.addr))
+                        .show(ui, |ui| {
+                            if remote_ui.has_custom_stream_settings {
+                                ui.add(
+                                    Badge::new(s.server_stream_mode_custom_badge)
+                                        .variant(BADGE_TELEMETRY),
+                                );
+                            } else {
+                                ui.add(
+                                    Badge::new(s.server_stream_mode_default_badge)
+                                        .variant(BadgeVariant::Outline),
+                                );
+                            }
+                        });
+
+                    FieldGroup::new().show(ui, |ui| {
+                        draw_stream_settings_fields(
+                            ui,
+                            "zc_hud_dlg",
+                            &mut remote_ui.stream_dialog_draft,
+                            s,
+                        );
+                    });
+                });
+
+                dialog::footer(ui, |ui| {
+                    layout::space_between(
+                        ui,
+                        |ui| {
+                            if ui
+                                .add(
+                                    Button::new(s.reset_to_default_btn)
+                                        .icon(lucide::REFRESH_CW)
+                                        .variant(ButtonVariant::Outline),
+                                )
+                                .clicked()
+                            {
+                                reset_clicked = true;
+                            }
+                        },
+                        |ui| {
+                            layout::row(ui, ITEM_GAP, |ui| {
+                                if ui
+                                    .add(Button::new(s.cancel_btn).variant(ButtonVariant::Outline))
+                                    .clicked()
+                                {
+                                    cancel_clicked = true;
+                                }
+                                if ui
+                                    .add(Button::new(s.save_settings_btn).icon(lucide::CHECK))
+                                    .clicked()
+                                {
+                                    save_clicked = true;
+                                }
+                            });
+                        },
+                    );
+                });
+            });
+
+        if cancel_clicked {
+            remote_ui.stream_dialog_open = false;
+        } else if reset_clicked {
+            actions.reset_stream_settings = true;
+            remote_ui.stream_dialog_open = false;
+        } else if save_clicked {
+            actions.save_stream_settings = Some(remote_ui.stream_dialog_draft);
+            remote_ui.stream_dialog_open = false;
+        } else {
+            remote_ui.stream_dialog_open = open;
+        }
     }
 
     // Floating transfer toast when files are dropped onto this remote viewport.
@@ -3875,6 +4160,26 @@ fn draw_hud_right_controls(
             .labelled_by(vsync_lbl.id);
         if vsync_sw.changed() {
             actions.vsync_changed = Some(remote_ui.vsync);
+        }
+
+        let gear_variant = if remote_ui.has_custom_stream_settings {
+            ButtonVariant::Secondary
+        } else {
+            ButtonVariant::Outline
+        };
+        let gear_resp = ui.add(
+            Button::new(s.server_stream_settings_tooltip)
+                .icon(lucide::SETTINGS)
+                .variant(gear_variant)
+                .size(ButtonSize::IconSm),
+        );
+        tooltip(gear_resp.clone(), s.server_stream_settings_tooltip);
+        if gear_resp.clicked() {
+            remote_ui.stream_dialog_draft = remote_ui.stream_settings;
+            remote_ui.stream_dialog_open = true;
+            if remote_ui.mouse_locked {
+                actions.toggle_mouse_lock = Some(false);
+            }
         }
 
         let (pin_lbl, pin_icon, pin_tip) = if is_pinned {
@@ -4439,6 +4744,15 @@ mod tests {
                     saved_password: Some("secret".to_string()),
                     monitors: 1,
                     last_connected_unix: 100,
+                    stream_settings: Some(ServerStreamSettings {
+                        codec: VideoCodec::Hevc,
+                        target_fps: 120,
+                        target_bitrate_mbps: 40,
+                        fec_parity: 0,
+                        audio_enabled: true,
+                        vsync: true,
+                        auto_reconnect: true,
+                    }),
                 });
 
                 for tab in tabs {
@@ -4472,6 +4786,18 @@ mod tests {
                 let dlg_shapes =
                     run_passes(&ctx, egui::vec2(1280.0, 780.0), &mut state, &bridge, 3);
                 assert!(!dlg_shapes.is_empty());
+                state.auth_dialog.open = false;
+
+                // Render Per-Server Stream Quality & Options Dialog.
+                state.open_stream_settings_dialog(
+                    "Studio-Archive".to_string(),
+                    "192.168.1.99:27800".to_string(),
+                    1,
+                );
+                let stream_dlg_shapes =
+                    run_passes(&ctx, egui::vec2(1280.0, 780.0), &mut state, &bridge, 3);
+                assert!(!stream_dlg_shapes.is_empty());
+                state.stream_dialog.open = false;
             }
         }
     }
@@ -4517,7 +4843,11 @@ mod tests {
             ConnectionState::Connecting,
         );
         let base_req = state.build_connect_request(addr, "zerocast".to_string());
-        let mut remote_ui = RemoteWindowUiState::new(false, "zerocast".to_string());
+        let mut remote_ui = RemoteWindowUiState::new(
+            ServerStreamSettings::default(),
+            false,
+            "zerocast".to_string(),
+        );
         assert!(remote_ui.hud_pinned, "new remote window HUD must start pinned");
 
         // 1. Connecting overlay
@@ -4647,7 +4977,7 @@ mod tests {
         assert!(!handle_shapes.is_empty());
         assert_eq!(remote_ui.hud_pinned_height_pts, 0.0);
 
-        // Unpinned HUD + hover open -> floating toolbar
+        // Unpinned HUD + hover open -> floating toolbar + HUD Stream Settings dialog
         remote_ui.hud_hover_open = true;
         let float_shapes = run_remote_passes(
             &remote_ctx,
@@ -4659,6 +4989,19 @@ mod tests {
             3,
         );
         assert!(!float_shapes.is_empty());
+
+        remote_ui.stream_dialog_open = true;
+        let hud_dlg_shapes = run_remote_passes(
+            &remote_ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            3,
+        );
+        assert!(!hud_dlg_shapes.is_empty());
+        remote_ui.stream_dialog_open = false;
     }
 
     #[test]
@@ -4685,7 +5028,11 @@ mod tests {
             ..Default::default()
         };
         let base_req = state.build_connect_request(addr, "123vnc321".to_string());
-        let mut remote_ui = RemoteWindowUiState::new(false, "123vnc321".to_string());
+        let mut remote_ui = RemoteWindowUiState::new(
+            ServerStreamSettings::default(),
+            false,
+            "123vnc321".to_string(),
+        );
         remote_ui.hud_pinned = false;
         remote_ui.hud_hover_open = true;
 
@@ -4939,7 +5286,6 @@ mod tests {
     fn sync_and_screen_passwords_remain_isolated_in_ui_state() {
         let mut state = make_test_state(Language::Vi, ThemeMode::Dark);
         state.settings = UiSettings::default();
-        state.settings.password = "screen-default-pw".to_string();
         state.settings.server_password = "local-screen-pw".to_string();
         state.settings.sync_server_password = "local-sync-pw".to_string();
         state.settings.sync_client_password = "sync-default-pw".to_string();
@@ -4950,6 +5296,7 @@ mod tests {
             saved_password: Some("peer-a-screen-pw".to_string()),
             monitors: 1,
             last_connected_unix: 100,
+            stream_settings: None,
         });
         state.settings.saved_servers.push(SavedServer {
             name: "Peer-B".to_string(),
@@ -4958,6 +5305,7 @@ mod tests {
             saved_password: Some("peer-b-screen-pw".to_string()),
             monitors: 1,
             last_connected_unix: 90,
+            stream_settings: None,
         });
         state
             .settings
@@ -4977,7 +5325,95 @@ mod tests {
         state.open_auth_dialog("Peer-A".to_string(), "192.168.1.50:27800".to_string(), 1);
         assert_eq!(state.auth_dialog.password, "peer-a-screen-pw");
 
+        // New / unsaved server must start with an empty password (no cross-server leak).
         state.open_auth_dialog("Peer-C".to_string(), "192.168.1.52:27800".to_string(), 1);
-        assert_eq!(state.auth_dialog.password, "screen-default-pw");
+        assert_eq!(state.auth_dialog.password, "");
+    }
+
+    #[test]
+    fn remote_desktop_default_and_address_book_cards_never_clip() {
+        let sizes = [
+            egui::vec2(780.0, 1280.0),
+            egui::vec2(1024.0, 1280.0),
+            egui::vec2(1600.0, 1280.0),
+        ];
+        for lang in [Language::Vi, Language::En] {
+            let s = tr(lang);
+            let ctx = egui::Context::default();
+            setup_theme(&ctx, ThemeMode::Light);
+            let bridge = SessionBridge::new_for_test();
+            *bridge.discovered.write() = vec![DiscoveredServer {
+                service_fullname: "Studio-LAN._zerocast._udp.local.".to_string(),
+                server_name: "Studio-LAN".to_string(),
+                addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 9, 172))],
+                port: 27800,
+                monitors: 2,
+                cert_fp_prefix: "deadbeef".to_string(),
+                protocol_ver: 1,
+                screen_sharing: true,
+                file_sync: false,
+            }];
+
+            for size in sizes {
+                let mut state = make_test_state(lang, ThemeMode::Light);
+                state.active_tab = DashboardTab::RemoteDesktop;
+                state.settings.saved_servers.push(SavedServer {
+                    name: "Studio-LAN".to_string(),
+                    addr: "192.168.9.172:27800".to_string(),
+                    remember_password: true,
+                    saved_password: Some("pw".to_string()),
+                    monitors: 2,
+                    last_connected_unix: 100,
+                    stream_settings: Some(ServerStreamSettings {
+                        codec: VideoCodec::Hevc,
+                        target_fps: 120,
+                        target_bitrate_mbps: 40,
+                        fec_parity: 0,
+                        audio_enabled: true,
+                        vsync: true,
+                        auto_reconnect: true,
+                    }),
+                });
+
+                let shapes = run_passes(&ctx, size, &mut state, &bridge, 4);
+                let mut texts = Vec::new();
+                for clipped in &shapes {
+                    collect_text_bounds(&clipped.shape, clipped.clip_rect, &mut texts);
+                }
+
+                // Default Stream Settings card must NOT contain a password field anymore.
+                let pw_matches: Vec<_> = texts
+                    .iter()
+                    .filter(|(txt, bounds, _)| {
+                        txt == s.password_label && bounds.min.x >= SIDEBAR_WIDTH
+                    })
+                    .collect();
+                assert!(
+                    pw_matches.is_empty(),
+                    "Default Stream Settings should not render password label (lang={lang:?}, size={size:?})"
+                );
+
+                for expected in [s.connect_settings_title, s.preset_lan_ultra, s.preset_balanced, s.preset_wifi_saver] {
+                    let matches: Vec<_> = texts
+                        .iter()
+                        .filter(|(txt, bounds, _)| {
+                            txt == expected && bounds.min.x >= SIDEBAR_WIDTH
+                        })
+                        .collect();
+                    assert!(
+                        !matches.is_empty(),
+                        "missing '{expected}' in RemoteDesktop tab (lang={lang:?}, size={size:?})"
+                    );
+                    for (_, bounds, clip) in matches {
+                        assert!(
+                            bounds.min.x >= clip.min.x - 1.0
+                                && bounds.max.x <= clip.max.x + 1.0
+                                && bounds.max.x <= size.x + 0.5,
+                            "clipped '{expected}': bounds={bounds:?}, clip={clip:?}, size={size:?}, lang={lang:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

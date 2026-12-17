@@ -7,9 +7,89 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use zerocast_net::ServerIdentity;
-use zerocast_protocol::{DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT, VideoCodec};
+use zerocast_protocol::{DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT, StreamConfig, VideoCodec};
 
 use crate::i18n::Language;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPreset {
+    LanUltra,
+    Balanced,
+    WifiSaver,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ServerStreamSettings {
+    pub codec: VideoCodec,
+    pub target_fps: u32,
+    pub target_bitrate_mbps: u32,
+    pub fec_parity: u8,
+    pub audio_enabled: bool,
+    pub vsync: bool,
+    pub auto_reconnect: bool,
+}
+
+impl Default for ServerStreamSettings {
+    fn default() -> Self {
+        Self {
+            codec: VideoCodec::H264,
+            target_fps: 60,
+            target_bitrate_mbps: 25,
+            fec_parity: 1,
+            audio_enabled: true,
+            vsync: false,
+            auto_reconnect: true,
+        }
+    }
+}
+
+impl ServerStreamSettings {
+    pub fn apply_preset(&mut self, preset: StreamPreset) {
+        match preset {
+            StreamPreset::LanUltra => {
+                self.codec = VideoCodec::H264;
+                self.target_fps = 120;
+                self.target_bitrate_mbps = 50;
+                self.fec_parity = 0;
+            }
+            StreamPreset::Balanced => {
+                self.codec = VideoCodec::H264;
+                self.target_fps = 60;
+                self.target_bitrate_mbps = 25;
+                self.fec_parity = 1;
+            }
+            StreamPreset::WifiSaver => {
+                self.codec = VideoCodec::Hevc;
+                self.target_fps = 60;
+                self.target_bitrate_mbps = 12;
+                self.fec_parity = 2;
+            }
+        }
+    }
+
+    pub fn to_stream_config(self, monitor_index: u32) -> StreamConfig {
+        StreamConfig {
+            monitor_index,
+            codec: self.codec,
+            target_bitrate_kbps: self.target_bitrate_mbps * 1000,
+            target_fps: self.target_fps,
+            fec_parity_packets: self.fec_parity,
+            audio_enabled: self.audio_enabled,
+        }
+    }
+
+    pub fn summary_badge(&self) -> String {
+        let codec_str = match self.codec {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Hevc => "HEVC",
+        };
+        format!(
+            "{codec_str} • {}fps • {}M",
+            self.target_fps, self.target_bitrate_mbps
+        )
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedServer {
@@ -22,6 +102,8 @@ pub struct SavedServer {
     pub monitors: u32,
     #[serde(default)]
     pub last_connected_unix: u64,
+    #[serde(default)]
+    pub stream_settings: Option<ServerStreamSettings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,7 +124,6 @@ pub struct UiSettings {
     pub language: Language,
     pub theme_mode: ThemeMode,
     pub manual_addr: String,
-    pub password: String,
     pub server_password: String,
     #[serde(default = "default_sync_password")]
     pub sync_server_password: String,
@@ -71,7 +152,6 @@ impl Default for UiSettings {
             language: Language::Vi,
             theme_mode: ThemeMode::Dark,
             manual_addr: format!("127.0.0.1:{DEFAULT_QUIC_PORT}"),
-            password: "zerocast".to_string(),
             server_password: "zerocast".to_string(),
             sync_server_password: default_sync_password(),
             sync_client_password: default_sync_password(),
@@ -110,6 +190,117 @@ impl UiSettings {
         }
     }
 
+    pub fn default_stream_settings(&self) -> ServerStreamSettings {
+        ServerStreamSettings {
+            codec: self.codec,
+            target_fps: self.target_fps,
+            target_bitrate_mbps: self.target_bitrate_mbps,
+            fec_parity: self.fec_parity,
+            audio_enabled: self.audio_enabled,
+            vsync: self.vsync,
+            auto_reconnect: self.auto_reconnect,
+        }
+    }
+
+    pub fn set_default_stream_settings(&mut self, cfg: ServerStreamSettings) {
+        self.codec = cfg.codec;
+        self.target_fps = cfg.target_fps;
+        self.target_bitrate_mbps = cfg.target_bitrate_mbps;
+        self.fec_parity = cfg.fec_parity;
+        self.audio_enabled = cfg.audio_enabled;
+        self.vsync = cfg.vsync;
+        self.auto_reconnect = cfg.auto_reconnect;
+    }
+
+    pub fn has_custom_stream_settings(&self, addr: &str) -> bool {
+        let addr_norm = addr.trim();
+        self.saved_servers
+            .iter()
+            .find(|h| h.addr == addr_norm)
+            .is_some_and(|h| h.stream_settings.is_some())
+    }
+
+    pub fn effective_stream_settings(&self, addr: &str) -> ServerStreamSettings {
+        let addr_norm = addr.trim();
+        self.saved_servers
+            .iter()
+            .find(|h| h.addr == addr_norm)
+            .and_then(|h| h.stream_settings)
+            .unwrap_or_else(|| self.default_stream_settings())
+    }
+
+    pub fn set_server_stream_settings_in_memory(
+        &mut self,
+        name: String,
+        addr: String,
+        monitors: u32,
+        stream_settings: Option<ServerStreamSettings>,
+    ) {
+        let addr_norm = addr.trim().to_string();
+        if let Some(existing) = self.saved_servers.iter_mut().find(|h| h.addr == addr_norm) {
+            if !name.trim().is_empty() {
+                existing.name = name;
+            }
+            if monitors > 0 {
+                existing.monitors = monitors;
+            }
+            existing.stream_settings = stream_settings;
+        } else if stream_settings.is_some() {
+            let display_name = if name.trim().is_empty() {
+                addr_norm.clone()
+            } else {
+                name
+            };
+            self.saved_servers.push(SavedServer {
+                name: display_name,
+                addr: addr_norm,
+                remember_password: false,
+                saved_password: None,
+                monitors: monitors.max(1),
+                last_connected_unix: 0,
+                stream_settings,
+            });
+        }
+    }
+
+    pub fn set_server_stream_settings(
+        &mut self,
+        name: String,
+        addr: String,
+        monitors: u32,
+        stream_settings: Option<ServerStreamSettings>,
+    ) {
+        self.set_server_stream_settings_in_memory(name, addr, monitors, stream_settings);
+        self.save();
+    }
+
+    pub fn update_saved_password_if_remembered_in_memory(
+        &mut self,
+        addr: &str,
+        new_password: String,
+    ) -> bool {
+        let addr_norm = addr.trim();
+        if let Some(existing) = self.saved_servers.iter_mut().find(|h| h.addr == addr_norm)
+            && existing.remember_password
+        {
+            existing.saved_password = Some(new_password);
+            return true;
+        }
+        false
+    }
+
+    pub fn update_saved_password_if_remembered(
+        &mut self,
+        addr: &str,
+        new_password: String,
+    ) -> bool {
+        let updated = self.update_saved_password_if_remembered_in_memory(addr, new_password);
+        if updated {
+            self.save();
+        }
+        updated
+    }
+
     pub fn upsert_saved_server_in_memory(
         &mut self,
         name: String,
@@ -141,6 +332,7 @@ impl UiSettings {
                 saved_password: if remember_password { password } else { None },
                 monitors,
                 last_connected_unix: now,
+                stream_settings: None,
             });
         }
         self.saved_servers
@@ -207,11 +399,121 @@ mod tests {
             "server_password": "screen-host-pw"
         }"#;
         let parsed: UiSettings = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(parsed.password, "remote-only-pw");
+        assert_eq!(parsed.manual_addr, "192.168.1.10:27800");
         assert_eq!(parsed.server_password, "screen-host-pw");
         assert_eq!(parsed.sync_server_password, "zerocast");
         assert_eq!(parsed.sync_client_password, "zerocast");
         assert!(parsed.saved_sync_passwords.is_empty());
+
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!reserialized.contains("\"password\""));
+    }
+
+    #[test]
+    fn per_server_stream_settings_independent_copy_and_reset() {
+        let mut s = UiSettings::default();
+        let addr = "192.168.1.77:27800";
+
+        // Before custom override, follows global defaults.
+        assert!(!s.has_custom_stream_settings(addr));
+        assert_eq!(s.effective_stream_settings(addr).target_fps, 60);
+
+        s.target_fps = 120;
+        assert_eq!(s.effective_stream_settings(addr).target_fps, 120);
+
+        // Saving custom settings creates an independent snapshot (without touching password).
+        let mut custom = ServerStreamSettings::default();
+        custom.apply_preset(StreamPreset::WifiSaver);
+        custom.vsync = true;
+        s.set_server_stream_settings_in_memory(
+            "Studio-PC".to_string(),
+            addr.to_string(),
+            2,
+            Some(custom),
+        );
+        assert!(s.has_custom_stream_settings(addr));
+        assert_eq!(s.saved_servers[0].saved_password, None);
+        assert!(!s.saved_servers[0].remember_password);
+
+        // Changing global defaults afterwards does not overwrite custom snapshot.
+        s.target_fps = 144;
+        s.codec = VideoCodec::H264;
+        let eff = s.effective_stream_settings(addr);
+        assert_eq!(eff.codec, VideoCodec::Hevc);
+        assert_eq!(eff.target_fps, 60);
+        assert_eq!(eff.target_bitrate_mbps, 12);
+        assert_eq!(eff.fec_parity, 2);
+        assert!(eff.vsync);
+
+        // Upserting password preserves custom stream_settings.
+        s.upsert_saved_server_in_memory(
+            "Studio-PC".to_string(),
+            addr.to_string(),
+            true,
+            Some("pw-77".to_string()),
+            2,
+        );
+        assert!(s.has_custom_stream_settings(addr));
+        assert_eq!(s.effective_stream_settings(addr).target_bitrate_mbps, 12);
+
+        // Resetting clears stream_settings back to global defaults while preserving saved password.
+        s.set_server_stream_settings_in_memory(
+            "Studio-PC".to_string(),
+            addr.to_string(),
+            2,
+            None,
+        );
+        assert!(!s.has_custom_stream_settings(addr));
+        assert_eq!(s.effective_stream_settings(addr).target_fps, 144);
+        assert_eq!(
+            s.saved_servers[0].saved_password.as_deref(),
+            Some("pw-77")
+        );
+    }
+
+    #[test]
+    fn update_saved_password_if_remembered_respects_flag() {
+        let mut s = UiSettings::default();
+        s.upsert_saved_server_in_memory(
+            "Remembered".to_string(),
+            "10.0.0.1:27800".to_string(),
+            true,
+            Some("old-pw".to_string()),
+            1,
+        );
+        s.upsert_saved_server_in_memory(
+            "Ephemeral".to_string(),
+            "10.0.0.2:27800".to_string(),
+            false,
+            None,
+            1,
+        );
+
+        assert!(s.update_saved_password_if_remembered_in_memory(
+            "10.0.0.1:27800",
+            "new-pw".to_string()
+        ));
+        assert!(!s.update_saved_password_if_remembered_in_memory(
+            "10.0.0.2:27800",
+            "should-not-save".to_string()
+        ));
+        assert!(!s.update_saved_password_if_remembered_in_memory(
+            "10.0.0.99:27800",
+            "missing".to_string()
+        ));
+
+        let r = s
+            .saved_servers
+            .iter()
+            .find(|h| h.addr == "10.0.0.1:27800")
+            .unwrap();
+        let e = s
+            .saved_servers
+            .iter()
+            .find(|h| h.addr == "10.0.0.2:27800")
+            .unwrap();
+        assert_eq!(r.saved_password.as_deref(), Some("new-pw"));
+        assert_eq!(e.saved_password, None);
     }
 
     #[test]
