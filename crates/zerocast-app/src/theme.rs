@@ -20,40 +20,39 @@ pub const BADGE_TELEMETRY: AppVariant<BadgeVariant> = BadgeVariant::app("telemet
 pub const DANGER_OUTLINE: AppVariant<ButtonVariant> = ButtonVariant::app("danger-outline");
 pub const NAV_ITEM: AppVariant<ItemVariant> = ItemVariant::app("nav-item");
 
-static SEGOE_FONT_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
-static MONO_FONT_BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+static SEGOE_FONT_DATA: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+static MONO_FONT_DATA: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
 
-fn read_first_existing_font(paths: &[&str]) -> Option<Vec<u8>> {
-    paths.iter().find_map(|p| std::fs::read(p).ok())
+fn load_first_existing_font(paths: &[&str]) -> Option<Arc<FontData>> {
+    paths
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+        .map(|bytes| Arc::new(FontData::from_owned(bytes)))
 }
 
 /// Builds and applies the ZeroCast `shadcn-egui` theme and Vietnamese-capable fonts ONCE per context.
 pub fn setup_theme(ctx: &egui::Context, mode: ThemeMode) {
     let mut fonts = FontDefinitions::default();
-    if let Some(bytes) = SEGOE_FONT_BYTES.get_or_init(|| {
-        read_first_existing_font(&[
+    if let Some(font) = SEGOE_FONT_DATA.get_or_init(|| {
+        load_first_existing_font(&[
             r"C:\Windows\Fonts\SegUIVar.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
         ])
     }) {
-        fonts
-            .font_data
-            .insert("segoe-ui".into(), Arc::new(FontData::from_owned(bytes.clone())));
+        fonts.font_data.insert("segoe-ui".into(), Arc::clone(font));
         fonts
             .families
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "segoe-ui".into());
     }
-    if let Some(bytes) = MONO_FONT_BYTES.get_or_init(|| {
-        read_first_existing_font(&[
+    if let Some(font) = MONO_FONT_DATA.get_or_init(|| {
+        load_first_existing_font(&[
             r"C:\Windows\Fonts\CascadiaMono.ttf",
             r"C:\Windows\Fonts\consola.ttf",
         ])
     }) {
-        fonts
-            .font_data
-            .insert("consolas".into(), Arc::new(FontData::from_owned(bytes.clone())));
+        fonts.font_data.insert("consolas".into(), Arc::clone(font));
         fonts
             .families
             .entry(FontFamily::Monospace)

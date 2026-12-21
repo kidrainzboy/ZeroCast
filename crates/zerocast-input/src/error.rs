@@ -11,6 +11,13 @@ pub enum InputError {
 
     #[error("SendInput injected {sent} of {expected} events")]
     PartialInject { sent: u32, expected: u32 },
+
+    #[error("SendInput rejected ({sent}/{expected}): {reason}")]
+    InjectRejected {
+        sent: u32,
+        expected: u32,
+        reason: String,
+    },
 }
 
 impl From<windows::core::Error> for InputError {

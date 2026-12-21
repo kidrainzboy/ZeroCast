@@ -8,7 +8,7 @@ use std::{
 };
 
 use zerocast_protocol::VideoCodec;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -37,12 +37,50 @@ impl Drop for MediaSubscription {
     }
 }
 
+struct StopSignal {
+    flag: AtomicBool,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn signal(&self) {
+        self.flag.store(true, Ordering::Release);
+        let _g = self.lock.lock();
+        self.cvar.notify_all();
+    }
+
+    fn wait_timeout(&self, dur: Duration) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        let mut g = self.lock.lock();
+        if !self.is_stopped() {
+            let _ = self.cvar.wait_for(&mut g, dur);
+        }
+        self.is_stopped()
+    }
+}
+
 struct MonitorPipeline {
     video_tx: broadcast::Sender<EncodedVideoFrame>,
     subscribers: AtomicUsize,
     idr_flag: Arc<AtomicBool>,
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<StopSignal>,
     _codec: VideoCodec,
+    done_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -171,8 +209,13 @@ impl MediaFanoutBroker {
         };
 
         if let Some(p) = remove_pipeline {
-            p.stop_flag.store(true, Ordering::Release);
-            if let Some(h) = p.handle.lock().take() {
+            p.stop_signal.signal();
+            if let Some(rx) = p.done_rx.lock().take() {
+                let _ = rx.recv_timeout(Duration::from_millis(250));
+            }
+            if let Some(h) = p.handle.lock().take()
+                && h.is_finished()
+            {
                 let _ = h.join();
             }
             info!(monitor_index, "stopped idle monitor encode pipeline");
@@ -244,17 +287,18 @@ impl MediaFanoutBroker {
         bitrate_bps: u32,
     ) -> Result<Arc<MonitorPipeline>, MediaError> {
         self.active_encoder_starts.fetch_add(1, Ordering::SeqCst);
-        let (video_tx, _) = broadcast::channel(32);
+        let (video_tx, _) = broadcast::channel(8);
         let idr_flag = Arc::new(AtomicBool::new(true));
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new(StopSignal::new());
 
         if self.test_mode {
             let pipeline = Arc::new(MonitorPipeline {
                 video_tx,
                 subscribers: AtomicUsize::new(0),
                 idr_flag,
-                stop_flag,
+                stop_signal,
                 _codec: codec,
+                done_rx: Mutex::new(None),
                 handle: Mutex::new(None),
             });
             return Ok(pipeline);
@@ -262,7 +306,8 @@ impl MediaFanoutBroker {
 
         let tx_worker = video_tx.clone();
         let idr_worker = idr_flag.clone();
-        let stop_worker = stop_flag.clone();
+        let stop_worker = stop_signal.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let handle = std::thread::Builder::new()
             .name(format!("zerocast-enc-{monitor_index}"))
@@ -276,6 +321,7 @@ impl MediaFanoutBroker {
                     idr_worker,
                     stop_worker,
                 );
+                let _ = done_tx.send(());
             })
             .map_err(|e| MediaError::EncoderInit(format!("failed to spawn encoder thread: {e}")))?;
 
@@ -283,8 +329,9 @@ impl MediaFanoutBroker {
             video_tx,
             subscribers: AtomicUsize::new(0),
             idr_flag,
-            stop_flag,
+            stop_signal,
             _codec: codec,
+            done_rx: Mutex::new(Some(done_rx)),
             handle: Mutex::new(Some(handle)),
         }))
     }
@@ -297,7 +344,7 @@ fn run_monitor_encode_loop(
     bitrate_bps: u32,
     tx: broadcast::Sender<EncodedVideoFrame>,
     idr_flag: Arc<AtomicBool>,
-    stop_flag: Arc<AtomicBool>,
+    stop_signal: Arc<StopSignal>,
 ) {
     ensure_com_mta();
     const ENCODER_MODES: [EncoderMode; 3] = [
@@ -310,7 +357,7 @@ fn run_monitor_encode_loop(
     let mut encoder_mode_idx = 0usize;
     let mut dxgi_fail_count = 0u32;
 
-    while !stop_flag.load(Ordering::Acquire) {
+    while !stop_signal.is_stopped() {
         if dxgi_fail_count >= 2 {
             let gdi_mode = ENCODER_MODES[encoder_mode_idx.min(2)];
             let (escalate, dxgi_ok) = run_gdi_fallback_loop(
@@ -321,15 +368,15 @@ fn run_monitor_encode_loop(
                 gdi_mode,
                 &tx,
                 &idr_flag,
-                &stop_flag,
+                &stop_signal,
             );
             if escalate {
                 encoder_mode_idx = (encoder_mode_idx + 1).min(2);
             }
             if dxgi_ok {
                 dxgi_fail_count = 0;
-            } else {
-                std::thread::sleep(Duration::from_millis(250));
+            } else if stop_signal.wait_timeout(Duration::from_millis(250)) {
+                break;
             }
             continue;
         }
@@ -348,7 +395,9 @@ fn run_monitor_encode_loop(
                     dxgi_fail_count,
                     "DXGI capture open failed; retrying"
                 );
-                std::thread::sleep(Duration::from_millis(backoff_ms));
+                if stop_signal.wait_timeout(Duration::from_millis(backoff_ms)) {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(2000);
                 continue;
             }
@@ -360,7 +409,9 @@ fn run_monitor_encode_loop(
             Ok(c) => c,
             Err(err) => {
                 error!(?err, backoff_ms, "BgraToNv12Converter init failed");
-                std::thread::sleep(Duration::from_millis(backoff_ms));
+                if stop_signal.wait_timeout(Duration::from_millis(backoff_ms)) {
+                    break;
+                }
                 backoff_ms = (backoff_ms * 2).min(2000);
                 continue;
             }
@@ -383,7 +434,9 @@ fn run_monitor_encode_loop(
                 if encoder_mode_idx < 2 {
                     encoder_mode_idx += 1;
                 } else {
-                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    if stop_signal.wait_timeout(Duration::from_millis(backoff_ms)) {
+                        break;
+                    }
                     backoff_ms = (backoff_ms * 2).min(2000);
                 }
                 continue;
@@ -411,9 +464,14 @@ fn run_monitor_encode_loop(
         let mut frames_fed_without_output = 0u32;
         let mut logged_first_encoded = false;
         let mut gdi_kick_capturer: Option<GdiDesktopCapturer> = None;
-        while !stop_flag.load(Ordering::Acquire) {
+        while !stop_signal.is_stopped() {
             let tick_start = std::time::Instant::now();
-            match capturer.acquire_frame(16) {
+            let idle_ready = consecutive_timeouts >= 4
+                && has_sent_frame
+                && !pending_idr_output
+                && !idr_flag.load(Ordering::Acquire);
+            let acquire_timeout_ms = if idle_ready { 120 } else { 16 };
+            match capturer.acquire_frame(acquire_timeout_ms) {
                 Ok(CaptureOutcome::Frame {
                     texture,
                     width: fw,
@@ -453,6 +511,9 @@ fn run_monitor_encode_loop(
                             encoder_mode_idx = (encoder_mode_idx + 1).min(2);
                         }
                         break;
+                    }
+                    if has_sent_frame && gdi_kick_capturer.is_some() {
+                        gdi_kick_capturer = None;
                     }
                 }
                 Ok(CaptureOutcome::Timeout) => {
@@ -502,10 +563,13 @@ fn run_monitor_encode_loop(
                                 }
                                 break;
                             }
+                            if has_sent_frame && gdi_kick_capturer.is_some() {
+                                gdi_kick_capturer = None;
+                            }
                         }
                     }
-                    if consecutive_timeouts >= 30 {
-                        consecutive_timeouts = 0;
+                    if consecutive_timeouts >= 10 {
+                        consecutive_timeouts = 4;
                         if capturer.dimensions_changed(monitor_index) {
                             warn!(monitor_index, "display resolution changed; reopening capture pipeline");
                             break;
@@ -523,8 +587,8 @@ fn run_monitor_encode_loop(
             }
 
             let elapsed = tick_start.elapsed();
-            if elapsed < frame_interval {
-                std::thread::sleep(frame_interval - elapsed);
+            if elapsed < frame_interval && stop_signal.wait_timeout(frame_interval - elapsed) {
+                break;
             }
         }
 
@@ -548,7 +612,7 @@ fn run_gdi_fallback_loop(
     enc_mode: EncoderMode,
     tx: &broadcast::Sender<EncodedVideoFrame>,
     idr_flag: &Arc<AtomicBool>,
-    stop_flag: &Arc<AtomicBool>,
+    stop_signal: &Arc<StopSignal>,
 ) -> (bool, bool) {
     let Ok(ctx) = D3D11Context::default_hardware() else {
         return run_pure_cpu_gdi_loop(
@@ -558,7 +622,7 @@ fn run_gdi_fallback_loop(
             bitrate_bps,
             tx,
             idr_flag,
-            stop_flag,
+            stop_signal,
         );
     };
     let mut gdi = match GdiDesktopCapturer::open(ctx.clone(), monitor_index) {
@@ -579,7 +643,7 @@ fn run_gdi_fallback_loop(
             bitrate_bps,
             tx,
             idr_flag,
-            stop_flag,
+            stop_signal,
         );
     };
     let gdi_fps = fps.clamp(15, 30);
@@ -607,7 +671,7 @@ fn run_gdi_fallback_loop(
                     bitrate_bps,
                     tx,
                     idr_flag,
-                    stop_flag,
+                    stop_signal,
                 );
             }
             return (true, false);
@@ -632,7 +696,7 @@ fn run_gdi_fallback_loop(
     let mut logged_first_encoded = false;
     let mut ticks = 0u32;
 
-    while !stop_flag.load(Ordering::Acquire) {
+    while !stop_signal.is_stopped() {
         let tick_start = std::time::Instant::now();
         ticks = ticks.wrapping_add(1);
         if ticks.is_multiple_of(150) && DxgiCapturer::open(monitor_index).is_ok() {
@@ -676,7 +740,7 @@ fn run_gdi_fallback_loop(
                             bitrate_bps,
                             tx,
                             idr_flag,
-                            stop_flag,
+                            stop_signal,
                         );
                     }
                     return (true, false);
@@ -689,8 +753,8 @@ fn run_gdi_fallback_loop(
         }
 
         let elapsed = tick_start.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
+        if elapsed < frame_interval && stop_signal.wait_timeout(frame_interval - elapsed) {
+            break;
         }
     }
     (false, false)
@@ -703,7 +767,7 @@ fn run_pure_cpu_gdi_loop(
     bitrate_bps: u32,
     tx: &broadcast::Sender<EncodedVideoFrame>,
     idr_flag: &Arc<AtomicBool>,
-    stop_flag: &Arc<AtomicBool>,
+    stop_signal: &Arc<StopSignal>,
 ) -> (bool, bool) {
     let mut gdi = match GdiDesktopCapturer::open_cpu_only(monitor_index) {
         Ok(g) => g,
@@ -744,7 +808,7 @@ fn run_pure_cpu_gdi_loop(
     let mut logged_first_encoded = false;
     let mut ticks = 0u32;
 
-    while !stop_flag.load(Ordering::Acquire) {
+    while !stop_signal.is_stopped() {
         let tick_start = std::time::Instant::now();
         ticks = ticks.wrapping_add(1);
         if ticks.is_multiple_of(150) && DxgiCapturer::open(monitor_index).is_ok() {
@@ -803,8 +867,8 @@ fn run_pure_cpu_gdi_loop(
         }
 
         let elapsed = tick_start.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
+        if elapsed < frame_interval && stop_signal.wait_timeout(frame_interval - elapsed) {
+            break;
         }
     }
     (false, false)

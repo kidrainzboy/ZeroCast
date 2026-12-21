@@ -16,6 +16,7 @@ use shadcn_egui::components::card::{
 use shadcn_egui::components::checkbox::Checkbox;
 use shadcn_egui::components::dialog::{self, Dialog};
 use shadcn_egui::components::field::{Field, FieldGroup, FieldSeparator, field_label};
+use shadcn_egui::components::icon::IconView;
 use shadcn_egui::components::input::Input;
 use shadcn_egui::components::item::{Item, ItemGroup, ItemSize, ItemVariant, item_separator};
 use shadcn_egui::components::kbd::{KbdGroup, kbd};
@@ -218,6 +219,7 @@ pub struct AppUiState {
     pub obs_installed: bool,
     pub config_dir_cached: String,
     pub lan_ip_cached: String,
+    pub settings_dirty_at: Option<Instant>,
 }
 
 impl Default for AppUiState {
@@ -261,6 +263,31 @@ impl Default for AppUiState {
             obs_installed,
             config_dir_cached,
             lan_ip_cached: detect_local_lan_ip(),
+            settings_dirty_at: None,
+        }
+    }
+}
+
+impl AppUiState {
+    pub fn mark_settings_dirty(&mut self) {
+        self.settings_dirty_at = Some(Instant::now());
+    }
+
+    pub fn flush_settings_if_due(&mut self, debounce: Duration) -> Option<Instant> {
+        let dirty_at = self.settings_dirty_at?;
+        let due = dirty_at + debounce;
+        if Instant::now() >= due {
+            self.settings.save();
+            self.settings_dirty_at = None;
+            None
+        } else {
+            Some(due)
+        }
+    }
+
+    pub fn flush_settings_now(&mut self) {
+        if self.settings_dirty_at.take().is_some() {
+            self.settings.save();
         }
     }
 }
@@ -430,7 +457,7 @@ impl AppUiState {
             self.settings.server_recv_dir = trimmed.clone();
             self.server_recv_dir_str = trimmed.clone();
         }
-        self.settings.save();
+        self.mark_settings_dirty();
         if bridge.daemon_info.read().online {
             bridge.send_ipc(IpcRequest::SetRecvDir {
                 recv_dir: self.settings.server_recv_dir.clone(),
@@ -571,7 +598,7 @@ impl AppUiState {
         }
 
         self.settings.manual_addr = addr_norm.clone();
-        self.settings.save();
+        self.mark_settings_dirty();
 
         if !force_prompt
             && let Some(saved) = self
@@ -1016,7 +1043,7 @@ impl AppUiState {
                                             self.settings
                                                 .saved_sync_passwords
                                                 .insert(addr_norm.clone(), peer_pw.clone());
-                                            self.settings.save();
+                                            self.mark_settings_dirty();
                                             let new_peer = SyncPeerConfig {
                                                 addr: addr_norm.clone(),
                                                 password: peer_pw,
@@ -1166,7 +1193,7 @@ impl AppUiState {
                 _ => "two-way",
             };
             self.settings.sync_auto_start = true;
-            self.settings.save();
+            self.mark_settings_dirty();
             bridge.send_ipc_ensuring_sync(
                 IpcRequest::UpsertSyncFolder {
                     folder_id,
@@ -1343,7 +1370,7 @@ impl AppUiState {
                         if toggle_lang {
                             let next = cur_lang.toggle();
                             self.settings.language = next;
-                            self.settings.save();
+                            self.mark_settings_dirty();
                             actions.new_language = Some(next);
                         }
                         if toggle_theme {
@@ -1353,7 +1380,7 @@ impl AppUiState {
                                 ThemeMode::Dark
                             };
                             self.settings.theme_mode = next_mode;
-                            self.settings.save();
+                            self.mark_settings_dirty();
                             apply_theme_mode(ui.ctx(), next_mode);
                             actions.new_theme_mode = Some(next_mode);
                         }
@@ -1446,7 +1473,7 @@ impl AppUiState {
                                         .hint(s.quick_connect_hint),
                                 );
                                 if resp.changed() {
-                                    self.settings.save();
+                                    self.mark_settings_dirty();
                                 }
                                 if resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1626,7 +1653,7 @@ impl AppUiState {
                     420.0,
                     |ui| {
                         if discovered.is_empty() {
-                            ui.add(Spinner::new());
+                            ui.add(IconView::new(&lucide::RADAR).color(ui.visuals().weak_text_color()));
                         }
                         ui.add(
                             Badge::new(entries.len().to_string()).variant(BadgeVariant::Secondary),
@@ -1880,7 +1907,7 @@ impl AppUiState {
                         let mut default_cfg = self.settings.default_stream_settings();
                         if draw_stream_settings_fields(ui, "zc_default", &mut default_cfg, s) {
                             self.settings.set_default_stream_settings(default_cfg);
-                            self.settings.save();
+                            self.mark_settings_dirty();
                         }
                     });
                 });
@@ -1902,6 +1929,7 @@ impl AppUiState {
         let mut do_refresh = false;
         let mut do_start_server = false;
         let mut do_stop_server = false;
+        let mut do_restart_admin = false;
         let mut pending_recv_dir: Option<String> = None;
 
         layout::vstack(ui, SECTION_GAP, |ui| {
@@ -2051,6 +2079,25 @@ impl AppUiState {
                                         ))
                                         .variant(BadgeVariant::Outline),
                                     );
+                                    if d.running_as_service {
+                                        ui.add(
+                                            Badge::new(s.daemon_service_badge)
+                                                .icon(lucide::CHECK)
+                                                .variant(BADGE_SUCCESS),
+                                        );
+                                    } else if d.elevated {
+                                        ui.add(
+                                            Badge::new(s.daemon_admin_badge)
+                                                .icon(lucide::CHECK)
+                                                .variant(BADGE_SUCCESS),
+                                        );
+                                    } else {
+                                        ui.add(
+                                            Badge::new(s.daemon_standard_badge)
+                                                .icon(lucide::CIRCLE_ALERT)
+                                                .variant(BADGE_WARNING),
+                                        );
+                                    }
                                 });
                             }
                         });
@@ -2073,7 +2120,7 @@ impl AppUiState {
                                             .max_width(PW_INPUT_W),
                                     );
                                     if pw_resp.changed() {
-                                        self.settings.save();
+                                        self.mark_settings_dirty();
                                     }
                                     if d.online && pw_resp.lost_focus() {
                                         bridge.send_ipc(IpcRequest::SetPasswords {
@@ -2185,12 +2232,40 @@ impl AppUiState {
                 });
             });
 
-            ui.add(
-                Alert::new()
-                    .icon(lucide::CIRCLE_ALERT)
-                    .title(s.service_tip_title)
-                    .description(s.service_tip_desc),
-            );
+            if d.online && !d.elevated {
+                Card::new().show(ui, |ui| {
+                    card_content(ui, |ui| {
+                        layout::vstack(ui, ITEM_GAP, |ui| {
+                            ui.add(
+                                Alert::new()
+                                    .icon(lucide::CIRCLE_ALERT)
+                                    .title(s.uipi_warning_title)
+                                    .description(s.uipi_warning_desc),
+                            );
+                            if ui
+                                .add(
+                                    Button::new(s.restart_admin_btn)
+                                        .icon(lucide::KEY_ROUND)
+                                        .variant(ButtonVariant::Outline)
+                                        .size(ButtonSize::Sm),
+                                )
+                                .clicked()
+                            {
+                                do_restart_admin = true;
+                            }
+                        });
+                    });
+                });
+            }
+
+            if !d.running_as_service {
+                ui.add(
+                    Alert::new()
+                        .icon(lucide::CIRCLE_ALERT)
+                        .title(s.service_tip_title)
+                        .description(s.service_tip_desc),
+                );
+            }
         });
 
         if let Some(new_dir) = pending_recv_dir {
@@ -2199,6 +2274,17 @@ impl AppUiState {
         if do_refresh {
             self.lan_ip_cached = detect_local_lan_ip();
             bridge.refresh_ipc();
+        }
+        if do_restart_admin {
+            bridge.restart_daemon_elevated(
+                screen_on,
+                sync_on,
+                self.settings.server_password.clone(),
+                self.settings.sync_server_password.clone(),
+                quic_port.unwrap_or(self.settings.server_quic_port),
+                udp_port.unwrap_or(self.settings.server_udp_port),
+                self.settings.server_recv_dir.clone(),
+            );
         }
         if do_stop_server {
             bridge.apply_capabilities(
@@ -2216,7 +2302,7 @@ impl AppUiState {
         {
             self.settings.server_quic_port = qp;
             self.settings.server_udp_port = up;
-            self.settings.save();
+            self.mark_settings_dirty();
             bridge.apply_capabilities(
                 true,
                 sync_on,
@@ -2351,7 +2437,7 @@ impl AppUiState {
                                     .hint(s.sync_password_hint),
                             );
                             if pw_resp.changed() {
-                                self.settings.save();
+                                self.mark_settings_dirty();
                             }
                             if d.online && pw_resp.lost_focus() {
                                 bridge.send_ipc(IpcRequest::SetPasswords {
@@ -2394,7 +2480,7 @@ impl AppUiState {
 
             if let Some(next_sync) = toggle_sync_to {
                 self.settings.sync_auto_start = next_sync;
-                self.settings.save();
+                self.mark_settings_dirty();
                 bridge.apply_capabilities(
                     screen_on,
                     next_sync,
@@ -2962,7 +3048,7 @@ impl AppUiState {
                 self.settings
                     .saved_sync_passwords
                     .insert(peer_addr.clone(), pw.clone());
-                self.settings.save();
+                self.mark_settings_dirty();
                 for path in files {
                     bridge.send_ipc_ensuring_sync(
                         IpcRequest::TriggerAdHocSend {
@@ -3325,7 +3411,7 @@ impl AppUiState {
                                         Language::Vi
                                     };
                                     self.settings.language = next;
-                                    self.settings.save();
+                                    self.mark_settings_dirty();
                                     actions.new_language = Some(next);
                                 }
                             });
@@ -3353,7 +3439,7 @@ impl AppUiState {
                                     _ => ThemeMode::Dark,
                                 };
                                 self.settings.theme_mode = next_mode;
-                                self.settings.save();
+                                self.mark_settings_dirty();
                                 apply_theme_mode(ui.ctx(), next_mode);
                                 actions.new_theme_mode = Some(next_mode);
                             }
@@ -3483,9 +3569,10 @@ fn draw_stream_settings_fields(
 
     let fps_id = format!("{id_prefix}_fps");
     let mut fps_idx = match cfg.target_fps {
-        120 => 1,
-        144 => 2,
-        _ => 0,
+        30 => 0,
+        120 => 2,
+        144 => 3,
+        _ => 1,
     };
     Field::new().horizontal().label(s.fps_label).show(ui, |ui| {
         if ui
@@ -3493,15 +3580,16 @@ fn draw_stream_settings_fields(
                 Select::new(
                     &fps_id,
                     &mut fps_idx,
-                    &["60 FPS", "120 FPS", "144 FPS"],
+                    &["30 FPS", "60 FPS", "120 FPS", "144 FPS"],
                 )
                 .width(CONTROL_W),
             )
             .changed()
         {
             cfg.target_fps = match fps_idx {
-                1 => 120,
-                2 => 144,
+                0 => 30,
+                2 => 120,
+                3 => 144,
                 _ => 60,
             };
             changed = true;
@@ -4672,6 +4760,8 @@ mod tests {
                     active_streams: 0,
                     qos_limit_bps: Some(15_000_000),
                     sync_folders: 2,
+                    elevated: false,
+                    running_as_service: false,
                     last_error: None,
                 };
                 *bridge.sync_folders.write() = vec![
@@ -5210,6 +5300,8 @@ mod tests {
                             active_streams: 0,
                             qos_limit_bps: None,
                             sync_folders: 1,
+                            elevated: false,
+                            running_as_service: false,
                             last_error: None,
                         };
                         for sub_tab in [0usize, 1usize] {

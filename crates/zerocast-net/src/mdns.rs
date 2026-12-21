@@ -5,7 +5,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use zerocast_protocol::{MDNS_SERVICE_TYPE, PROTOCOL_VERSION};
@@ -154,10 +153,87 @@ impl MdnsAdvertiser {
 
 /// Continuously browses `_zerocast._udp.local.` and publishes snapshots to subscribers.
 pub struct MdnsBrowser {
-    daemon: ServiceDaemon,
+    daemon: Option<ServiceDaemon>,
     rx: watch::Receiver<Vec<DiscoveredServer>>,
     stop: Arc<AtomicBool>,
+    task: Option<tokio::task::JoinHandle<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
+}
+
+fn process_mdns_event(
+    event: ServiceEvent,
+    known: &mut HashMap<String, DiscoveredServer>,
+    tx: &watch::Sender<Vec<DiscoveredServer>>,
+) -> bool {
+    let changed = match event {
+        ServiceEvent::ServiceResolved(info) => {
+            let fullname = info.get_fullname().to_string();
+            let props = info.get_properties();
+            let server_name = props
+                .get_property_val_str("server")
+                .or_else(|| props.get_property_val_str("host"))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| fullname.clone());
+            let port = props
+                .get_property_val_str("port")
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or_else(|| info.get_port());
+            let cert_fp_prefix = props
+                .get_property_val_str("fp")
+                .unwrap_or("")
+                .to_string();
+            let monitors = props
+                .get_property_val_str("monitors")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1);
+            let protocol_ver = props
+                .get_property_val_str("ver")
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(PROTOCOL_VERSION);
+            let screen_sharing = props
+                .get_property_val_str("screen")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let file_sync = props
+                .get_property_val_str("sync")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+
+            let mut addresses: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
+            addresses.sort_by_key(|ip| match ip {
+                IpAddr::V4(_) => 0,
+                IpAddr::V6(_) => 1,
+            });
+
+            let entry = DiscoveredServer {
+                service_fullname: fullname.clone(),
+                server_name,
+                addresses,
+                port,
+                cert_fp_prefix,
+                monitors,
+                protocol_ver,
+                screen_sharing,
+                file_sync,
+            };
+            if known.get(&fullname) == Some(&entry) {
+                false
+            } else {
+                known.insert(fullname, entry);
+                true
+            }
+        }
+        ServiceEvent::ServiceRemoved(_, fullname) => known.remove(&fullname).is_some(),
+        ServiceEvent::SearchStopped(_) => return false,
+        _ => false,
+    };
+
+    if changed {
+        let mut list: Vec<DiscoveredServer> = known.values().cloned().collect();
+        list.sort_by(|a, b| a.server_name.cmp(&b.server_name));
+        let _ = tx.send(list);
+    }
+    true
 }
 
 impl MdnsBrowser {
@@ -171,95 +247,43 @@ impl MdnsBrowser {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
 
-        let worker = std::thread::Builder::new()
-            .name("zerocast-mdns-browser".into())
-            .spawn(move || {
+        let (task, worker) = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let task = handle.spawn(async move {
                 let mut known: HashMap<String, DiscoveredServer> = HashMap::new();
                 while !stop_bg.load(Ordering::Acquire) {
-                    let event = match receiver.recv_timeout(Duration::from_millis(200)) {
-                        Ok(ev) => ev,
-                        Err(_) => {
-                            if receiver.is_disconnected() {
-                                break;
-                            }
-                            continue;
-                        }
+                    let Ok(event) = receiver.recv_async().await else {
+                        break;
                     };
-                    let changed = match event {
-                        ServiceEvent::ServiceResolved(info) => {
-                            let fullname = info.get_fullname().to_string();
-                            let props = info.get_properties();
-                            let server_name = props
-                                .get_property_val_str("server")
-                                .or_else(|| props.get_property_val_str("host"))
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| fullname.clone());
-                            let port = props
-                                .get_property_val_str("port")
-                                .and_then(|v| v.parse::<u16>().ok())
-                                .unwrap_or_else(|| info.get_port());
-                            let cert_fp_prefix = props
-                                .get_property_val_str("fp")
-                                .unwrap_or("")
-                                .to_string();
-                            let monitors = props
-                                .get_property_val_str("monitors")
-                                .and_then(|v| v.parse::<u32>().ok())
-                                .unwrap_or(1);
-                            let protocol_ver = props
-                                .get_property_val_str("ver")
-                                .and_then(|v| v.parse::<u16>().ok())
-                                .unwrap_or(PROTOCOL_VERSION);
-                            let screen_sharing = props
-                                .get_property_val_str("screen")
-                                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                                .unwrap_or(true);
-                            let file_sync = props
-                                .get_property_val_str("sync")
-                                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                                .unwrap_or(true);
-
-                            let mut addresses: Vec<IpAddr> =
-                                info.get_addresses().iter().copied().collect();
-                            addresses.sort_by_key(|ip| match ip {
-                                IpAddr::V4(_) => 0,
-                                IpAddr::V6(_) => 1,
-                            });
-
-                            known.insert(
-                                fullname.clone(),
-                                DiscoveredServer {
-                                    service_fullname: fullname,
-                                    server_name,
-                                    addresses,
-                                    port,
-                                    cert_fp_prefix,
-                                    monitors,
-                                    protocol_ver,
-                                    screen_sharing,
-                                    file_sync,
-                                },
-                            );
-                            true
-                        }
-                        ServiceEvent::ServiceRemoved(_, fullname) => known.remove(&fullname).is_some(),
-                        _ => false,
-                    };
-
-                    if changed {
-                        let mut list: Vec<DiscoveredServer> = known.values().cloned().collect();
-                        list.sort_by(|a, b| a.server_name.cmp(&b.server_name));
-                        let _ = tx.send(list);
+                    if !process_mdns_event(event, &mut known, &tx) {
+                        break;
                     }
                 }
-            })
-            .map_err(|e| NetError::Mdns(format!("failed to spawn mDNS browser thread: {e}")))?;
+            });
+            (Some(task), None)
+        } else {
+            let worker = std::thread::Builder::new()
+                .name("zerocast-mdns-browser".into())
+                .spawn(move || {
+                    let mut known: HashMap<String, DiscoveredServer> = HashMap::new();
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let Ok(event) = receiver.recv() else {
+                            break;
+                        };
+                        if !process_mdns_event(event, &mut known, &tx) {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| NetError::Mdns(format!("failed to spawn mDNS browser thread: {e}")))?;
+            (None, Some(worker))
+        };
 
         Ok(Self {
-            daemon,
+            daemon: Some(daemon),
             rx,
             stop,
-            worker: Some(worker),
+            task,
+            worker,
         })
     }
 
@@ -271,19 +295,28 @@ impl MdnsBrowser {
         self.rx.borrow().clone()
     }
 
-    pub fn shutdown(mut self) {
+    fn shutdown_inner(&mut self, join_worker: bool) {
         self.stop.store(true, Ordering::Release);
-        let _ = self.daemon.stop_browse(MDNS_SERVICE_TYPE);
-        let _ = self.daemon.shutdown();
-        if let Some(handle) = self.worker.take() {
+        if let Some(daemon) = self.daemon.take() {
+            let _ = daemon.stop_browse(MDNS_SERVICE_TYPE);
+            let _ = daemon.shutdown();
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        if join_worker && let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown_inner(true);
     }
 }
 
 impl Drop for MdnsBrowser {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.shutdown_inner(false);
     }
 }
 

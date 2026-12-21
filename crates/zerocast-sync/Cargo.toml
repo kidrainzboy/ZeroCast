@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 blake3.workspace = true
-chrono.workspace = true
 ignore.workspace = true
 zerocast-net.workspace = true
 zerocast-protocol.workspace = true
@@ -21,10 +20,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 windows-core.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true

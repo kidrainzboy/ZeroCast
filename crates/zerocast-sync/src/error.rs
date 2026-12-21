@@ -28,4 +28,10 @@ pub enum SyncError {
 
     #[error("transfer failed: {0}")]
     TransferFailed(String),
+
+    #[error("file is locked by another process: {path} ({reason})")]
+    FileLocked { path: String, reason: String },
+
+    #[error("file changed while being read: {0}")]
+    FileChangedDuringRead(String),
 }

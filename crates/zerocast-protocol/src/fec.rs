@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::{
     ProtocolError, UDP_MAX_PAYLOAD_SIZE, VIDEO_FLAG_H264, VIDEO_FLAG_HEVC, VIDEO_FLAG_KEYFRAME,
@@ -42,6 +42,160 @@ pub struct ReassemblyOutput {
     pub unrecoverable_loss: Option<u32>,
 }
 
+#[inline]
+fn xor_slice_into(acc: &mut [u8], len_prefix: [u8; 2], slice: &[u8]) {
+    acc[0] ^= len_prefix[0];
+    acc[1] ^= len_prefix[1];
+    for (dst, src) in acc[LENGTH_PREFIX_SIZE..].iter_mut().zip(slice.iter()) {
+        *dst ^= *src;
+    }
+}
+
+/// Zero-copy streaming packetizer that writes each `VideoChunkHeader` + payload directly into a caller buffer.
+pub struct VideoFramePacketizer<'a> {
+    frame_id: u32,
+    pts_us: u64,
+    frag_total: u16,
+    fec_parity_count: u8,
+    flags: u8,
+    max_block_len: usize,
+    data: &'a [u8],
+    next_data_idx: usize,
+    next_parity_idx: u8,
+    parity_even: [u8; VIDEO_MAX_FRAG_PAYLOAD + LENGTH_PREFIX_SIZE],
+    parity_odd: [u8; VIDEO_MAX_FRAG_PAYLOAD + LENGTH_PREFIX_SIZE],
+}
+
+impl<'a> VideoFramePacketizer<'a> {
+    pub fn new(
+        frame_id: u32,
+        pts_us: u64,
+        is_keyframe: bool,
+        codec: VideoCodec,
+        data: &'a [u8],
+        fec_parity_count: u8,
+    ) -> Result<Self, ProtocolError> {
+        if fec_parity_count > 2 {
+            return Err(ProtocolError::FecError(format!(
+                "fec_parity_count must be <= 2, got {fec_parity_count}"
+            )));
+        }
+        if data.is_empty() {
+            return Err(ProtocolError::FecError(
+                "cannot packetize empty video frame".into(),
+            ));
+        }
+
+        let frag_count = data.len().div_ceil(VIDEO_MAX_FRAG_PAYLOAD);
+        if frag_count > u16::MAX as usize {
+            return Err(ProtocolError::FrameTooLarge(data.len()));
+        }
+        let frag_total = frag_count as u16;
+
+        let mut flags = match codec {
+            VideoCodec::H264 => VIDEO_FLAG_H264,
+            VideoCodec::Hevc => VIDEO_FLAG_HEVC,
+        };
+        if is_keyframe {
+            flags |= VIDEO_FLAG_KEYFRAME;
+        }
+
+        let max_block_len = LENGTH_PREFIX_SIZE + data.len().min(VIDEO_MAX_FRAG_PAYLOAD);
+        Ok(Self {
+            frame_id,
+            pts_us,
+            frag_total,
+            fec_parity_count,
+            flags,
+            max_block_len,
+            data,
+            next_data_idx: 0,
+            next_parity_idx: 0,
+            parity_even: [0u8; VIDEO_MAX_FRAG_PAYLOAD + LENGTH_PREFIX_SIZE],
+            parity_odd: [0u8; VIDEO_MAX_FRAG_PAYLOAD + LENGTH_PREFIX_SIZE],
+        })
+    }
+
+    pub fn total_chunks(&self) -> usize {
+        self.frag_total as usize + self.fec_parity_count as usize
+    }
+
+    /// Appends the next chunk's `VideoChunkHeader` + payload onto `out`.
+    /// Returns `Some(false)` for a data chunk, `Some(true)` for a parity chunk, or `None` when finished.
+    pub fn next_into(&mut self, out: &mut Vec<u8>) -> Option<bool> {
+        if self.next_data_idx < self.frag_total as usize {
+            let idx = self.next_data_idx;
+            let start = idx * VIDEO_MAX_FRAG_PAYLOAD;
+            let end = (start + VIDEO_MAX_FRAG_PAYLOAD).min(self.data.len());
+            let slice = &self.data[start..end];
+            let len_prefix = (slice.len() as u16).to_be_bytes();
+
+            let hdr = VideoChunkHeader {
+                frame_id: self.frame_id,
+                pts_us: self.pts_us,
+                frag_idx: idx as u16,
+                frag_total: self.frag_total,
+                fec_total: self.fec_parity_count,
+                flags: self.flags,
+            };
+            out.extend_from_slice(&hdr.encode());
+            out.extend_from_slice(&len_prefix);
+            out.extend_from_slice(slice);
+
+            match self.fec_parity_count {
+                1 => xor_slice_into(
+                    &mut self.parity_even[..self.max_block_len],
+                    len_prefix,
+                    slice,
+                ),
+                2 => {
+                    if idx % 2 == 0 {
+                        xor_slice_into(
+                            &mut self.parity_even[..self.max_block_len],
+                            len_prefix,
+                            slice,
+                        );
+                    } else {
+                        xor_slice_into(
+                            &mut self.parity_odd[..self.max_block_len],
+                            len_prefix,
+                            slice,
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            self.next_data_idx += 1;
+            return Some(false);
+        }
+
+        if self.next_parity_idx < self.fec_parity_count {
+            let p_idx = self.next_parity_idx;
+            let hdr = VideoChunkHeader {
+                frame_id: self.frame_id,
+                pts_us: self.pts_us,
+                frag_idx: p_idx as u16,
+                frag_total: self.frag_total,
+                fec_total: self.fec_parity_count,
+                flags: self.flags,
+            };
+            out.extend_from_slice(&hdr.encode());
+            let parity_slice =
+                if p_idx == 0 || (self.fec_parity_count == 2 && self.frag_total == 1) {
+                    &self.parity_even[..self.max_block_len]
+                } else {
+                    &self.parity_odd[..self.max_block_len]
+                };
+            out.extend_from_slice(parity_slice);
+            self.next_parity_idx += 1;
+            return Some(true);
+        }
+
+        None
+    }
+}
+
 /// Splits an encoded video frame into MTU-safe chunks plus 0..=2 XOR FEC parity packets.
 pub fn packetize_video_frame(
     frame_id: u32,
@@ -62,11 +216,11 @@ pub fn packetize_video_frame(
         ));
     }
 
-    let raw_slices: Vec<&[u8]> = data.chunks(VIDEO_MAX_FRAG_PAYLOAD).collect();
-    if raw_slices.len() > u16::MAX as usize {
+    let frag_count = data.len().div_ceil(VIDEO_MAX_FRAG_PAYLOAD);
+    if frag_count > u16::MAX as usize {
         return Err(ProtocolError::FrameTooLarge(data.len()));
     }
-    let frag_total = raw_slices.len() as u16;
+    let frag_total = frag_count as u16;
 
     let mut flags = match codec {
         VideoCodec::H264 => VIDEO_FLAG_H264,
@@ -76,19 +230,36 @@ pub fn packetize_video_frame(
         flags |= VIDEO_FLAG_KEYFRAME;
     }
 
-    let max_block_len = raw_slices
-        .iter()
-        .map(|s| LENGTH_PREFIX_SIZE + s.len())
-        .max()
-        .unwrap_or(LENGTH_PREFIX_SIZE);
+    let max_block_len = LENGTH_PREFIX_SIZE + data.len().min(VIDEO_MAX_FRAG_PAYLOAD);
+    let mut chunks = Vec::with_capacity(frag_count + fec_parity_count as usize);
+    let mut parity_even = if fec_parity_count >= 1 {
+        vec![0u8; max_block_len]
+    } else {
+        Vec::new()
+    };
+    let mut parity_odd = if fec_parity_count == 2 && frag_total > 1 {
+        vec![0u8; max_block_len]
+    } else {
+        Vec::new()
+    };
 
-    let mut chunks = Vec::with_capacity(raw_slices.len() + fec_parity_count as usize);
-    let mut blocks = Vec::with_capacity(raw_slices.len());
-
-    for (idx, slice) in raw_slices.iter().enumerate() {
+    for (idx, slice) in data.chunks(VIDEO_MAX_FRAG_PAYLOAD).enumerate() {
+        let len_prefix = (slice.len() as u16).to_be_bytes();
         let mut block = Vec::with_capacity(LENGTH_PREFIX_SIZE + slice.len());
-        block.extend_from_slice(&(slice.len() as u16).to_be_bytes());
+        block.extend_from_slice(&len_prefix);
         block.extend_from_slice(slice);
+
+        match fec_parity_count {
+            1 => xor_slice_into(&mut parity_even, len_prefix, slice),
+            2 => {
+                if idx % 2 == 0 {
+                    xor_slice_into(&mut parity_even, len_prefix, slice);
+                } else {
+                    xor_slice_into(&mut parity_odd, len_prefix, slice);
+                }
+            }
+            _ => {}
+        }
 
         chunks.push(PacketizedChunk {
             is_parity: false,
@@ -100,15 +271,13 @@ pub fn packetize_video_frame(
                 fec_total: fec_parity_count,
                 flags,
             },
-            payload: block.clone(),
+            payload: block,
         });
-        blocks.push(block);
     }
 
     match fec_parity_count {
         0 => {}
         1 => {
-            let parity = xor_group(&blocks, max_block_len, |_| true);
             chunks.push(PacketizedChunk {
                 is_parity: true,
                 header: VideoChunkHeader {
@@ -119,11 +288,16 @@ pub fn packetize_video_frame(
                     fec_total: 1,
                     flags,
                 },
-                payload: parity,
+                payload: parity_even,
             });
         }
         2 => {
-            let even_parity = xor_group(&blocks, max_block_len, |idx| idx % 2 == 0);
+            // When frag_total == 1, odd group has 0 members; duplicate block 0 so either parity recovers it.
+            let odd_parity = if frag_total == 1 {
+                parity_even.clone()
+            } else {
+                parity_odd
+            };
             chunks.push(PacketizedChunk {
                 is_parity: true,
                 header: VideoChunkHeader {
@@ -134,15 +308,8 @@ pub fn packetize_video_frame(
                     fec_total: 2,
                     flags,
                 },
-                payload: even_parity,
+                payload: parity_even,
             });
-
-            // When frag_total == 1, odd group has 0 members; duplicate block 0 so either parity recovers it.
-            let odd_parity = if blocks.len() == 1 {
-                xor_group(&blocks, max_block_len, |idx| idx == 0)
-            } else {
-                xor_group(&blocks, max_block_len, |idx| idx % 2 == 1)
-            };
             chunks.push(PacketizedChunk {
                 is_parity: true,
                 header: VideoChunkHeader {
@@ -162,28 +329,14 @@ pub fn packetize_video_frame(
     Ok(chunks)
 }
 
-fn xor_group<F>(blocks: &[Vec<u8>], max_block_len: usize, predicate: F) -> Vec<u8>
-where
-    F: Fn(usize) -> bool,
-{
-    let mut acc = vec![0u8; max_block_len];
-    for (idx, block) in blocks.iter().enumerate() {
-        if predicate(idx) {
-            for (dst, src) in acc.iter_mut().zip(block.iter()) {
-                *dst ^= *src;
-            }
-        }
-    }
-    acc
-}
-
 struct InFlightFrame {
     pts_us: u64,
     frag_total: u16,
     fec_total: u8,
     flags: u8,
+    received_data_frags: u16,
     data_frags: Vec<Option<Vec<u8>>>,
-    parity_frags: HashMap<u16, Vec<u8>>,
+    parity_frags: [Option<Vec<u8>>; 2],
 }
 
 impl InFlightFrame {
@@ -193,17 +346,18 @@ impl InFlightFrame {
             frag_total: header.frag_total,
             fec_total: header.fec_total,
             flags: header.flags,
+            received_data_frags: 0,
             data_frags: vec![None; header.frag_total as usize],
-            parity_frags: HashMap::new(),
+            parity_frags: [None, None],
         }
     }
 
     fn is_complete(&self) -> bool {
-        self.data_frags.iter().all(Option::is_some)
+        self.received_data_frags == self.frag_total
     }
 
     fn try_recover(&mut self) -> Result<(), ProtocolError> {
-        if self.is_complete() || self.parity_frags.is_empty() {
+        if self.is_complete() || (self.parity_frags[0].is_none() && self.parity_frags[1].is_none()) {
             return Ok(());
         }
 
@@ -214,23 +368,14 @@ impl InFlightFrame {
 
         match self.fec_total {
             1 => {
-                if let Some(parity) = self.parity_frags.get(&0).cloned() {
-                    let indices: Vec<usize> = (0..k).collect();
-                    self.recover_group(&indices, &parity)?;
-                }
+                self.recover_strided(0, 0, 1)?;
             }
             2 => {
-                if let Some(even_parity) = self.parity_frags.get(&0).cloned() {
-                    let indices: Vec<usize> = (0..k).filter(|i| i % 2 == 0).collect();
-                    self.recover_group(&indices, &even_parity)?;
-                }
-                if let Some(odd_parity) = self.parity_frags.get(&1).cloned() {
-                    let indices: Vec<usize> = if k == 1 {
-                        vec![0]
-                    } else {
-                        (0..k).filter(|i| i % 2 == 1).collect()
-                    };
-                    self.recover_group(&indices, &odd_parity)?;
+                self.recover_strided(0, 0, 2)?;
+                if k == 1 {
+                    self.recover_strided(1, 0, 1)?;
+                } else {
+                    self.recover_strided(1, 1, 2)?;
                 }
             }
             _ => {}
@@ -239,26 +384,40 @@ impl InFlightFrame {
         Ok(())
     }
 
-    fn recover_group(&mut self, indices: &[usize], parity: &[u8]) -> Result<(), ProtocolError> {
+    fn recover_strided(
+        &mut self,
+        parity_slot: usize,
+        start: usize,
+        step: usize,
+    ) -> Result<(), ProtocolError> {
+        if self.parity_frags[parity_slot].is_none() {
+            return Ok(());
+        }
+
+        let k = self.frag_total as usize;
         let mut missing_idx = None;
-        for &idx in indices {
+        let mut idx = start;
+        while idx < k {
             if self.data_frags[idx].is_none() {
                 if missing_idx.is_some() {
                     return Ok(());
                 }
                 missing_idx = Some(idx);
             }
+            idx += step;
         }
         let Some(target_idx) = missing_idx else {
             return Ok(());
         };
 
-        let mut recovered = parity.to_vec();
-        for &idx in indices {
-            if idx == target_idx {
-                continue;
-            }
-            if let Some(present) = &self.data_frags[idx] {
+        let mut recovered = self.parity_frags[parity_slot]
+            .take()
+            .expect("checked above");
+        let mut idx = start;
+        while idx < k {
+            if idx != target_idx
+                && let Some(present) = &self.data_frags[idx]
+            {
                 if present.len() > recovered.len() {
                     recovered.resize(present.len(), 0);
                 }
@@ -266,6 +425,7 @@ impl InFlightFrame {
                     *dst ^= *src;
                 }
             }
+            idx += step;
         }
 
         if recovered.len() < LENGTH_PREFIX_SIZE {
@@ -282,6 +442,7 @@ impl InFlightFrame {
         }
         recovered.truncate(end);
         self.data_frags[target_idx] = Some(recovered);
+        self.received_data_frags += 1;
         Ok(())
     }
 
@@ -408,10 +569,10 @@ impl VideoReassembler {
             .or_insert_with(|| InFlightFrame::new(&header));
 
         if is_parity {
-            entry
-                .parity_frags
-                .entry(header.frag_idx)
-                .or_insert_with(|| payload.to_vec());
+            let p_idx = header.frag_idx as usize;
+            if p_idx < 2 && entry.parity_frags[p_idx].is_none() {
+                entry.parity_frags[p_idx] = Some(payload.to_vec());
+            }
         } else {
             let idx = header.frag_idx as usize;
             if idx >= entry.frag_total as usize {
@@ -427,6 +588,7 @@ impl VideoReassembler {
             }
             if entry.data_frags[idx].is_none() {
                 entry.data_frags[idx] = Some(payload.to_vec());
+                entry.received_data_frags += 1;
             }
         }
 
@@ -440,17 +602,13 @@ impl VideoReassembler {
             let frame = finished.assemble(header.frame_id)?;
 
             // Discard older incomplete frames superseded by a newer completed frame.
-            let stale_ids: Vec<u32> = self
-                .inflight
-                .keys()
-                .copied()
-                .filter(|&id| id < header.frame_id)
-                .collect();
-            if !stale_ids.is_empty() {
-                for id in stale_ids {
-                    self.inflight.remove(&id);
+            while let Some((&oldest_id, _)) = self.inflight.first_key_value() {
+                if oldest_id < header.frame_id {
+                    self.inflight.remove(&oldest_id);
+                    output.unrecoverable_loss = Some(self.last_good_frame());
+                } else {
+                    break;
                 }
-                output.unrecoverable_loss = Some(self.last_good_frame());
             }
 
             self.last_completed_frame = Some(header.frame_id);
@@ -586,5 +744,31 @@ mod tests {
         let recovered = got_reset.expect("reassembler should reset on keyframe after frame_id jump");
         assert_eq!(recovered.frame_id, 1);
         assert_eq!(recovered.data, new_idr);
+    }
+
+    #[test]
+    fn streaming_packetizer_matches_packetize_video_frame() {
+        let mut rng = StdRng::seed_from_u64(99);
+        for &(len, fec) in &[(17, 0u8), (17, 2), (5_000, 1), (12_345, 2)] {
+            let data: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+            let expected =
+                packetize_video_frame(11, 22_000, true, VideoCodec::Hevc, &data, fec).unwrap();
+            let mut pkt =
+                VideoFramePacketizer::new(11, 22_000, true, VideoCodec::Hevc, &data, fec).unwrap();
+            assert_eq!(pkt.total_chunks(), expected.len());
+
+            let mut actual = Vec::new();
+            let mut buf = Vec::with_capacity(UDP_MAX_PAYLOAD_SIZE);
+            while let Some(is_parity) = pkt.next_into(&mut buf) {
+                let hdr = VideoChunkHeader::decode(&buf[..VIDEO_CHUNK_HEADER_SIZE]).unwrap();
+                actual.push(PacketizedChunk {
+                    is_parity,
+                    header: hdr,
+                    payload: buf[VIDEO_CHUNK_HEADER_SIZE..].to_vec(),
+                });
+                buf.clear();
+            }
+            assert_eq!(actual, expected);
+        }
     }
 }

@@ -35,6 +35,7 @@ pub enum CaptureOutcome {
 pub struct DxgiCapturer {
     ctx: D3D11Context,
     dupl: IDXGIOutputDuplication,
+    device_name: [u16; 32],
     width: u32,
     height: u32,
     staging_format: DXGI_FORMAT,
@@ -56,6 +57,7 @@ impl DxgiCapturer {
     pub fn new_with_output(ctx: &D3D11Context, output: &IDXGIOutput) -> Result<Self, MediaError> {
         unsafe {
             let output1: IDXGIOutput1 = output.cast()?;
+            let device_name = output.GetDesc().map(|d| d.DeviceName).unwrap_or([0u16; 32]);
             let dupl = output1.DuplicateOutput(&ctx.device)?;
             let dupl_desc = dupl.GetDesc();
             let width = dupl_desc.ModeDesc.Width.max(2);
@@ -67,6 +69,7 @@ impl DxgiCapturer {
             Ok(Self {
                 ctx: ctx.clone(),
                 dupl,
+                device_name,
                 width,
                 height,
                 staging_format,
@@ -101,7 +104,13 @@ impl DxgiCapturer {
 
     /// Returns `true` if the monitor's current desktop dimensions differ from this capturer's mode.
     pub fn dimensions_changed(&self, monitor_index: u32) -> bool {
-        if let Some((pw, ph)) = monitor_physical_dimensions(monitor_index) {
+        let dims = if self.device_name[0] != 0 {
+            crate::d3d11::query_device_physical_dimensions(&self.device_name)
+                .or_else(|| monitor_physical_dimensions(monitor_index))
+        } else {
+            monitor_physical_dimensions(monitor_index)
+        };
+        if let Some((pw, ph)) = dims {
             return (pw & !1).max(2) != (self.width & !1).max(2)
                 || (ph & !1).max(2) != (self.height & !1).max(2);
         }

@@ -20,8 +20,8 @@ pub const OBS_LOG_DEBUG: c_int = 400;
 pub const OBS_SOURCE_TYPE_INPUT: u32 = 0;
 pub const OBS_SOURCE_VIDEO: u32 = 1 << 0;
 pub const OBS_SOURCE_AUDIO: u32 = 1 << 1;
-pub const OBS_SOURCE_ASYNC: u32 = 1 << 4;
-pub const OBS_SOURCE_CUSTOM_DRAW: u32 = 1 << 6;
+pub const OBS_SOURCE_ASYNC: u32 = 1 << 2;
+pub const OBS_SOURCE_CUSTOM_DRAW: u32 = 1 << 3;
 pub const OBS_SOURCE_ASYNC_VIDEO: u32 = OBS_SOURCE_VIDEO | OBS_SOURCE_ASYNC;
 pub const OBS_ICON_TYPE_DESKTOP_CAPTURE: u32 = 6;
 
@@ -371,5 +371,24 @@ pub unsafe fn read_obs_string(api: &ObsApi, settings: *mut ObsData, key: &CStr) 
             return String::new();
         }
         CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libobs_source_output_flag_bitmasks_match_obs_source_h() {
+        assert_eq!(OBS_SOURCE_VIDEO, 0x01);
+        assert_eq!(OBS_SOURCE_AUDIO, 0x02);
+        assert_eq!(OBS_SOURCE_ASYNC, 0x04);
+        assert_eq!(OBS_SOURCE_CUSTOM_DRAW, 0x08);
+        assert_eq!(OBS_SOURCE_ASYNC_VIDEO, 0x05);
+        assert_eq!(OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO, 0x07);
+
+        let info = crate::source::build_source_info();
+        assert_eq!(info.output_flags, 0x07);
+        assert!(info.video_render.is_none());
     }
 }

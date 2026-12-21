@@ -126,6 +126,12 @@ pub struct Strings {
     pub reset_default_btn: &'static str,
     pub service_tip_title: &'static str,
     pub service_tip_desc: &'static str,
+    pub daemon_service_badge: &'static str,
+    pub daemon_admin_badge: &'static str,
+    pub daemon_standard_badge: &'static str,
+    pub uipi_warning_title: &'static str,
+    pub uipi_warning_desc: &'static str,
+    pub restart_admin_btn: &'static str,
 
     // Files & Sync tab
     pub files_title: &'static str,
@@ -371,6 +377,12 @@ static VI: Strings = Strings {
     reset_default_btn: "Mặc định",
     service_tip_title: "Hỗ trợ màn hình khoá & UAC (Windows Service Session-0)",
     service_tip_desc: "Để điều khiển cả ở màn hình đăng nhập Windows hoặc hộp thoại UAC, chạy PowerShell (Admin): zerocast-daemon install-service",
+    daemon_service_badge: "Dịch vụ SYSTEM",
+    daemon_admin_badge: "Quyền Admin",
+    daemon_standard_badge: "Quyền thường (UIPI)",
+    uipi_warning_title: "Giới hạn quyền điều khiển (Windows UIPI)",
+    uipi_warning_desc: "Daemon đang chạy quyền thường nên không thể click vào cửa sổ Admin (như Task Manager). Khởi động lại với quyền Admin hoặc cài Windows Service để điều khiển đầy đủ.",
+    restart_admin_btn: "Khởi động lại với quyền Admin",
 
     files_title: "Tệp & Đồng bộ đa thiết bị",
     files_desc: "Chạy đồng bộ độc lập không cần bật phát màn hình — hỗ trợ nhiều thư mục (ID) và nhiều máy cùng lúc.",
@@ -604,6 +616,12 @@ static EN: Strings = Strings {
     reset_default_btn: "Reset Default",
     service_tip_title: "Lock-Screen & UAC Capture (Session-0 Windows Service)",
     service_tip_desc: "To capture Windows logon and UAC prompts, run in an elevated PowerShell: zerocast-daemon install-service",
+    daemon_service_badge: "SYSTEM Service",
+    daemon_admin_badge: "Admin",
+    daemon_standard_badge: "Standard (UIPI)",
+    uipi_warning_title: "Elevated Window Control Limit (Windows UIPI)",
+    uipi_warning_desc: "Daemon is running at standard privileges and cannot click elevated windows (like Task Manager). Restart as Admin or install the Windows Service for full control.",
+    restart_admin_btn: "Restart as Admin",
 
     files_title: "Files & Multi-Device Sync",
     files_desc: "Run background sync independently without screen sharing — register multiple Folder IDs and multiple peers.",

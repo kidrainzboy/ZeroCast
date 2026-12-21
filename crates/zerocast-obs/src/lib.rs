@@ -15,7 +15,7 @@ use ffi::{
     LIBOBS_API_VER, OBS_LOG_ERROR, OBS_LOG_INFO, ObsModule, ObsSourceInfo, format_panic_payload,
     obs_blog, try_get_obs_api,
 };
-use source::{build_source_info, start_shared_mdns, stop_shared_mdns};
+use source::{build_source_info, stop_shared_mdns};
 
 static MODULE_PTR: AtomicUsize = AtomicUsize::new(0);
 static LOG_INIT: Once = Once::new();
@@ -125,7 +125,6 @@ pub unsafe extern "C" fn obs_module_load() -> bool {
             }
         };
 
-        start_shared_mdns();
         let info: ObsSourceInfo = build_source_info();
         unsafe {
             (api.obs_register_source_s)(&info, std::mem::size_of::<ObsSourceInfo>());

@@ -8,8 +8,9 @@ use std::{
 };
 
 use zerocast_protocol::{
-    FeedbackPayload, ReplayWindow, UDP_MAX_PACKET_SIZE, UdpCipher, UdpHeader, UdpPacketType,
-    UdpSessionKeys, VideoCodec, packetize_video_frame, udp::peek_session_token,
+    FeedbackPayload, ReplayWindow, UDP_HEADER_SIZE, UDP_MAX_PACKET_SIZE, UDP_MAX_PAYLOAD_SIZE,
+    UdpCipher, UdpHeader, UdpPacketType, UdpSessionKeys, VideoCodec, VideoFramePacketizer,
+    udp::peek_session_token,
 };
 use parking_lot::{Mutex, RwLock};
 use tokio::net::UdpSocket;
@@ -71,6 +72,9 @@ impl UdpSessionState {
     }
 
     pub fn set_remote_addr(&self, addr: SocketAddr) {
+        if *self.remote_addr.read() == Some(addr) {
+            return;
+        }
         *self.remote_addr.write() = Some(addr);
     }
 
@@ -143,6 +147,28 @@ impl UdpTransport {
         stream_id: u8,
         payload: &[u8],
     ) -> Result<(), NetError> {
+        let mut datagram = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
+        self.send_packet_with_buf(
+            session_token,
+            packet_type,
+            flags,
+            stream_id,
+            payload,
+            &mut datagram,
+        )
+        .await
+    }
+
+    /// Encrypts and transmits one UDP packet reusing a caller-provided scratch buffer.
+    pub async fn send_packet_with_buf(
+        &self,
+        session_token: u32,
+        packet_type: UdpPacketType,
+        flags: u8,
+        stream_id: u8,
+        payload: &[u8],
+        datagram: &mut Vec<u8>,
+    ) -> Result<(), NetError> {
         let state = self
             .get_session(session_token)
             .ok_or(NetError::UnknownSession(session_token))?;
@@ -159,9 +185,46 @@ impl UdpTransport {
             nonce_counter,
         };
 
-        let mut datagram = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
-        state.tx_cipher.seal_packet(&header, payload, &mut datagram)?;
-        self.socket.send_to(&datagram, target).await?;
+        datagram.clear();
+        state.tx_cipher.seal_packet(&header, payload, datagram)?;
+        self.socket.send_to(datagram, target).await?;
+        Ok(())
+    }
+
+    /// Encrypts and transmits one UDP packet built from two payload slices reusing a caller scratch buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_packet_parts_with_buf(
+        &self,
+        session_token: u32,
+        packet_type: UdpPacketType,
+        flags: u8,
+        stream_id: u8,
+        head: &[u8],
+        body: &[u8],
+        datagram: &mut Vec<u8>,
+    ) -> Result<(), NetError> {
+        let state = self
+            .get_session(session_token)
+            .ok_or(NetError::UnknownSession(session_token))?;
+        let target = state.remote_addr().ok_or(NetError::NoRemoteAddress)?;
+
+        let nonce_counter = state.tx_nonce.fetch_add(1, Ordering::Relaxed);
+        let seq_num = state.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let header = UdpHeader {
+            session_token,
+            packet_type,
+            flags,
+            stream_id,
+            seq_num,
+            nonce_counter,
+        };
+
+        datagram.clear();
+        datagram.resize(UDP_HEADER_SIZE, 0);
+        datagram.extend_from_slice(head);
+        datagram.extend_from_slice(body);
+        state.tx_cipher.seal_in_place(&header, datagram)?;
+        self.socket.send_to(datagram, target).await?;
         Ok(())
     }
 
@@ -171,10 +234,30 @@ impl UdpTransport {
         session_token: u32,
         feedback: &FeedbackPayload,
     ) -> Result<(), NetError> {
-        let payload = postcard::to_allocvec(feedback)
-            .map_err(|e| zerocast_protocol::ProtocolError::Serialization(e.to_string()))?;
-        self.send_packet(session_token, UdpPacketType::Feedback, 0, 0, &payload)
+        let mut datagram = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
+        self.send_feedback_with_buf(session_token, feedback, &mut datagram)
             .await
+    }
+
+    /// Serializes, encrypts, and sends a [`FeedbackPayload`] reusing a caller-provided datagram buffer.
+    pub async fn send_feedback_with_buf(
+        &self,
+        session_token: u32,
+        feedback: &FeedbackPayload,
+        datagram: &mut Vec<u8>,
+    ) -> Result<(), NetError> {
+        let mut stack_buf = [0u8; UDP_MAX_PAYLOAD_SIZE];
+        let payload = postcard::to_slice(feedback, &mut stack_buf)
+            .map_err(|e| zerocast_protocol::ProtocolError::Serialization(e.to_string()))?;
+        self.send_packet_with_buf(
+            session_token,
+            UdpPacketType::Feedback,
+            0,
+            0,
+            payload,
+            datagram,
+        )
+        .await
     }
 
     /// Packetizes a video frame with optional XOR FEC and sends all chunks encrypted over UDP.
@@ -190,12 +273,46 @@ impl UdpTransport {
         frame_bytes: &[u8],
         fec_parity_count: u8,
     ) -> Result<usize, NetError> {
+        let mut datagram = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
+        self.send_video_frame_with_buf(
+            session_token,
+            stream_id,
+            frame_id,
+            pts_us,
+            is_keyframe,
+            codec,
+            frame_bytes,
+            fec_parity_count,
+            &mut datagram,
+        )
+        .await
+    }
+
+    /// Packetizes and sends a video frame in-place using a caller-provided scratch datagram buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_video_frame_with_buf(
+        &self,
+        session_token: u32,
+        stream_id: u8,
+        frame_id: u32,
+        pts_us: u64,
+        is_keyframe: bool,
+        codec: VideoCodec,
+        frame_bytes: &[u8],
+        fec_parity_count: u8,
+        datagram: &mut Vec<u8>,
+    ) -> Result<usize, NetError> {
+        let state = self
+            .get_session(session_token)
+            .ok_or(NetError::UnknownSession(session_token))?;
+        let target = state.remote_addr().ok_or(NetError::NoRemoteAddress)?;
+
         let effective_fec = if is_keyframe && fec_parity_count == 1 {
             2
         } else {
             fec_parity_count.min(2)
         };
-        let chunks = packetize_video_frame(
+        let mut packetizer = VideoFramePacketizer::new(
             frame_id,
             pts_us,
             is_keyframe,
@@ -203,35 +320,34 @@ impl UdpTransport {
             frame_bytes,
             effective_fec,
         )?;
-        let count = chunks.len();
-        let pace_large_frame = count > 16;
-        let frame_pace_start = std::time::Instant::now();
+        let count = packetizer.total_chunks();
 
-        let mut payload = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        for idx in 0..count {
             if idx > 0 && idx % 8 == 0 {
-                if pace_large_frame
-                    && frame_pace_start.elapsed() < std::time::Duration::from_millis(12)
-                {
-                    let burst_target =
-                        std::time::Instant::now() + std::time::Duration::from_micros(100);
-                    while std::time::Instant::now() < burst_target {
-                        tokio::task::yield_now().await;
-                    }
-                } else {
-                    tokio::task::yield_now().await;
-                }
+                tokio::task::yield_now().await;
             }
-            payload.clear();
-            payload.extend_from_slice(&chunk.header.encode());
-            payload.extend_from_slice(&chunk.payload);
-            let ptype = if chunk.is_parity {
+            datagram.clear();
+            datagram.resize(UDP_HEADER_SIZE, 0);
+            let Some(is_parity) = packetizer.next_into(datagram) else {
+                break;
+            };
+            let ptype = if is_parity {
                 UdpPacketType::VideoFecParity
             } else {
                 UdpPacketType::VideoData
             };
-            self.send_packet(session_token, ptype, 0, stream_id, &payload)
-                .await?;
+            let nonce_counter = state.tx_nonce.fetch_add(1, Ordering::Relaxed);
+            let seq_num = state.tx_seq.fetch_add(1, Ordering::Relaxed);
+            let header = UdpHeader {
+                session_token,
+                packet_type: ptype,
+                flags: 0,
+                stream_id,
+                seq_num,
+                nonce_counter,
+            };
+            state.tx_cipher.seal_in_place(&header, datagram)?;
+            self.socket.send_to(datagram, target).await?;
         }
         Ok(count)
     }
@@ -241,17 +357,26 @@ impl UdpTransport {
     /// Automatically skips unauthenticated/stale/unknown-session packets and only
     /// updates `remote_addr` AFTER AEAD verification + replay protection succeed.
     pub async fn recv_packet(&self) -> Result<(UdpHeader, Vec<u8>, SocketAddr), NetError> {
-        let mut buf = vec![0u8; 2048];
+        let mut buf = [0u8; 2048];
         let mut plaintext = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
+        let (header, src_addr) = self.recv_packet_into(&mut buf, &mut plaintext).await?;
+        Ok((header, plaintext, src_addr))
+    }
 
+    /// Receives, authenticates, replay-checks, and decrypts the next UDP packet into caller-provided buffers.
+    pub async fn recv_packet_into(
+        &self,
+        rx_buf: &mut [u8],
+        plaintext: &mut Vec<u8>,
+    ) -> Result<(UdpHeader, SocketAddr), NetError> {
         loop {
-            let (n, src_addr) = match self.socket.recv_from(&mut buf).await {
+            let (n, src_addr) = match self.socket.recv_from(rx_buf).await {
                 Ok(pair) => pair,
                 // Windows Winsock emits WSAECONNRESET (10054) on UDP sockets after ICMP Port Unreachable.
                 Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
                 Err(err) => return Err(err.into()),
             };
-            let datagram = &buf[..n];
+            let datagram = &rx_buf[..n];
 
             let Ok(token) = peek_session_token(datagram) else {
                 continue;
@@ -260,7 +385,7 @@ impl UdpTransport {
                 continue;
             };
 
-            let Ok(header) = state.rx_cipher.open_packet(datagram, &mut plaintext) else {
+            let Ok(header) = state.rx_cipher.open_packet(datagram, plaintext) else {
                 continue;
             };
             if state
@@ -274,7 +399,7 @@ impl UdpTransport {
 
             // Only update learned peer address after AEAD + anti-replay succeed.
             state.set_remote_addr(src_addr);
-            return Ok((header, std::mem::take(&mut plaintext), src_addr));
+            return Ok((header, src_addr));
         }
     }
 }

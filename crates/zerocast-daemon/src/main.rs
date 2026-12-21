@@ -22,8 +22,8 @@ use tracing::{info, warn};
 use zerocast_input::{ClipboardWatcher, InputInjector, Win32InputInjector, decode_input_event};
 use zerocast_media::{MediaFanoutBroker, enumerate_monitors};
 use zerocast_net::{
-    BandwidthGovernor, IpcPipeServer, MdnsAdvertiser, MdnsBrowser, QuicClient, QuicServer,
-    ServerIdentity, TofuStore, UdpSessionState, UdpTransport, recv_control_frame,
+    BandwidthGovernor, ClientConnection, IpcPipeServer, MdnsAdvertiser, MdnsBrowser, QuicClient,
+    QuicServer, ServerIdentity, TofuStore, UdpSessionState, UdpTransport, recv_control_frame,
     send_control_frame, send_ipc_request,
 };
 use zerocast_protocol::{
@@ -33,8 +33,8 @@ use zerocast_protocol::{
     cert_fingerprint_prefix_hex,
 };
 use zerocast_sync::{
-    FolderSyncEngine, SYNC_STREAM_MAGIC, SyncFolderConfig, SyncIndex, SyncMessage, SyncMode,
-    TRANSFER_STREAM_MAGIC, receive_file_resumable_with_progress, send_file_resumable,
+    FolderSyncEngine, SYNC_STREAM_MAGIC, SyncError, SyncFolderConfig, SyncIndex, SyncMessage,
+    SyncMode, TRANSFER_STREAM_MAGIC, receive_file_resumable_with_progress, send_file_resumable,
     wire::{recv_sync_frame, send_sync_frame},
 };
 
@@ -51,6 +51,10 @@ struct Cli {
     /// Run under Windows Service Control Manager (Session-0 Service).
     #[arg(long, global = true)]
     service: bool,
+
+    /// Internal: run as Session-1 SYSTEM worker spawned by ZeroCastService.
+    #[arg(long, global = true, hide = true)]
+    service_worker: bool,
 
     /// Run as interactive Session-1 Desktop Agent spawned by the Session-0 Service.
     #[arg(long, global = true)]
@@ -158,6 +162,162 @@ struct PersistedSyncFolder {
     peers: Vec<SyncPeerConfig>,
 }
 
+struct CachedPeerConn {
+    password: String,
+    client: ClientConnection,
+}
+
+/// Shared QUIC client endpoints, TOFU store, and persistent FileSync peer connections.
+struct SyncPeerPool {
+    tofu_store: TofuStore,
+    endpoint_v4: tokio::sync::Mutex<Option<quinn::Endpoint>>,
+    endpoint_v6: tokio::sync::Mutex<Option<quinn::Endpoint>>,
+    conns: tokio::sync::Mutex<HashMap<SocketAddr, CachedPeerConn>>,
+}
+
+impl SyncPeerPool {
+    fn new(tofu_store: TofuStore) -> Self {
+        Self {
+            tofu_store,
+            endpoint_v4: tokio::sync::Mutex::new(None),
+            endpoint_v6: tokio::sync::Mutex::new(None),
+            conns: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn get_endpoint(&self, is_v6: bool) -> Result<quinn::Endpoint, String> {
+        let slot = if is_v6 {
+            &self.endpoint_v6
+        } else {
+            &self.endpoint_v4
+        };
+        let mut guard = slot.lock().await;
+        if let Some(ep) = guard.as_ref() {
+            return Ok(ep.clone());
+        }
+        let bind_addr: SocketAddr = if is_v6 {
+            "[::]:0".parse().expect("valid v6 unspecified")
+        } else {
+            "0.0.0.0:0".parse().expect("valid v4 unspecified")
+        };
+        let ep = quinn::Endpoint::client(bind_addr).map_err(|e| e.to_string())?;
+        *guard = Some(ep.clone());
+        Ok(ep)
+    }
+
+    async fn get_or_connect(
+        &self,
+        addr: SocketAddr,
+        password: &str,
+        server_name: &str,
+    ) -> Result<(quinn::Connection, bool), String> {
+        {
+            let mut conns = self.conns.lock().await;
+            if let Some(existing) = conns.get(&addr) {
+                if existing.password == password
+                    && existing.client.connection.close_reason().is_none()
+                {
+                    return Ok((existing.client.connection.clone(), true));
+                }
+                if let Some(removed) = conns.remove(&addr) {
+                    removed.client.connection.close(0u32.into(), b"reconnect");
+                }
+            }
+        }
+
+        let endpoint = self.get_endpoint(addr.is_ipv6()).await?;
+        let client = tokio::time::timeout(
+            Duration::from_secs(10),
+            QuicClient::connect_and_authenticate_on_endpoint(
+                &endpoint,
+                addr,
+                &addr.to_string(),
+                password,
+                ClientRole::FileSync,
+                server_name,
+                self.tofu_store.clone(),
+                true,
+            ),
+        )
+        .await
+        .map_err(|_| "Connection timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+
+        let mut conns = self.conns.lock().await;
+        if let Some(existing) = conns.get(&addr)
+            && existing.password == password
+            && existing.client.connection.close_reason().is_none()
+        {
+            client.connection.close(0u32.into(), b"duplicate");
+            return Ok((existing.client.connection.clone(), true));
+        }
+
+        let conn = client.connection.clone();
+        if let Some(old) = conns.insert(
+            addr,
+            CachedPeerConn {
+                password: password.to_string(),
+                client,
+            },
+        ) {
+            old.client.connection.close(0u32.into(), b"replaced");
+        }
+        Ok((conn, false))
+    }
+
+    async fn connect_adhoc(
+        &self,
+        addr: SocketAddr,
+        password: &str,
+        client_name: &str,
+    ) -> Result<ClientConnection, String> {
+        let endpoint = self.get_endpoint(addr.is_ipv6()).await?;
+        QuicClient::connect_and_authenticate_on_endpoint(
+            &endpoint,
+            addr,
+            &addr.to_string(),
+            password,
+            ClientRole::FileSync,
+            client_name,
+            self.tofu_store.clone(),
+            true,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    async fn evict(&self, addr: SocketAddr, stable_id: usize) {
+        let mut conns = self.conns.lock().await;
+        if conns
+            .get(&addr)
+            .is_some_and(|c| c.client.connection.stable_id() == stable_id)
+            && let Some(removed) = conns.remove(&addr)
+        {
+            removed.client.connection.close(0u32.into(), b"evicted");
+        }
+    }
+
+    async fn close_all(&self) {
+        let drained: Vec<CachedPeerConn> = {
+            let mut conns = self.conns.lock().await;
+            conns.drain().map(|(_, v)| v).collect()
+        };
+        for entry in drained {
+            entry.client.connection.close(0u32.into(), b"sync-stopped");
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.close_all().await;
+        if let Some(ep) = self.endpoint_v4.lock().await.take() {
+            ep.close(0u32.into(), b"daemon-shutdown");
+        }
+        if let Some(ep) = self.endpoint_v6.lock().await.take() {
+            ep.close(0u32.into(), b"daemon-shutdown");
+        }
+    }
+}
+
 struct RegisteredSyncFolder {
     engine: Arc<FolderSyncEngine>,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -169,6 +329,7 @@ struct RegisteredSyncFolder {
     last_error: Arc<RwLock<Option<String>>>,
     trigger_notify: Arc<Notify>,
     cancel: CancellationToken,
+    has_watcher: bool,
     _watcher: Option<RecommendedWatcher>,
 }
 
@@ -183,11 +344,8 @@ impl RegisteredSyncFolder {
         }
     }
 
-    fn to_summary(&self, index: &SyncIndex) -> SyncFolderSummary {
+    fn to_summary(&self, file_count: usize) -> SyncFolderSummary {
         let folder_id = self.engine.config.folder_id.clone();
-        let file_count = index.list_files(&folder_id).map_or(0, |v| {
-            v.into_iter().filter(|e| !e.manifest.deleted).count()
-        });
         let peer_configs = self.peers.read().clone();
         let states_map = self.peer_states.read();
         let peers = peer_configs
@@ -230,9 +388,19 @@ fn default_server_name() -> String {
         .unwrap_or_else(|_| "ZeroCast-Server".to_string())
 }
 
-fn default_recv_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
+fn default_recv_dir(running_as_service: bool) -> PathBuf {
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let is_system_profile = profile
+        .as_ref()
+        .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("systemprofile"));
+    if running_as_service || is_system_profile {
+        return std::env::var_os("PUBLIC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
+            .join("Downloads")
+            .join("ZeroCast");
+    }
+    profile
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Downloads")
         .join("ZeroCast")
@@ -255,22 +423,31 @@ fn load_daemon_state(config_dir: &Path) -> PersistedDaemonState {
     PersistedDaemonState::default()
 }
 
-fn save_daemon_state(
-    config_dir: &Path,
-    recv_dir: &Path,
+fn collect_persisted_folders(
     folders: &HashMap<String, Arc<RegisteredSyncFolder>>,
-) {
+) -> Vec<PersistedSyncFolder> {
     let mut persisted_folders: Vec<PersistedSyncFolder> =
         folders.values().map(|f| f.to_persisted()).collect();
     persisted_folders.sort_by(|a, b| a.folder_id.cmp(&b.folder_id));
-    let state = PersistedDaemonState {
-        recv_dir: Some(recv_dir.display().to_string()),
-        folders: persisted_folders,
-    };
-    let path = config_dir.join("sync_state.json");
-    if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
-        let _ = std::fs::write(path, bytes);
-    }
+    persisted_folders
+}
+
+async fn save_daemon_state_async(
+    config_dir: PathBuf,
+    recv_dir: PathBuf,
+    persisted_folders: Vec<PersistedSyncFolder>,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let state = PersistedDaemonState {
+            recv_dir: Some(recv_dir.display().to_string()),
+            folders: persisted_folders,
+        };
+        let path = config_dir.join("sync_state.json");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
+            let _ = std::fs::write(path, bytes);
+        }
+    })
+    .await;
 }
 
 fn upsert_daemon_transfer(
@@ -336,8 +513,7 @@ impl std::io::Write for TeeLogWriter {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     zerocast_media::enable_per_monitor_dpi_awareness();
     let log_file = open_rolling_log_file("zerocast-daemon.log");
     tracing_subscriber::fmt()
@@ -351,7 +527,11 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     if cli.desktop_agent {
-        return service::run_desktop_agent().await;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build desktop-agent tokio runtime")?;
+        return rt.block_on(service::run_desktop_agent());
     }
 
     let cmd = match cli.command {
@@ -403,17 +583,14 @@ async fn main() -> Result<()> {
                 false,
             ),
         };
-        return tokio::task::spawn_blocking(move || {
-            service::run_windows_service(service::ServiceLaunchConfig {
-                bind,
-                udp_port,
-                password,
-                sync_password,
-                name,
-                no_mdns,
-            })
-        })
-        .await?;
+        return service::run_windows_service(service::ServiceLaunchConfig {
+            bind,
+            udp_port,
+            password,
+            sync_password,
+            name,
+            no_mdns,
+        });
     }
 
     match cmd {
@@ -429,7 +606,12 @@ async fn main() -> Result<()> {
             file_sync,
         } => {
             let sync_pw = sync_password.unwrap_or_else(|| password.clone());
-            run_server(
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+                .context("build daemon server tokio runtime")?;
+            rt.block_on(run_server(
                 bind,
                 udp_port,
                 password,
@@ -439,8 +621,8 @@ async fn main() -> Result<()> {
                 recv_dir,
                 screen_sharing,
                 file_sync,
-            )
-            .await
+                cli.service_worker,
+            ))
         }
         Commands::InstallService {
             password,
@@ -449,25 +631,55 @@ async fn main() -> Result<()> {
             udp_port,
         } => service::install_service(&password, sync_password.as_deref(), quic_port, udp_port),
         Commands::UninstallService => service::uninstall_service(),
-        Commands::Discover { timeout_secs } => run_discover(timeout_secs).await,
+        Commands::Discover { timeout_secs } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build cli tokio runtime")?;
+            rt.block_on(run_discover(timeout_secs))
+        }
         Commands::Ping {
             addr,
             password,
             count,
-        } => run_ping(addr, password, count).await,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build cli tokio runtime")?;
+            rt.block_on(run_ping(addr, password, count))
+        }
         Commands::SendFile {
             addr,
             password,
             file,
-        } => run_send_file(addr, password, file).await,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build cli tokio runtime")?;
+            rt.block_on(run_send_file(addr, password, file))
+        }
         Commands::Sync {
             addr,
             password,
             folder_id,
             dir,
             mode,
-        } => run_sync_once(addr, password, folder_id, dir, mode).await,
-        Commands::Status => run_status().await,
+        } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build cli tokio runtime")?;
+            rt.block_on(run_sync_once(addr, password, folder_id, dir, mode))
+        }
+        Commands::Status => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("build cli tokio runtime")?;
+            rt.block_on(run_status())
+        }
     }
 }
 
@@ -482,6 +694,7 @@ async fn run_server(
     recv_dir: Option<PathBuf>,
     screen_sharing: bool,
     file_sync: bool,
+    running_as_service: bool,
 ) -> Result<()> {
     run_server_with_cancel(
         bind,
@@ -493,6 +706,7 @@ async fn run_server(
         recv_dir,
         screen_sharing,
         file_sync,
+        running_as_service,
         CancellationToken::new(),
     )
     .await
@@ -503,7 +717,7 @@ fn register_or_update_sync_folder(
     folders: &Arc<RwLock<HashMap<String, Arc<RegisteredSyncFolder>>>>,
     index: &Arc<SyncIndex>,
     server_name: &str,
-    config_dir: &Path,
+    peer_pool: &Arc<SyncPeerPool>,
     governor: &Arc<BandwidthGovernor>,
     sync_enabled: &Arc<AtomicBool>,
     folder_id: String,
@@ -528,7 +742,6 @@ fn register_or_update_sync_folder(
         peer_name: server_name.to_string(),
     };
     let engine = Arc::new(FolderSyncEngine::new(cfg, index.clone()).map_err(|e| e.to_string())?);
-    let _ = engine.scan_local();
 
     let prev_states = folders
         .read()
@@ -567,6 +780,7 @@ fn register_or_update_sync_folder(
             None
         }
     };
+    let has_watcher = watcher.is_some();
 
     let folder_cancel = CancellationToken::new();
     let reg = Arc::new(RegisteredSyncFolder {
@@ -580,6 +794,7 @@ fn register_or_update_sync_folder(
         last_error: Arc::new(RwLock::new(None)),
         trigger_notify: trigger_notify.clone(),
         cancel: folder_cancel.clone(),
+        has_watcher,
         _watcher: watcher,
     });
 
@@ -588,34 +803,60 @@ fn register_or_update_sync_folder(
     }
 
     tokio::spawn(run_folder_sync_worker(
-        reg,
-        config_dir.to_path_buf(),
+        reg.clone(),
+        peer_pool.clone(),
         server_name.to_string(),
         governor.clone(),
         sync_enabled.clone(),
     ));
-    if !paused {
+    if !paused && sync_enabled.load(Ordering::Acquire) {
         trigger_notify.notify_one();
+    } else {
+        let reg_scan = reg;
+        tokio::spawn(async move {
+            let _guard = reg_scan.sync_lock.lock().await;
+            let eng = reg_scan.engine.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = eng.scan_local();
+            })
+            .await;
+        });
     }
     Ok(())
 }
 
 async fn run_folder_sync_worker(
     folder: Arc<RegisteredSyncFolder>,
-    config_dir: PathBuf,
+    peer_pool: Arc<SyncPeerPool>,
     server_name: String,
     governor: Arc<BandwidthGovernor>,
     sync_enabled: Arc<AtomicBool>,
 ) {
-    let mut periodic = tokio::time::interval(Duration::from_secs(20));
+    const DEFERRED_BACKOFF_SECS: [u64; 3] = [5, 15, 30];
+    let mut periodic = tokio::time::interval(Duration::from_secs(60));
     periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut deferred_step: usize = 0;
+    let mut deferred_deadline: Option<tokio::time::Instant> = None;
 
     loop {
-        tokio::select! {
+        let woke_by_trigger = tokio::select! {
             _ = folder.cancel.cancelled() => break,
-            _ = folder.trigger_notify.notified() => {}
-            _ = periodic.tick() => {}
-        }
+            _ = folder.trigger_notify.notified() => {
+                deferred_step = 0;
+                deferred_deadline = None;
+                true
+            }
+            _ = async {
+                match deferred_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                deferred_deadline = None;
+                true
+            }
+            _ = periodic.tick() => false,
+        };
 
         if folder.cancel.is_cancelled() {
             break;
@@ -625,8 +866,32 @@ async fn run_folder_sync_worker(
         }
         let peers = folder.peers.read().clone();
         if peers.is_empty() {
-            // Passive server mode: keep index updated on local FS changes.
-            let _ = folder.engine.scan_local();
+            if !woke_by_trigger && folder.has_watcher {
+                continue;
+            }
+            // Passive server mode: keep index updated on local FS changes without blocking Tokio.
+            let _guard = folder.sync_lock.lock().await;
+            let eng = folder.engine.clone();
+            let skipped = tokio::task::spawn_blocking(move || eng.scan_local_with_skipped())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|(_, s)| s)
+                .unwrap_or_default();
+            if !skipped.is_empty() {
+                let wait = Duration::from_secs(DEFERRED_BACKOFF_SECS[deferred_step]);
+                deferred_step = (deferred_step + 1).min(DEFERRED_BACKOFF_SECS.len() - 1);
+                deferred_deadline = Some(tokio::time::Instant::now() + wait);
+                info!(
+                    folder_id = %folder.engine.config.folder_id,
+                    deferred = ?skipped,
+                    retry_secs = wait.as_secs(),
+                    "scheduled deferred rescan for locked files"
+                );
+            } else {
+                deferred_step = 0;
+                deferred_deadline = None;
+            }
             continue;
         }
 
@@ -635,15 +900,34 @@ async fn run_folder_sync_worker(
 
         for peer in peers {
             let folder_c = folder.clone();
-            let config_dir_c = config_dir.clone();
+            let pool_c = peer_pool.clone();
             let server_name_c = server_name.clone();
             let gov_c = governor.clone();
             join_set.spawn(async move {
-                sync_single_peer(folder_c, config_dir_c, server_name_c, gov_c, peer).await;
+                sync_single_peer(folder_c, pool_c, server_name_c, gov_c, peer).await
             });
         }
 
-        while join_set.join_next().await.is_some() {}
+        let mut any_deferred = false;
+        while let Some(joined) = join_set.join_next().await {
+            if matches!(joined, Ok(true)) {
+                any_deferred = true;
+            }
+        }
+
+        if any_deferred {
+            let wait = Duration::from_secs(DEFERRED_BACKOFF_SECS[deferred_step]);
+            deferred_step = (deferred_step + 1).min(DEFERRED_BACKOFF_SECS.len() - 1);
+            deferred_deadline = Some(tokio::time::Instant::now() + wait);
+            info!(
+                folder_id = %folder.engine.config.folder_id,
+                retry_secs = wait.as_secs(),
+                "scheduled deferred folder sync retry for locked files"
+            );
+        } else {
+            deferred_step = 0;
+            deferred_deadline = None;
+        }
 
         let states = folder.peer_states.read();
         let any_err = states.values().find_map(|s| s.last_error.clone());
@@ -654,11 +938,11 @@ async fn run_folder_sync_worker(
 
 async fn sync_single_peer(
     folder: Arc<RegisteredSyncFolder>,
-    config_dir: PathBuf,
+    peer_pool: Arc<SyncPeerPool>,
     server_name: String,
     governor: Arc<BandwidthGovernor>,
     peer: SyncPeerConfig,
-) {
+) -> bool {
     {
         let mut guard = folder.peer_states.write();
         let entry = guard
@@ -676,39 +960,59 @@ async fn sync_single_peer(
         entry.last_error = None;
     }
 
-    let res: Result<(usize, usize), String> = async {
+    let res: Result<(usize, usize, Vec<String>), String> = async {
         let addr: SocketAddr = peer
             .addr
             .trim()
             .parse()
             .map_err(|e| format!("Invalid address '{}': {e}", peer.addr))?;
-        let store = TofuStore::open(config_dir.join("known_servers.json"))
-            .map_err(|e| e.to_string())?;
-        let client = tokio::time::timeout(
-            Duration::from_secs(10),
-            QuicClient::connect_and_authenticate(
-                addr,
-                &addr.to_string(),
-                &peer.password,
-                ClientRole::FileSync,
-                &server_name,
-                store,
-                true,
-            ),
-        )
-        .await
-        .map_err(|_| "Connection timed out".to_string())?
-        .map_err(|e| e.to_string())?;
 
-        let _guard = folder.sync_lock.lock().await;
-        let stats = folder
-            .engine
-            .sync_as_initiator_for_peer(&client.connection, &peer.addr, &governor)
-            .await
-            .map_err(|e| e.to_string());
-        client.connection.close(0u32.into(), b"sync-done");
-        let stats = stats?;
-        Ok((stats.downloaded_files, stats.uploaded_files))
+        let (conn, reused) = peer_pool
+            .get_or_connect(addr, &peer.password, &server_name)
+            .await?;
+
+        let sync_res = {
+            let _guard = folder.sync_lock.lock().await;
+            folder
+                .engine
+                .sync_as_initiator_for_peer(&conn, &peer.addr, &governor)
+                .await
+        };
+
+        let stats = match sync_res {
+            Ok(stats) => stats,
+            Err(err) => {
+                let should_retry = reused
+                    && (conn.close_reason().is_some() || matches!(err, SyncError::Net(_)));
+                if should_retry {
+                    peer_pool.evict(addr, conn.stable_id()).await;
+                    let (fresh_conn, _) = peer_pool
+                        .get_or_connect(addr, &peer.password, &server_name)
+                        .await?;
+                    let _guard = folder.sync_lock.lock().await;
+                    match folder
+                        .engine
+                        .sync_as_initiator_for_peer(&fresh_conn, &peer.addr, &governor)
+                        .await
+                    {
+                        Ok(stats) => stats,
+                        Err(retry_err) => {
+                            if fresh_conn.close_reason().is_some() {
+                                peer_pool.evict(addr, fresh_conn.stable_id()).await;
+                            }
+                            return Err(retry_err.to_string());
+                        }
+                    }
+                } else {
+                    if conn.close_reason().is_some() {
+                        peer_pool.evict(addr, conn.stable_id()).await;
+                    }
+                    return Err(err.to_string());
+                }
+            }
+        };
+
+        Ok((stats.downloaded_files, stats.uploaded_files, stats.deferred_files))
     }
     .await;
 
@@ -726,13 +1030,23 @@ async fn sync_single_peer(
             last_uploaded: 0,
         });
     match res {
-        Ok((dl, ul)) => {
+        Ok((dl, ul, deferred)) => {
+            let has_deferred = !deferred.is_empty();
+            if has_deferred {
+                warn!(
+                    folder_id = %folder.engine.config.folder_id,
+                    peer = %peer.addr,
+                    deferred = ?deferred,
+                    "folder sync completed with locked files deferred for retry"
+                );
+            }
             entry.state = "synced".to_string();
             entry.last_sync_unix = Some(now);
             entry.last_error = None;
             entry.last_downloaded = dl;
             entry.last_uploaded = ul;
             folder.last_sync_unix.store(now, Ordering::Release);
+            has_deferred
         }
         Err(err) => {
             warn!(
@@ -743,6 +1057,7 @@ async fn sync_single_peer(
             );
             entry.state = "error".to_string();
             entry.last_error = Some(err);
+            false
         }
     }
 }
@@ -758,12 +1073,14 @@ pub(crate) async fn run_server_with_cancel(
     recv_dir: Option<PathBuf>,
     initial_screen_sharing: bool,
     initial_file_sync: bool,
+    running_as_service: bool,
     shutdown_cancel: CancellationToken,
 ) -> Result<()> {
     let server_name = name.unwrap_or_else(default_server_name);
     let config_dir = ServerIdentity::default_config_dir()?;
     let identity = ServerIdentity::load_or_create(&config_dir, &server_name)?;
     let fp_prefix = cert_fingerprint_prefix_hex(&identity.cert_der);
+    let is_elevated = service::is_process_elevated();
 
     let persisted = load_daemon_state(&config_dir);
     let initial_recv_dir = recv_dir
@@ -775,11 +1092,13 @@ pub(crate) async fn run_server_with_cancel(
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
         })
-        .unwrap_or_else(default_recv_dir);
+        .unwrap_or_else(|| default_recv_dir(running_as_service));
     let _ = std::fs::create_dir_all(&initial_recv_dir);
     let recv_dir_state = Arc::new(RwLock::new(initial_recv_dir));
 
     let sync_index = Arc::new(SyncIndex::open(&config_dir.join("sync_index.db"))?);
+    let sync_tofu_store = TofuStore::open(config_dir.join("known_servers.json"))?;
+    let sync_peer_pool = Arc::new(SyncPeerPool::new(sync_tofu_store));
     let sync_folders: Arc<RwLock<HashMap<String, Arc<RegisteredSyncFolder>>>> =
         Arc::new(RwLock::new(HashMap::new()));
     let daemon_transfers: Arc<RwLock<Vec<DaemonTransferSummary>>> =
@@ -846,7 +1165,7 @@ pub(crate) async fn run_server_with_cancel(
             &sync_folders,
             &sync_index,
             &server_name,
-            &config_dir,
+            &sync_peer_pool,
             &governor,
             &sync_enabled,
             pf.folder_id.clone(),
@@ -866,6 +1185,7 @@ pub(crate) async fn run_server_with_cancel(
     let ipc_gov = governor.clone();
     let ipc_folders = sync_folders.clone();
     let ipc_index = sync_index.clone();
+    let ipc_peer_pool = sync_peer_pool.clone();
     let ipc_cancel = shutdown_cancel.clone();
     let ipc_screen_enabled = screen_enabled.clone();
     let ipc_sync_enabled = sync_enabled.clone();
@@ -881,6 +1201,7 @@ pub(crate) async fn run_server_with_cancel(
         let gov = ipc_gov.clone();
         let folders = ipc_folders.clone();
         let index = ipc_index.clone();
+        let peer_pool = ipc_peer_pool.clone();
         let cancel = ipc_cancel.clone();
         let screen_en = ipc_screen_enabled.clone();
         let sync_en = ipc_sync_enabled.clone();
@@ -903,6 +1224,8 @@ pub(crate) async fn run_server_with_cancel(
                     active_streams: gov.active_streams(),
                     qos_limit_bps: gov.effective_limit_bps(),
                     sync_folders: folders.read().len(),
+                    elevated: is_elevated,
+                    running_as_service,
                 },
                 IpcRequest::SetCapabilities {
                     screen_sharing_enabled,
@@ -928,6 +1251,8 @@ pub(crate) async fn run_server_with_cancel(
                                 f.trigger_notify.notify_one();
                             }
                         }
+                    } else {
+                        peer_pool.close_all().await;
                     }
                     IpcResponse::Ok {
                         message: format!(
@@ -957,29 +1282,54 @@ pub(crate) async fn run_server_with_cancel(
                 }
                 IpcRequest::SetRecvDir { recv_dir } => {
                     let next = if recv_dir.trim().is_empty() {
-                        default_recv_dir()
+                        default_recv_dir(running_as_service)
                     } else {
                         PathBuf::from(recv_dir.trim())
                     };
-                    if let Err(err) = std::fs::create_dir_all(&next) {
-                        return IpcResponse::Error {
-                            message: format!("Cannot access directory {}: {err}", next.display()),
-                        };
+                    let next_mk = next.clone();
+                    match tokio::task::spawn_blocking(move || std::fs::create_dir_all(&next_mk))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            return IpcResponse::Error {
+                                message: format!("Cannot access directory {}: {err}", next.display()),
+                            };
+                        }
+                        Err(err) => {
+                            return IpcResponse::Error {
+                                message: format!("Directory check task failed: {err}"),
+                            };
+                        }
                     }
                     *recv_dir_lock.write() = next.clone();
-                    {
-                        let guard = folders.read();
-                        save_daemon_state(&cfg_dir, &next, &guard);
-                    }
+                    let persisted_folders = collect_persisted_folders(&folders.read());
+                    save_daemon_state_async(cfg_dir, next.clone(), persisted_folders).await;
                     IpcResponse::Ok {
                         message: format!("Receive folder set to {}", next.display()),
                     }
                 }
                 IpcRequest::ListSyncFolders => {
-                    let mut list: Vec<SyncFolderSummary> = folders
-                        .read()
-                        .values()
-                        .map(|f| f.to_summary(&index))
+                    let folder_list: Vec<Arc<RegisteredSyncFolder>> =
+                        folders.read().values().cloned().collect();
+                    let folder_ids: Vec<String> = folder_list
+                        .iter()
+                        .map(|f| f.engine.config.folder_id.clone())
+                        .collect();
+                    let idx_c = index.clone();
+                    let counts = tokio::task::spawn_blocking(move || {
+                        folder_ids
+                            .into_iter()
+                            .map(|id| idx_c.count_active_files(&id).unwrap_or(0))
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_else(|_| vec![0; folder_list.len()]);
+
+                    let mut list: Vec<SyncFolderSummary> = folder_list
+                        .iter()
+                        .zip(counts)
+                        .map(|(f, count)| f.to_summary(count))
                         .collect();
                     list.sort_by(|a, b| a.folder_id.cmp(&b.folder_id));
                     IpcResponse::SyncFolders(list)
@@ -995,7 +1345,7 @@ pub(crate) async fn run_server_with_cancel(
                         &folders,
                         &index,
                         &server_name,
-                        &cfg_dir,
+                        &peer_pool,
                         &gov,
                         &sync_en,
                         folder_id.clone(),
@@ -1006,8 +1356,8 @@ pub(crate) async fn run_server_with_cancel(
                     ) {
                         Ok(()) => {
                             let cur_recv = recv_dir_lock.read().clone();
-                            let guard = folders.read();
-                            save_daemon_state(&cfg_dir, &cur_recv, &guard);
+                            let persisted_folders = collect_persisted_folders(&folders.read());
+                            save_daemon_state_async(cfg_dir, cur_recv, persisted_folders).await;
                             IpcResponse::Ok {
                                 message: format!("Saved sync folder '{}'", folder_id.trim()),
                             }
@@ -1019,23 +1369,29 @@ pub(crate) async fn run_server_with_cancel(
                     if let Some(removed) = folders.write().remove(&folder_id) {
                         removed.cancel.cancel();
                     }
-                    let _ = index.delete_folder(&folder_id);
+                    let idx_del = index.clone();
+                    let fid_del = folder_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = idx_del.delete_folder(&fid_del);
+                    })
+                    .await;
                     let cur_recv = recv_dir_lock.read().clone();
-                    let guard = folders.read();
-                    save_daemon_state(&cfg_dir, &cur_recv, &guard);
+                    let persisted_folders = collect_persisted_folders(&folders.read());
+                    save_daemon_state_async(cfg_dir, cur_recv, persisted_folders).await;
                     IpcResponse::Ok {
                         message: format!("Removed sync folder '{folder_id}'"),
                     }
                 }
                 IpcRequest::SetSyncFolderPaused { folder_id, paused } => {
-                    if let Some(f) = folders.read().get(&folder_id).cloned() {
+                    let folder_opt = folders.read().get(&folder_id).cloned();
+                    if let Some(f) = folder_opt {
                         f.paused.store(paused, Ordering::Release);
                         if !paused {
                             f.trigger_notify.notify_one();
                         }
                         let cur_recv = recv_dir_lock.read().clone();
-                        let guard = folders.read();
-                        save_daemon_state(&cfg_dir, &cur_recv, &guard);
+                        let persisted_folders = collect_persisted_folders(&folders.read());
+                        save_daemon_state_async(cfg_dir, cur_recv, persisted_folders).await;
                         IpcResponse::Ok {
                             message: format!("Folder '{folder_id}' paused={paused}"),
                         }
@@ -1067,6 +1423,7 @@ pub(crate) async fn run_server_with_cancel(
                 } => {
                     let gov_tx = gov.clone();
                     let tr_lock = transfers_lock.clone();
+                    let pool_tx = peer_pool.clone();
                     match peer_addr.parse::<SocketAddr>() {
                         Ok(addr) => {
                             let path_buf = PathBuf::from(&file_path);
@@ -1076,9 +1433,12 @@ pub(crate) async fn run_server_with_cancel(
                                 .unwrap_or("file")
                                 .to_string();
                             let tid = format!("tx-{}", now_micros());
-                            let total_bytes = std::fs::metadata(&path_buf)
-                                .map(|m| m.len())
-                                .unwrap_or(0);
+                            let meta_path = path_buf.clone();
+                            let total_bytes = tokio::task::spawn_blocking(move || {
+                                std::fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0)
+                            })
+                            .await
+                            .unwrap_or(0);
                             upsert_daemon_transfer(
                                 &tr_lock,
                                 DaemonTransferSummary {
@@ -1094,6 +1454,7 @@ pub(crate) async fn run_server_with_cancel(
                             );
                             tokio::spawn(async move {
                                 let res = send_file_resumable_tracked(
+                                    pool_tx,
                                     addr,
                                     password,
                                     path_buf,
@@ -1161,6 +1522,8 @@ pub(crate) async fn run_server_with_cancel(
         screen_sharing = initial_screen_sharing,
         file_sync = initial_file_sync,
         distinct_sync_password,
+        elevated = is_elevated,
+        running_as_service,
         recv_dir = %recv_dir_state.read().display(),
         ipc = IPC_PIPE_NAME,
         "ZeroCast Server listening"
@@ -1172,9 +1535,14 @@ pub(crate) async fn run_server_with_cancel(
     let meta_udp = session_meta.clone();
     let udp_task = tokio::spawn(async move {
         let mut seen_peers: HashMap<u32, SocketAddr> = HashMap::new();
+        let mut udp_rx_buf = [0u8; 2048];
+        let mut payload = Vec::with_capacity(2048);
+        let mut tx_datagram = Vec::with_capacity(zerocast_protocol::UDP_MAX_PACKET_SIZE);
+        let mut last_input_err_log: Option<std::time::Instant> = None;
+        let mut suppressed_input_errs: u64 = 0;
         loop {
-            match udp_rx.recv_packet().await {
-                Ok((header, payload, src)) => {
+            match udp_rx.recv_packet_into(&mut udp_rx_buf, &mut payload).await {
+                Ok((header, src)) => {
                     if seen_peers.get(&header.session_token) != Some(&src) {
                         seen_peers.insert(header.session_token, src);
                         info!(
@@ -1190,7 +1558,24 @@ pub(crate) async fn run_server_with_cancel(
                                 .get(&header.session_token)
                                 .is_some_and(|m| m.role == ClientRole::Control);
                             if allowed && let Ok(evt) = decode_input_event(&payload) {
-                                let _ = injector_udp.inject(&evt);
+                                if let Err(err) = injector_udp.inject(&evt) {
+                                    let should_log = last_input_err_log.is_none_or(|t| {
+                                        t.elapsed() >= Duration::from_secs(5)
+                                    });
+                                    if should_log {
+                                        warn!(
+                                            ?err,
+                                            suppressed = suppressed_input_errs,
+                                            elevated = is_elevated,
+                                            "SendInput failed (check UIPI / Admin or Windows Service elevation)"
+                                        );
+                                        last_input_err_log = Some(std::time::Instant::now());
+                                        suppressed_input_errs = 0;
+                                    } else {
+                                        suppressed_input_errs =
+                                            suppressed_input_errs.saturating_add(1);
+                                    }
+                                }
                             }
                         }
                         UdpPacketType::Feedback => {
@@ -1201,7 +1586,13 @@ pub(crate) async fn run_server_with_cancel(
                                             echoed_sent_us: sent_us,
                                             recv_us: now_micros(),
                                         };
-                                        let _ = udp_rx.send_feedback(header.session_token, &pong).await;
+                                        let _ = udp_rx
+                                            .send_feedback_with_buf(
+                                                header.session_token,
+                                                &pong,
+                                                &mut tx_datagram,
+                                            )
+                                            .await;
                                     }
                                     FeedbackPayload::ClientHelloHolePunch
                                     | FeedbackPayload::RequestIdr { .. } => {
@@ -1445,11 +1836,19 @@ pub(crate) async fn run_server_with_cancel(
                                                     )
                                                     .await
                                                 {
-                                                    Ok(_) => {
+                                                    Ok(stats) => {
                                                         folder.last_sync_unix.store(
                                                             now_unix_secs(),
                                                             Ordering::Release,
                                                         );
+                                                        if !stats.deferred_files.is_empty() {
+                                                            warn!(
+                                                                %folder_id,
+                                                                deferred = ?stats.deferred_files,
+                                                                "responder sync deferred locked files; scheduling retry"
+                                                            );
+                                                            folder.trigger_notify.notify_one();
+                                                        }
                                                     }
                                                     Err(err) => {
                                                         warn!(?err, %folder_id, "folder sync failed");
@@ -1613,6 +2012,7 @@ pub(crate) async fn run_server_with_cancel(
     for folder in sync_folders.read().values() {
         folder.cancel.cancel();
     }
+    sync_peer_pool.shutdown().await;
     accept_task.abort();
     udp_task.abort();
     ipc_task.abort();
@@ -1656,8 +2056,6 @@ fn start_stream_task(
 
     governor.add_active_stream();
     let udp_tx = udp.clone();
-    let fanout_tx = fanout.clone();
-    let monitor_idx = cfg.monitor_index;
     let fec = cfg.fec_parity_packets.min(2);
     let stream_id = cfg.monitor_index as u8;
 
@@ -1674,12 +2072,14 @@ fn start_stream_task(
         let mut sub = sub;
         let mut sent_first_frame = false;
         let mut logged_no_remote = false;
+        let mut video_datagram = Vec::with_capacity(zerocast_protocol::UDP_MAX_PACKET_SIZE);
+        let mut audio_datagram = Vec::with_capacity(zerocast_protocol::UDP_MAX_PACKET_SIZE);
         loop {
             tokio::select! {
                 vid = sub.video_rx.recv() => {
                     match vid {
                         Ok(frame) => {
-                            match udp_tx.send_video_frame(
+                            match udp_tx.send_video_frame_with_buf(
                                 token,
                                 stream_id,
                                 frame.frame_id,
@@ -1688,6 +2088,7 @@ fn start_stream_task(
                                 frame.codec,
                                 &frame.data,
                                 fec,
+                                &mut video_datagram,
                             ).await {
                                 Ok(_) => {
                                     if !sent_first_frame {
@@ -1702,7 +2103,7 @@ fn start_stream_task(
                                     }
                                 }
                                 Err(zerocast_net::NetError::NoRemoteAddress) => {
-                                    // Client hole-punch packet hasn't arrived yet; keep IDR armed for when it does.
+                                    // Client hole-punch packet hasn't arrived yet; udp_task requests an IDR when it does.
                                     if !logged_no_remote {
                                         logged_no_remote = true;
                                         info!(
@@ -1710,7 +2111,6 @@ fn start_stream_task(
                                             "waiting for client UDP hole-punch packet before sending video frames"
                                         );
                                     }
-                                    fanout_tx.request_idr(monitor_idx);
                                 }
                                 Err(err) => {
                                     warn!(?err, token, frame_id = frame.frame_id, "UDP send_video_frame failed");
@@ -1735,13 +2135,23 @@ fn start_stream_task(
                                 sample_rate: pkt.sample_rate,
                                 channels: pkt.channels,
                             };
-                            let mut payload = Vec::with_capacity(AudioOpusHeader::SIZE + pkt.data.len());
-                            payload.extend_from_slice(&hdr.encode());
-                            payload.extend_from_slice(&pkt.data);
-                            let _ = udp_tx.send_packet(token, UdpPacketType::AudioOpus, 0, stream_id, &payload).await;
+                            let hdr_bytes = hdr.encode();
+                            let _ = udp_tx
+                                .send_packet_parts_with_buf(
+                                    token,
+                                    UdpPacketType::AudioOpus,
+                                    0,
+                                    stream_id,
+                                    &hdr_bytes,
+                                    &pkt.data,
+                                    &mut audio_datagram,
+                                )
+                                .await;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => {}
+                        Err(broadcast::error::RecvError::Closed) => {
+                            sub.audio_rx = None;
+                        }
                     }
                 }
             }
@@ -1849,7 +2259,9 @@ async fn run_ping(addr: SocketAddr, password: String, count: u32) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_file_resumable_tracked(
+    peer_pool: Arc<SyncPeerPool>,
     addr: SocketAddr,
     password: String,
     file: PathBuf,
@@ -1858,18 +2270,10 @@ async fn send_file_resumable_tracked(
     governor: Arc<BandwidthGovernor>,
     transfers: Arc<RwLock<Vec<DaemonTransferSummary>>>,
 ) -> Result<()> {
-    let config_dir = ServerIdentity::default_config_dir()?;
-    let store = TofuStore::open(config_dir.join("known_servers.json"))?;
-    let client = QuicClient::connect_and_authenticate(
-        addr,
-        &addr.to_string(),
-        &password,
-        ClientRole::FileSync,
-        &default_server_name(),
-        store,
-        true,
-    )
-    .await?;
+    let client = peer_pool
+        .connect_adhoc(addr, &password, &default_server_name())
+        .await
+        .map_err(|e| anyhow::anyhow!(e))?;
 
     let prog = send_file_resumable(&client.connection, &file, &transfer_id, &governor, |p| {
         upsert_daemon_transfer(

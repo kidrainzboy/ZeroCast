@@ -95,6 +95,8 @@ pub struct D3D11ViewportRenderer {
     depth_stencil: ID3D11DepthStencilState,
     blend_opaque: ID3D11BlendState,
     cb_rect: windows::Win32::Graphics::Direct3D11::ID3D11Buffer,
+    waitable_token_acquired: bool,
+    last_cb_rect: Option<[f32; 4]>,
     cached_nv12_ptr: usize,
     cached_y_srv: Option<ID3D11ShaderResourceView>,
     cached_uv_srv: Option<ID3D11ShaderResourceView>,
@@ -266,6 +268,8 @@ impl D3D11ViewportRenderer {
                 depth_stencil,
                 blend_opaque,
                 cb_rect,
+                waitable_token_acquired: false,
+                last_cb_rect: None,
                 cached_nv12_ptr: 0,
                 cached_y_srv: None,
                 cached_uv_srv: None,
@@ -370,6 +374,20 @@ impl D3D11ViewportRenderer {
         }
     }
 
+    /// Polls or waits for the SwapChain frame latency waitable object once per Present.
+    pub fn try_acquire_present_slot(&mut self, timeout_ms: u32) -> bool {
+        if self.waitable_token_acquired || self.waitable_object.is_invalid() {
+            return true;
+        }
+        let ready = unsafe {
+            WaitForSingleObjectEx(self.waitable_object, timeout_ms, false) == WAIT_OBJECT_0
+        };
+        if ready {
+            self.waitable_token_acquired = true;
+        }
+        ready
+    }
+
     /// Presents one frame: optional zero-copy NV12 video + `egui` HUD overlay on the same SwapChain.
     pub fn render_frame<F>(
         &mut self,
@@ -382,8 +400,8 @@ impl D3D11ViewportRenderer {
         F: FnOnce(&windows::Win32::Graphics::Direct3D11::ID3D11Device, &ID3D11DeviceContext, (u32, u32)) -> Result<()>,
     {
         unsafe {
-            if vsync && !self.waitable_object.is_invalid() {
-                let _ = WaitForSingleObjectEx(self.waitable_object, 4, false) == WAIT_OBJECT_0;
+            if vsync {
+                let _ = self.try_acquire_present_slot(4);
             }
 
             let Some(rtv) = self.rtv.clone() else {
@@ -431,22 +449,25 @@ impl D3D11ViewportRenderer {
                 let ox = (cx / win_w) * 2.0 - 1.0;
                 let oy = 1.0 - (cy / win_h) * 2.0;
 
-                let mut mapped = std::mem::zeroed();
-                if self
-                    .ctx
-                    .context
-                    .Map(
-                        &self.cb_rect,
-                        0,
-                        windows::Win32::Graphics::Direct3D11::D3D11_MAP_WRITE_DISCARD,
-                        0,
-                        Some(&mut mapped),
-                    )
-                    .is_ok()
-                {
-                    let vals = [sx, sy, ox, oy];
-                    std::ptr::copy_nonoverlapping(vals.as_ptr(), mapped.pData.cast::<f32>(), 4);
-                    self.ctx.context.Unmap(&self.cb_rect, 0);
+                let vals = [sx, sy, ox, oy];
+                if self.last_cb_rect != Some(vals) {
+                    let mut mapped = std::mem::zeroed();
+                    if self
+                        .ctx
+                        .context
+                        .Map(
+                            &self.cb_rect,
+                            0,
+                            windows::Win32::Graphics::Direct3D11::D3D11_MAP_WRITE_DISCARD,
+                            0,
+                            Some(&mut mapped),
+                        )
+                        .is_ok()
+                    {
+                        std::ptr::copy_nonoverlapping(vals.as_ptr(), mapped.pData.cast::<f32>(), 4);
+                        self.ctx.context.Unmap(&self.cb_rect, 0);
+                        self.last_cb_rect = Some(vals);
+                    }
                 }
 
                 self.ctx.context.IASetInputLayout(None);
@@ -487,6 +508,7 @@ impl D3D11ViewportRenderer {
                 (0u32, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
             };
             let present_hr = self.swap_chain.Present(interval, flags);
+            self.waitable_token_acquired = false;
             if present_hr == DXGI_ERROR_DEVICE_REMOVED || present_hr == DXGI_ERROR_DEVICE_RESET {
                 anyhow::bail!("DXGI device lost during Present: {present_hr:?}");
             }

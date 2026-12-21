@@ -137,17 +137,38 @@ impl UdpCipher {
             return Err(ProtocolError::FrameTooLarge(total));
         }
 
-        let hdr_bytes = header.encode();
-        let nonce_bytes = header.aead_nonce();
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
         out.clear();
         out.reserve(total);
-        out.extend_from_slice(&hdr_bytes);
+        out.resize(UDP_HEADER_SIZE, 0);
         out.extend_from_slice(plaintext);
+        self.seal_in_place(header, out)
+    }
 
+    /// Encrypts a datagram buffer in-place where plaintext already starts at `datagram[UDP_HEADER_SIZE..]`.
+    pub fn seal_in_place(
+        &self,
+        header: &UdpHeader,
+        datagram: &mut Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        if datagram.len() < UDP_HEADER_SIZE {
+            return Err(ProtocolError::PacketTooShort {
+                len: datagram.len(),
+                min: UDP_HEADER_SIZE,
+            });
+        }
+        let total = datagram.len() + AEAD_TAG_SIZE;
+        if total > UDP_MAX_PACKET_SIZE {
+            return Err(ProtocolError::FrameTooLarge(total));
+        }
+
+        let hdr_bytes = header.encode();
+        datagram[..UDP_HEADER_SIZE].copy_from_slice(&hdr_bytes);
+        datagram.reserve(AEAD_TAG_SIZE);
+
+        let nonce_bytes = header.aead_nonce();
+        let nonce = Nonce::from_slice(&nonce_bytes);
         let mut payload_buf = SliceTailBuffer {
-            buf: out,
+            buf: datagram,
             offset: UDP_HEADER_SIZE,
         };
         self.cipher
@@ -430,6 +451,13 @@ mod tests {
         let mut tampered = datagram.clone();
         tampered[5] ^= 0x01;
         assert!(cipher.open_packet(&tampered, &mut decrypted).is_err());
+
+        // seal_in_place produces an identical authenticated datagram.
+        let mut in_place = Vec::with_capacity(UDP_MAX_PACKET_SIZE);
+        in_place.resize(UDP_HEADER_SIZE, 0);
+        in_place.extend_from_slice(payload);
+        cipher.seal_in_place(&header, &mut in_place).unwrap();
+        assert_eq!(in_place, datagram);
     }
 
     #[test]

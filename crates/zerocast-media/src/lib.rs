@@ -6,6 +6,7 @@ pub mod capture;
 pub mod d3d11;
 pub mod error;
 pub mod fanout;
+mod mf_async;
 pub mod mf_decoder;
 pub mod mf_encoder;
 

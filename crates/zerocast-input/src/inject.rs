@@ -1,16 +1,125 @@
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    time::{Duration, Instant},
+};
+
 use zerocast_protocol::InputEventPayload;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+use windows::Win32::{
+    System::{
+        StationsAndDesktops::{
+            CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
+            GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+        },
+        Threading::GetCurrentThreadId,
+    },
+    UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    },
 };
 
 use crate::InputError;
 
 const XBUTTON1_DATA: u32 = 0x0001;
 const XBUTTON2_DATA: u32 = 0x0002;
+const DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(200);
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+
+struct ThreadDesktopState {
+    /// Handle we explicitly opened and assigned via `SetThreadDesktop` (never the initial system desktop).
+    owned_hdesk: Option<isize>,
+    last_check: Option<Instant>,
+}
+
+impl Drop for ThreadDesktopState {
+    fn drop(&mut self) {
+        if let Some(raw) = self.owned_hdesk.take() {
+            unsafe {
+                let _ = CloseDesktop(HDESK(raw as *mut c_void));
+            }
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_DESKTOP: RefCell<ThreadDesktopState> = const {
+        RefCell::new(ThreadDesktopState {
+            owned_hdesk: None,
+            last_check: None,
+        })
+    };
+}
+
+unsafe fn query_desktop_name(desk: HDESK) -> Option<String> {
+    let mut buf = [0u16; 128];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            windows::Win32::Foundation::HANDLE(desk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buf) as u32,
+            Some(&mut needed),
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Ensures the calling thread is attached to the active interactive input desktop (`Default` or `Winlogon`).
+fn sync_thread_to_input_desktop(force: bool) -> bool {
+    THREAD_DESKTOP.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if !force
+            && let Some(last) = st.last_check
+            && last.elapsed() < DESKTOP_SYNC_INTERVAL
+        {
+            return false;
+        }
+        st.last_check = Some(Instant::now());
+
+        unsafe {
+            let Ok(input_desk) = OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(MAXIMUM_ALLOWED),
+            ) else {
+                return false;
+            };
+            let current_desk = GetThreadDesktop(GetCurrentThreadId()).unwrap_or_default();
+            let input_name = query_desktop_name(input_desk);
+            let current_name = if current_desk.0.is_null() {
+                None
+            } else {
+                query_desktop_name(current_desk)
+            };
+
+            if let (Some(in_n), Some(cur_n)) = (&input_name, &current_name)
+                && in_n.eq_ignore_ascii_case(cur_n)
+            {
+                let _ = CloseDesktop(input_desk);
+                return false;
+            }
+
+            if SetThreadDesktop(input_desk).is_ok() {
+                if let Some(prev) = st.owned_hdesk.replace(input_desk.0 as isize) {
+                    let _ = CloseDesktop(HDESK(prev as *mut c_void));
+                }
+                true
+            } else {
+                let _ = CloseDesktop(input_desk);
+                false
+            }
+        }
+    })
+}
 
 /// Platform-agnostic remote input injection trait.
 pub trait InputInjector: Send + Sync {
@@ -138,10 +247,20 @@ impl InputInjector for Win32InputInjector {
             }
         };
 
+        sync_thread_to_input_desktop(false);
+
         unsafe {
-            let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            let mut sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            if sent != 1 && sync_thread_to_input_desktop(true) {
+                sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+            }
             if sent != 1 {
-                return Err(InputError::PartialInject { sent, expected: 1 });
+                let last_err = windows::core::Error::from_win32();
+                return Err(InputError::InjectRejected {
+                    sent,
+                    expected: 1,
+                    reason: last_err.to_string(),
+                });
             }
         }
         Ok(())

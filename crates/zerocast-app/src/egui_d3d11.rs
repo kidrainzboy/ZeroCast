@@ -86,6 +86,14 @@ struct GpuTexture {
     height: u32,
 }
 
+struct DrawBatch {
+    index_start: u32,
+    index_count: u32,
+    base_vertex: i32,
+    scissor: RECT,
+    texture_id: egui::TextureId,
+}
+
 /// Native Direct3D 11 `egui` painter sharing the main SwapChain without `wgpu`.
 pub struct EguiD3D11Painter {
     vs: ID3D11VertexShader,
@@ -100,6 +108,8 @@ pub struct EguiD3D11Painter {
     ib: Option<(ID3D11Buffer, usize)>,
     textures: HashMap<egui::TextureId, GpuTexture>,
     scratch_vertices: Vec<EguiVertex>,
+    scratch_indices: Vec<u32>,
+    scratch_draws: Vec<DrawBatch>,
 }
 
 impl EguiD3D11Painter {
@@ -230,6 +240,8 @@ impl EguiD3D11Painter {
                 ib: None,
                 textures: HashMap::new(),
                 scratch_vertices: Vec::new(),
+                scratch_indices: Vec::new(),
+                scratch_draws: Vec::new(),
             })
         }
     }
@@ -262,8 +274,8 @@ impl EguiD3D11Painter {
         delta: &egui::epaint::ImageDelta,
     ) -> Result<()> {
         let [w, h] = delta.image.resolution();
-        let rgba_bytes: Vec<u8> = match &delta.image {
-            egui::ImageData::Color(c) => c.pixels().iter().flat_map(|p| p.to_array()).collect(),
+        let rgba_bytes: &[u8] = match &delta.image {
+            egui::ImageData::Color(c) => c.as_raw(),
         };
 
         unsafe {
@@ -352,6 +364,57 @@ impl EguiD3D11Painter {
         if primitives.is_empty() {
             return Ok(());
         }
+
+        self.scratch_vertices.clear();
+        self.scratch_indices.clear();
+        self.scratch_draws.clear();
+
+        for clipped in primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive else {
+                continue;
+            };
+            if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                continue;
+            }
+
+            let clip = clipped.clip_rect;
+            let scissor = RECT {
+                left: (clip.min.x * pixels_per_point).floor().max(0.0) as i32,
+                top: (clip.min.y * pixels_per_point).floor().max(0.0) as i32,
+                right: (clip.max.x * pixels_per_point)
+                    .ceil()
+                    .min(screen_px.0 as f32) as i32,
+                bottom: (clip.max.y * pixels_per_point)
+                    .ceil()
+                    .min(screen_px.1 as f32) as i32,
+            };
+            if scissor.right <= scissor.left || scissor.bottom <= scissor.top {
+                continue;
+            }
+
+            let base_vertex = self.scratch_vertices.len() as i32;
+            let index_start = self.scratch_indices.len() as u32;
+            let index_count = mesh.indices.len() as u32;
+
+            self.scratch_vertices.extend(mesh.vertices.iter().map(|v| EguiVertex {
+                pos: [v.pos.x, v.pos.y],
+                uv: [v.uv.x, v.uv.y],
+                color: v.color.to_array(),
+            }));
+            self.scratch_indices.extend_from_slice(&mesh.indices);
+            self.scratch_draws.push(DrawBatch {
+                index_start,
+                index_count,
+                base_vertex,
+                scissor,
+                texture_id: mesh.texture_id,
+            });
+        }
+
+        if self.scratch_draws.is_empty() {
+            return Ok(());
+        }
+
         unsafe {
             let screen_pts = [
                 screen_px.0 as f32 / pixels_per_point,
@@ -374,72 +437,53 @@ impl EguiD3D11Painter {
             context.OMSetDepthStencilState(&self.depth_stencil, 0);
             context.OMSetBlendState(&self.blend_state, None, 0xFFFF_FFFF);
 
-            for clipped in primitives {
-                let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive else {
-                    continue;
-                };
-                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-                    continue;
+            let vb_bytes = self.scratch_vertices.len() * std::mem::size_of::<EguiVertex>();
+            let ib_bytes = self.scratch_indices.len() * std::mem::size_of::<u32>();
+            let vb = self.ensure_dynamic_vb(device, vb_bytes)?;
+            let ib = self.ensure_dynamic_ib(device, ib_bytes)?;
+
+            let mut m_vb = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_vb))?;
+            std::ptr::copy_nonoverlapping(
+                self.scratch_vertices.as_ptr().cast::<u8>(),
+                m_vb.pData.cast::<u8>(),
+                vb_bytes,
+            );
+            context.Unmap(&vb, 0);
+
+            let mut m_ib = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_ib))?;
+            std::ptr::copy_nonoverlapping(
+                self.scratch_indices.as_ptr().cast::<u8>(),
+                m_ib.pData.cast::<u8>(),
+                ib_bytes,
+            );
+            context.Unmap(&ib, 0);
+
+            let stride = std::mem::size_of::<EguiVertex>() as u32;
+            let offset = 0u32;
+            context.IASetVertexBuffers(0, 1, Some(&Some(vb)), Some(&stride), Some(&offset));
+            context.IASetIndexBuffer(&ib, DXGI_FORMAT_R32_UINT, 0);
+
+            let mut last_texture: Option<egui::TextureId> = None;
+            let mut last_scissor: Option<RECT> = None;
+
+            for batch in &self.scratch_draws {
+                if last_scissor != Some(batch.scissor) {
+                    context.RSSetScissorRects(Some(&[batch.scissor]));
+                    last_scissor = Some(batch.scissor);
                 }
 
-                self.scratch_vertices.clear();
-                self.scratch_vertices.extend(mesh.vertices.iter().map(|v| EguiVertex {
-                    pos: [v.pos.x, v.pos.y],
-                    uv: [v.uv.x, v.uv.y],
-                    color: v.color.to_array(),
-                }));
-
-                let vb_bytes = self.scratch_vertices.len() * std::mem::size_of::<EguiVertex>();
-                let ib_bytes = mesh.indices.len() * std::mem::size_of::<u32>();
-                let vb = self.ensure_dynamic_vb(device, vb_bytes)?;
-                let ib = self.ensure_dynamic_ib(device, ib_bytes)?;
-
-                let mut m_vb = D3D11_MAPPED_SUBRESOURCE::default();
-                context.Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_vb))?;
-                std::ptr::copy_nonoverlapping(
-                    self.scratch_vertices.as_ptr().cast::<u8>(),
-                    m_vb.pData.cast::<u8>(),
-                    vb_bytes,
-                );
-                context.Unmap(&vb, 0);
-
-                let mut m_ib = D3D11_MAPPED_SUBRESOURCE::default();
-                context.Map(&ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_ib))?;
-                std::ptr::copy_nonoverlapping(
-                    mesh.indices.as_ptr().cast::<u8>(),
-                    m_ib.pData.cast::<u8>(),
-                    ib_bytes,
-                );
-                context.Unmap(&ib, 0);
-
-                let stride = std::mem::size_of::<EguiVertex>() as u32;
-                let offset = 0u32;
-                context.IASetVertexBuffers(0, 1, Some(&Some(vb)), Some(&stride), Some(&offset));
-                context.IASetIndexBuffer(&ib, DXGI_FORMAT_R32_UINT, 0);
-
-                let clip = clipped.clip_rect;
-                let scissor = RECT {
-                    left: (clip.min.x * pixels_per_point).floor().max(0.0) as i32,
-                    top: (clip.min.y * pixels_per_point).floor().max(0.0) as i32,
-                    right: (clip.max.x * pixels_per_point)
-                        .ceil()
-                        .min(screen_px.0 as f32) as i32,
-                    bottom: (clip.max.y * pixels_per_point)
-                        .ceil()
-                        .min(screen_px.1 as f32) as i32,
-                };
-                if scissor.right <= scissor.left || scissor.bottom <= scissor.top {
-                    continue;
+                if last_texture != Some(batch.texture_id) {
+                    if let Some(tex) = self.textures.get(&batch.texture_id) {
+                        context.PSSetShaderResources(0, Some(&[Some(tex.srv.clone())]));
+                    } else {
+                        context.PSSetShaderResources(0, Some(&[None]));
+                    }
+                    last_texture = Some(batch.texture_id);
                 }
-                context.RSSetScissorRects(Some(&[scissor]));
 
-                if let Some(tex) = self.textures.get(&mesh.texture_id) {
-                    context
-                        .PSSetShaderResources(0, Some(&[Some(tex.srv.clone())]));
-                } else {
-                    context.PSSetShaderResources(0, Some(&[None]));
-                }
-                context.DrawIndexed(mesh.indices.len() as u32, 0, 0);
+                context.DrawIndexed(batch.index_count, batch.index_start, batch.base_vertex);
             }
 
             context.PSSetShaderResources(0, Some(&[None]));

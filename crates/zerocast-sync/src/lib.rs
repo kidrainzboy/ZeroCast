@@ -11,12 +11,15 @@ pub mod wire;
 
 pub use chunker::{
     ChunkInfo, DEFAULT_CHUNK_SIZE, FileManifest, atomic_replace_file, conflict_copy_path,
-    diff_missing_chunks, hash_file_chunks,
+    diff_missing_chunks, hash_file_chunks, is_file_locked_for_replace,
+    is_sharing_or_lock_io_error, open_shared_read,
 };
 pub use error::SyncError;
-pub use folder_sync::{FolderSyncEngine, InFlightWrites, SyncFolderConfig, SyncStats};
+pub use folder_sync::{
+    FolderSyncEngine, InFlightGuard, InFlightWrites, SyncFolderConfig, SyncStats,
+};
 pub use ignore_rules::FolderIgnoreMatcher;
-pub use index::SyncIndex;
+pub use index::{IndexBatchOp, IndexedFile, SyncIndex};
 pub use transfer::{
     TransferProgress, receive_file_resumable, receive_file_resumable_with_progress,
     send_file_resumable,

@@ -3,8 +3,9 @@ use std::ffi::{CStr, c_char, c_int, c_longlong};
 use parking_lot::Mutex;
 use zerocast_obs::{
     ffi::{
-        OBS_ICON_TYPE_DESKTOP_CAPTURE, OBS_LOG_INFO, ObsApi, ObsData, ObsProperties, ObsProperty,
-        ObsSource, ObsSourceAudio, ObsSourceFrame, ObsSourceInfo, install_mock_obs_api,
+        OBS_ICON_TYPE_DESKTOP_CAPTURE, OBS_LOG_INFO, OBS_SOURCE_ASYNC_VIDEO, OBS_SOURCE_AUDIO,
+        ObsApi, ObsData, ObsProperties, ObsProperty, ObsSource, ObsSourceAudio, ObsSourceFrame,
+        ObsSourceInfo, install_mock_obs_api,
     },
     obs_module_load, obs_module_unload,
 };
@@ -156,6 +157,11 @@ fn obs_module_load_and_callbacks_do_not_require_tokio_runtime() {
         .0;
     assert_eq!(info.icon_type, OBS_ICON_TYPE_DESKTOP_CAPTURE);
     assert_eq!(
+        info.output_flags,
+        OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO
+    );
+    assert!(info.video_render.is_none());
+    assert_eq!(
         unsafe { CStr::from_ptr(info.id) }.to_str().unwrap(),
         "zerocast_source"
     );
@@ -172,7 +178,7 @@ fn obs_module_load_and_callbacks_do_not_require_tokio_runtime() {
     unsafe { (info.update.unwrap())(ptr, fake_settings) };
     let w = unsafe { (info.get_width.unwrap())(ptr) };
     let h = unsafe { (info.get_height.unwrap())(ptr) };
-    assert!(w > 0 && h > 0);
+    assert_eq!((w, h), (0, 0));
     unsafe { (info.destroy.unwrap())(ptr) };
 
     unsafe { obs_module_unload() };

@@ -112,6 +112,8 @@ pub enum IpcResponse {
         active_streams: u32,
         qos_limit_bps: Option<u64>,
         sync_folders: usize,
+        elevated: bool,
+        running_as_service: bool,
     },
     SyncFolders(Vec<SyncFolderSummary>),
     Transfers(Vec<DaemonTransferSummary>),

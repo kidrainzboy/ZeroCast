@@ -17,9 +17,9 @@ use zerocast_net::{
 };
 use zerocast_obs::{
     ffi::{
-        AUDIO_FORMAT_FLOAT_PLANAR, ObsApi, ObsData, ObsProperties, ObsProperty, ObsSource,
-        ObsSourceAudio, ObsSourceFrame, ObsSourceInfo, SPEAKERS_STEREO, VIDEO_FORMAT_NV12,
-        install_mock_obs_api,
+        AUDIO_FORMAT_FLOAT_PLANAR, OBS_SOURCE_ASYNC_VIDEO, OBS_SOURCE_AUDIO, ObsApi, ObsData,
+        ObsProperties, ObsProperty, ObsSource, ObsSourceAudio, ObsSourceFrame, ObsSourceInfo,
+        SPEAKERS_STEREO, VIDEO_FORMAT_NV12, install_mock_obs_api,
     },
     obs_module_load, obs_module_unload,
 };
@@ -233,6 +233,10 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
         unsafe { CStr::from_ptr(name_ptr) }.to_str().unwrap(),
         "ZeroCast Screen"
     );
+    assert_eq!(
+        info.output_flags,
+        OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO
+    );
 
     let server_udp = Arc::new(UdpTransport::bind("127.0.0.1:0".parse().unwrap()).await.unwrap());
     let id = ServerIdentity::generate("obs-test-server").unwrap();
@@ -363,6 +367,8 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
         "expected >= 3 audio frames, got {}",
         AUDIO_COUNT.load(Ordering::SeqCst)
     );
+    assert_eq!(unsafe { (info.get_width.unwrap())(ptr) }, 1280);
+    assert_eq!(unsafe { (info.get_height.unwrap())(ptr) }, 720);
 
     let t_destroy = Instant::now();
     unsafe { (info.destroy.unwrap())(ptr) };

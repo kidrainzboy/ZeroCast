@@ -18,7 +18,7 @@ pub use control::{
 pub use error::ProtocolError;
 pub use fec::{
     PacketizedChunk, ReassembledFrame, ReassemblyOutput, VIDEO_CHUNK_HEADER_SIZE,
-    VIDEO_MAX_FRAG_PAYLOAD, VideoReassembler, packetize_video_frame,
+    VIDEO_MAX_FRAG_PAYLOAD, VideoFramePacketizer, VideoReassembler, packetize_video_frame,
 };
 pub use ipc::{
     AGENT_PIPE_NAME, DaemonTransferSummary, IPC_PIPE_NAME, IpcRequest, IpcResponse,

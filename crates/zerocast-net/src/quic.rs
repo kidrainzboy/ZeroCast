@@ -19,7 +19,7 @@ use crate::{
     NetError,
     tls::{
         CertRejectReason, ServerIdentity, TofuCertVerifier, TofuStore, build_client_config,
-        build_server_config,
+        build_server_config, ensure_crypto_provider,
     },
 };
 
@@ -389,6 +389,38 @@ impl QuicClient {
         tofu_store: TofuStore,
         auto_trust_on_first_use: bool,
     ) -> Result<ClientConnection, NetError> {
+        ensure_crypto_provider();
+        let bind_addr: SocketAddr = if addr.is_ipv6() {
+            "[::]:0".parse().expect("valid v6 unspecified")
+        } else {
+            "0.0.0.0:0".parse().expect("valid v4 unspecified")
+        };
+
+        let endpoint = quinn::Endpoint::client(bind_addr)?;
+        Self::connect_and_authenticate_on_endpoint(
+            &endpoint,
+            addr,
+            server_key,
+            password,
+            role,
+            client_name,
+            tofu_store,
+            auto_trust_on_first_use,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_and_authenticate_on_endpoint(
+        endpoint: &quinn::Endpoint,
+        addr: SocketAddr,
+        server_key: &str,
+        password: &str,
+        role: ClientRole,
+        client_name: &str,
+        tofu_store: TofuStore,
+        auto_trust_on_first_use: bool,
+    ) -> Result<ClientConnection, NetError> {
         let verifier = Arc::new(TofuCertVerifier::new(
             server_key,
             tofu_store,
@@ -396,17 +428,8 @@ impl QuicClient {
         ));
         let client_config = build_client_config(verifier.clone())?;
 
-        let bind_addr: SocketAddr = if addr.is_ipv6() {
-            "[::]:0".parse().expect("valid v6 unspecified")
-        } else {
-            "0.0.0.0:0".parse().expect("valid v4 unspecified")
-        };
-
-        let mut endpoint = quinn::Endpoint::client(bind_addr)?;
-        endpoint.set_default_client_config(client_config);
-
         let connecting = endpoint
-            .connect(addr, "zerocast.local")
+            .connect_with(client_config, addr, "zerocast.local")
             .map_err(|e| NetError::QuicConnect(e.to_string()))?;
 
         let connection = match connecting.await {
@@ -490,7 +513,7 @@ impl QuicClient {
                 let udp_keys = UdpSessionKeys::from_exporter_material(&exporter);
 
                 Ok(ClientConnection {
-                    endpoint,
+                    endpoint: endpoint.clone(),
                     connection,
                     control_send: send,
                     control_recv: recv,

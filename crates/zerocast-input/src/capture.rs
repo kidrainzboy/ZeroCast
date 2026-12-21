@@ -58,18 +58,13 @@ pub fn register_raw_input(hwnd: isize, enable: bool) -> Result<(), InputError> {
 pub fn parse_wm_input(lparam: isize) -> Result<Vec<InputEventPayload>, InputError> {
     unsafe {
         let hraw = HRAWINPUT(lparam as *mut _);
-        let mut size = 0u32;
         let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-        GetRawInputData(hraw, RID_INPUT, None, &mut size, header_size);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-
-        let mut buf = vec![0u8; size as usize];
+        let mut raw_buf = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
         let read = GetRawInputData(
             hraw,
             RID_INPUT,
-            Some(buf.as_mut_ptr().cast()),
+            Some(raw_buf.as_mut_ptr().cast()),
             &mut size,
             header_size,
         );
@@ -77,7 +72,7 @@ pub fn parse_wm_input(lparam: isize) -> Result<Vec<InputEventPayload>, InputErro
             return Ok(Vec::new());
         }
 
-        let raw = &*(buf.as_ptr().cast::<RAWINPUT>());
+        let raw = raw_buf.assume_init();
         let mut events = Vec::new();
 
         if raw.header.dwType == RIM_TYPEMOUSE.0 {

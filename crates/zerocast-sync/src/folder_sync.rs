@@ -4,7 +4,7 @@ use std::{
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use zerocast_net::BandwidthGovernor;
@@ -13,12 +13,19 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::{
-    FileManifest, FolderIgnoreMatcher, SYNC_STREAM_MAGIC, SyncError, SyncIndex, SyncMessage,
-    SyncMode, atomic_replace_file,
-    chunker::read_chunk_slice,
-    conflict_copy_path, diff_missing_chunks, hash_file_chunks,
-    wire::{recv_sync_frame, send_sync_frame},
+    DEFAULT_CHUNK_SIZE, FileManifest, FolderIgnoreMatcher, IndexBatchOp, IndexedFile,
+    SYNC_STREAM_MAGIC, SyncError, SyncIndex, SyncMessage, SyncMode, atomic_replace_file,
+    chunker::{
+        hash_file_chunks_with_buf, is_file_locked_for_replace, is_sharing_or_lock_io_error,
+        metadata_mtime_ms, open_shared_read, read_chunk_into, verify_manifest_chunks_contiguous,
+    },
+    conflict_copy_path, diff_missing_chunks,
+    wire::{recv_sync_frame_with_buf, send_sync_frame_with_buf},
 };
+
+const DEFAULT_IN_FLIGHT_COOLDOWN: Duration = Duration::from_millis(1800);
+const WATCHER_IDLE_DEBOUNCE: Duration = Duration::from_millis(1500);
+const WATCHER_MAX_WAIT: Duration = Duration::from_millis(6000);
 
 #[derive(Debug, Clone)]
 pub struct SyncFolderConfig {
@@ -28,28 +35,206 @@ pub struct SyncFolderConfig {
     pub peer_name: String,
 }
 
-/// Tracks canonical paths actively being materialized so `notify` ignores self-writes.
-#[derive(Debug, Default, Clone)]
+/// Tracks normalized relative paths actively being materialized (plus a cooldown TTL after completion)
+/// so `notify` ignores self-writes and echo events without per-event `canonicalize`.
+#[derive(Debug, Clone)]
 pub struct InFlightWrites {
-    active: Arc<Mutex<HashSet<PathBuf>>>,
+    root_prefixes: Arc<Vec<String>>,
+    active: Arc<Mutex<HashMap<String, usize>>>,
+    cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
+    cooldown: Duration,
+}
+
+impl Default for InFlightWrites {
+    fn default() -> Self {
+        Self {
+            root_prefixes: Arc::new(Vec::new()),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            cooldown: DEFAULT_IN_FLIGHT_COOLDOWN,
+        }
+    }
+}
+
+/// RAII guard that unmarks tracked paths on drop so `InFlightWrites` never leaks on error or early return.
+pub struct InFlightGuard {
+    tracker: InFlightWrites,
+    keys: Vec<String>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        for key in &self.keys {
+            self.tracker.unmark_key(key);
+        }
+    }
 }
 
 impl InFlightWrites {
+    pub fn with_root(root_dir: &Path) -> Self {
+        Self::with_root_and_cooldown(root_dir, DEFAULT_IN_FLIGHT_COOLDOWN)
+    }
+
+    pub fn with_root_and_cooldown(root_dir: &Path, cooldown: Duration) -> Self {
+        let mut prefixes = Vec::new();
+        let raw = lexical_normalize_path(root_dir);
+        if !raw.is_empty() {
+            prefixes.push(raw);
+        }
+        if let Ok(canon) = std::fs::canonicalize(root_dir) {
+            let canon_norm = lexical_normalize_path(&canon);
+            if !canon_norm.is_empty() && !prefixes.iter().any(|p| p == &canon_norm) {
+                prefixes.push(canon_norm);
+            }
+        }
+        prefixes.sort_by(|a, b| b.len().cmp(&a.len()));
+        Self {
+            root_prefixes: Arc::new(prefixes),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            cooldown,
+        }
+    }
+
+    pub(crate) fn normalize_key(&self, path: &Path) -> String {
+        let norm = lexical_normalize_path(path);
+        for prefix in self.root_prefixes.iter() {
+            if norm == *prefix {
+                return String::new();
+            }
+            if norm.len() > prefix.len()
+                && norm.starts_with(prefix.as_str())
+                && norm.as_bytes()[prefix.len()] == b'/'
+            {
+                return norm[prefix.len() + 1..].to_string();
+            }
+        }
+        norm
+    }
+
     pub fn mark(&self, path: &Path) {
-        self.active.lock().insert(normalize_path(path));
+        let key = self.normalize_key(path);
+        self.mark_key(&key);
+    }
+
+    fn mark_key(&self, key: &str) {
+        *self.active.lock().entry(key.to_string()).or_insert(0) += 1;
+        if !self.cooldown.is_zero() {
+            self.cooldowns.lock().remove(key);
+        }
     }
 
     pub fn unmark(&self, path: &Path) {
-        self.active.lock().remove(&normalize_path(path));
+        let key = self.normalize_key(path);
+        self.unmark_key(&key);
+    }
+
+    fn unmark_key(&self, key: &str) {
+        let mut active = self.active.lock();
+        let became_idle = if let Some(count) = active.get_mut(key) {
+            if *count <= 1 {
+                active.remove(key);
+                true
+            } else {
+                *count -= 1;
+                false
+            }
+        } else {
+            false
+        };
+        drop(active);
+
+        if became_idle && !self.cooldown.is_zero() {
+            self.cooldowns
+                .lock()
+                .insert(key.to_string(), Instant::now() + self.cooldown);
+        }
+    }
+
+    pub fn guard(&self, paths: &[&Path]) -> InFlightGuard {
+        let keys: Vec<String> = paths.iter().map(|p| self.normalize_key(p)).collect();
+        for key in &keys {
+            self.mark_key(key);
+        }
+        InFlightGuard {
+            tracker: self.clone(),
+            keys,
+        }
     }
 
     pub fn contains(&self, path: &Path) -> bool {
-        self.active.lock().contains(&normalize_path(path))
+        let key = self.normalize_key(path);
+        if self.active.lock().contains_key(&key) {
+            return true;
+        }
+        if !self.cooldown.is_zero() {
+            let now = Instant::now();
+            let mut cooldowns = self.cooldowns.lock();
+            cooldowns.retain(|_, &mut deadline| deadline > now);
+            return cooldowns.contains_key(&key);
+        }
+        false
     }
 }
 
-fn normalize_path(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+struct TmpFileCleanup<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+impl Drop for TmpFileCleanup<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
+fn lexical_normalize_path(p: &Path) -> String {
+    let raw = p.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+
+    let unified = stripped.replace('\\', "/");
+    let is_unc = unified.starts_with("//");
+    let is_abs_slash = !is_unc && unified.starts_with('/');
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in unified.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = stack.last() {
+                    if last != ".." && !(is_abs_slash && stack.is_empty()) && !last.ends_with(':')
+                    {
+                        stack.pop();
+                    }
+                } else if !is_abs_slash && !is_unc {
+                    stack.push("..");
+                }
+            }
+            s => stack.push(s),
+        }
+    }
+
+    let mut out = if is_unc {
+        format!("//{}", stack.join("/"))
+    } else if is_abs_slash {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    };
+
+    #[cfg(windows)]
+    {
+        out.make_ascii_lowercase();
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -59,9 +244,11 @@ pub struct SyncStats {
     pub deleted_files: usize,
     pub conflicts: usize,
     pub chunks_transferred: usize,
+    pub deferred_files: Vec<String>,
 }
 
 /// Continuous background folder sync engine (Mode 2) with SQLite index, BLAKE3 delta, and conflict copies.
+#[derive(Clone)]
 pub struct FolderSyncEngine {
     pub config: SyncFolderConfig,
     pub index: Arc<SyncIndex>,
@@ -71,39 +258,47 @@ pub struct FolderSyncEngine {
 impl FolderSyncEngine {
     pub fn new(config: SyncFolderConfig, index: Arc<SyncIndex>) -> Result<Self, SyncError> {
         std::fs::create_dir_all(&config.root_dir)?;
+        let in_flight = InFlightWrites::with_root(&config.root_dir);
         Ok(Self {
             config,
             index,
-            in_flight: InFlightWrites::default(),
+            in_flight,
         })
     }
 
     pub fn scan_local(&self) -> Result<Vec<FileManifest>, SyncError> {
+        let (manifests, _) = self.scan_local_with_skipped()?;
+        Ok(manifests)
+    }
+
+    /// Scans the local sync folder, isolating per-file lock / torn-read errors into the returned skipped list
+    /// instead of aborting the whole folder scan.
+    pub fn scan_local_with_skipped(&self) -> Result<(Vec<FileManifest>, Vec<String>), SyncError> {
         let matcher = FolderIgnoreMatcher::load(&self.config.root_dir);
-        let mut disk_files: HashMap<String, PathBuf> = HashMap::new();
-        collect_files_recursive(&self.config.root_dir, &self.config.root_dir, &matcher, &mut disk_files)?;
+        let mut disk_files: HashMap<String, (PathBuf, u64, i64)> = HashMap::new();
+        collect_files_recursive(
+            &self.config.root_dir,
+            &self.config.root_dir,
+            &matcher,
+            &mut disk_files,
+        )?;
 
         let existing = self.index.list_files(&self.config.folder_id)?;
-        let existing_map: HashMap<String, _> = existing
+        let mut existing_map: HashMap<String, IndexedFile> = existing
             .into_iter()
             .map(|e| (e.manifest.rel_path.clone(), e))
             .collect();
 
-        // Update created/modified files.
-        for (rel_path, abs_path) in &disk_files {
-            let meta = std::fs::metadata(abs_path)?;
-            let size = meta.len();
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+        let mut hash_buf = Vec::new();
+        let mut pending_upserts: Vec<(FileManifest, Option<[u8; 32]>)> = Vec::new();
+        let mut skipped_locked: Vec<String> = Vec::new();
 
+        // Update created/modified files.
+        for (rel_path, (abs_path, size, mtime_ms)) in &disk_files {
             if let Some(prev) = existing_map.get(rel_path)
                 && !prev.manifest.deleted
-                && prev.manifest.size == size
-                && prev.manifest.mtime_unix_ms == mtime_ms
+                && prev.manifest.size == *size
+                && prev.manifest.mtime_unix_ms == *mtime_ms
             {
                 continue;
             }
@@ -111,7 +306,26 @@ impl FolderSyncEngine {
             let next_rev = existing_map
                 .get(rel_path)
                 .map_or(1, |p| p.manifest.revision + 1);
-            let mut manifest = hash_file_chunks(abs_path, rel_path, next_rev)?;
+            let mut manifest =
+                match hash_file_chunks_with_buf(abs_path, rel_path, next_rev, &mut hash_buf) {
+                    Ok(m) => m,
+                    Err(
+                        err @ (SyncError::FileLocked { .. } | SyncError::FileChangedDuringRead(_)),
+                    ) => {
+                        warn!(path = %rel_path, %err, "skipping locked/changing file during scan");
+                        skipped_locked.push(rel_path.clone());
+                        continue;
+                    }
+                    Err(SyncError::Io(err))
+                        if err.kind() == std::io::ErrorKind::NotFound
+                            || is_sharing_or_lock_io_error(&err) =>
+                    {
+                        warn!(path = %rel_path, %err, "skipping transient file during scan");
+                        skipped_locked.push(rel_path.clone());
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
             let prev_base = existing_map.get(rel_path).and_then(|p| p.synced_base_root);
             if let Some(prev) = existing_map.get(rel_path)
                 && !prev.manifest.deleted
@@ -120,32 +334,54 @@ impl FolderSyncEngine {
                 // Content unchanged despite mtime touch: preserve revision.
                 manifest.revision = prev.manifest.revision;
             }
-            self.index
-                .upsert_file(&self.config.folder_id, &manifest, prev_base)?;
+            pending_upserts.push((manifest.clone(), prev_base));
+            existing_map.insert(
+                rel_path.clone(),
+                IndexedFile {
+                    manifest,
+                    synced_base_root: prev_base,
+                },
+            );
         }
 
-        // Mark vanished files as deleted.
-        for (rel_path, prev) in &existing_map {
-            if !prev.manifest.deleted && !disk_files.contains_key(rel_path) {
+        // Mark vanished files as deleted, guarding against Office save-to-temp+rename transient vanishes.
+        for entry in existing_map.values_mut() {
+            if !entry.manifest.deleted && !disk_files.contains_key(&entry.manifest.rel_path) {
+                let abs_path = self
+                    .config
+                    .root_dir
+                    .join(entry.manifest.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if has_active_editor_lock(&self.config.root_dir, &entry.manifest.rel_path)
+                    || abs_path.exists()
+                {
+                    debug!(
+                        path = %entry.manifest.rel_path,
+                        "deferring deletion check while editor lock or transient save is active"
+                    );
+                    skipped_locked.push(entry.manifest.rel_path.clone());
+                    continue;
+                }
                 let tombstone = FileManifest {
-                    rel_path: rel_path.clone(),
+                    rel_path: entry.manifest.rel_path.clone(),
                     size: 0,
                     mtime_unix_ms: 0,
                     blake3_root: [0u8; 32],
                     chunks: Vec::new(),
-                    revision: prev.manifest.revision + 1,
+                    revision: entry.manifest.revision + 1,
                     deleted: true,
                 };
-                self.index.upsert_file(
-                    &self.config.folder_id,
-                    &tombstone,
-                    prev.synced_base_root,
-                )?;
+                pending_upserts.push((tombstone.clone(), entry.synced_base_root));
+                entry.manifest = tombstone;
             }
         }
 
-        let updated = self.index.list_files(&self.config.folder_id)?;
-        Ok(updated.into_iter().map(|e| e.manifest).collect())
+        self.index
+            .upsert_files_batch(&self.config.folder_id, &pending_upserts)?;
+
+        let mut manifests: Vec<FileManifest> =
+            existing_map.into_values().map(|e| e.manifest).collect();
+        manifests.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok((manifests, skipped_locked))
     }
 
     /// Spawns a debounced filesystem watcher suppressing self-writes and ignored files.
@@ -155,14 +391,23 @@ impl FolderSyncEngine {
     {
         let root = self.config.root_dir.clone();
         let in_flight = self.in_flight.clone();
+        let ignore_key = in_flight.normalize_key(&root.join(".zerocastignore"));
+        let mut matcher = FolderIgnoreMatcher::load(&root);
         let (tx, rx) = std::sync::mpsc::channel::<()>();
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             if let Ok(ev) = res {
-                let matcher = FolderIgnoreMatcher::load(&root);
-                let relevant = ev.paths.iter().any(|p| {
-                    !in_flight.contains(p) && !matcher.is_ignored(p, p.is_dir())
-                });
+                if ev
+                    .paths
+                    .iter()
+                    .any(|p| in_flight.normalize_key(p) == ignore_key)
+                {
+                    matcher = FolderIgnoreMatcher::load(&root);
+                }
+                let relevant = ev
+                    .paths
+                    .iter()
+                    .any(|p| !in_flight.contains(p) && !matcher.is_ignored_path(p));
                 if relevant {
                     let _ = tx.send(());
                 }
@@ -178,8 +423,23 @@ impl FolderSyncEngine {
             .name(format!("zerocast-sync-watch-{}", self.config.folder_id))
             .spawn(move || {
                 while rx.recv().is_ok() {
-                    // Debounce bursty FS events.
-                    std::thread::sleep(Duration::from_millis(250));
+                    // Resettable idle debounce so multi-step Office saves settle before syncing.
+                    let max_deadline = Instant::now() + WATCHER_MAX_WAIT;
+                    let mut idle_deadline = Instant::now() + WATCHER_IDLE_DEBOUNCE;
+                    loop {
+                        let target = idle_deadline.min(max_deadline);
+                        let now = Instant::now();
+                        if now >= target {
+                            break;
+                        }
+                        match rx.recv_timeout(target - now) {
+                            Ok(()) => {
+                                idle_deadline = Instant::now() + WATCHER_IDLE_DEBOUNCE;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
                     while rx.try_recv().is_ok() {}
                     on_change();
                 }
@@ -205,7 +465,12 @@ impl FolderSyncEngine {
         peer_key: &str,
         governor: &Arc<BandwidthGovernor>,
     ) -> Result<SyncStats, SyncError> {
-        let local_entries = self.scan_local()?;
+        let eng = self.clone();
+        let (local_entries, skipped_locked) =
+            tokio::task::spawn_blocking(move || eng.scan_local_with_skipped())
+                .await
+                .map_err(|e| SyncError::TransferFailed(format!("scan task failed: {e}")))??;
+
         let (mut send, mut recv) = conn
             .open_bi()
             .await
@@ -214,7 +479,9 @@ impl FolderSyncEngine {
             .await
             .map_err(|e| zerocast_net::NetError::QuicTransport(e.to_string()))?;
 
-        send_sync_frame(
+        let mut wire_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE + 256);
+
+        send_sync_frame_with_buf(
             &mut send,
             &SyncMessage::Hello {
                 folder_id: self.config.folder_id.clone(),
@@ -222,28 +489,31 @@ impl FolderSyncEngine {
                 mode: self.config.mode,
             },
             governor,
+            &mut wire_buf,
         )
         .await?;
 
-        let remote_entries = match recv_sync_frame::<SyncMessage>(&mut recv).await? {
-            SyncMessage::IndexSnapshot { entries, .. } => entries,
-            SyncMessage::Error { reason, .. } => {
-                return Err(SyncError::TransferFailed(reason));
-            }
-            other => {
-                return Err(SyncError::TransferFailed(format!(
-                    "expected IndexSnapshot, got {other:?}"
-                )));
-            }
-        };
+        let remote_entries =
+            match recv_sync_frame_with_buf::<SyncMessage>(&mut recv, &mut wire_buf).await? {
+                SyncMessage::IndexSnapshot { entries, .. } => entries,
+                SyncMessage::Error { reason, .. } => {
+                    return Err(SyncError::TransferFailed(reason));
+                }
+                other => {
+                    return Err(SyncError::TransferFailed(format!(
+                        "expected IndexSnapshot, got {other:?}"
+                    )));
+                }
+            };
 
-        send_sync_frame(
+        send_sync_frame_with_buf(
             &mut send,
             &SyncMessage::IndexSnapshot {
                 folder_id: self.config.folder_id.clone(),
                 entries: local_entries,
             },
             governor,
+            &mut wire_buf,
         )
         .await?;
 
@@ -259,11 +529,18 @@ impl FolderSyncEngine {
             )
             .await?;
 
-        send_sync_frame(&mut send, &SyncMessage::ApplyComplete { converged }, governor).await?;
+        send_sync_frame_with_buf(
+            &mut send,
+            &SyncMessage::ApplyComplete { converged },
+            governor,
+            &mut wire_buf,
+        )
+        .await?;
         let (uploaded, peer_converged) =
             self.serve_chunk_requests(&mut send, &mut recv, governor).await?;
-        self.apply_peer_converged(peer_key, peer_converged);
+        self.apply_peer_converged(peer_key, peer_converged).await;
         stats.uploaded_files = uploaded;
+        merge_deferred(&mut stats.deferred_files, skipped_locked);
         let _ = send.finish();
 
         Ok(stats)
@@ -299,28 +576,37 @@ impl FolderSyncEngine {
         initiator_mode: SyncMode,
         governor: &Arc<BandwidthGovernor>,
     ) -> Result<SyncStats, SyncError> {
-        let local_entries = self.scan_local()?;
-        send_sync_frame(
+        let eng = self.clone();
+        let (local_entries, skipped_locked) =
+            tokio::task::spawn_blocking(move || eng.scan_local_with_skipped())
+                .await
+                .map_err(|e| SyncError::TransferFailed(format!("scan task failed: {e}")))??;
+
+        let mut wire_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE + 256);
+
+        send_sync_frame_with_buf(
             send,
             &SyncMessage::IndexSnapshot {
                 folder_id: self.config.folder_id.clone(),
                 entries: local_entries,
             },
             governor,
+            &mut wire_buf,
         )
         .await?;
 
-        let remote_entries = match recv_sync_frame::<SyncMessage>(recv).await? {
-            SyncMessage::IndexSnapshot { entries, .. } => entries,
-            SyncMessage::Error { reason, .. } => {
-                return Err(SyncError::TransferFailed(reason));
-            }
-            other => {
-                return Err(SyncError::TransferFailed(format!(
-                    "expected IndexSnapshot, got {other:?}"
-                )));
-            }
-        };
+        let remote_entries =
+            match recv_sync_frame_with_buf::<SyncMessage>(recv, &mut wire_buf).await? {
+                SyncMessage::IndexSnapshot { entries, .. } => entries,
+                SyncMessage::Error { reason, .. } => {
+                    return Err(SyncError::TransferFailed(reason));
+                }
+                other => {
+                    return Err(SyncError::TransferFailed(format!(
+                        "expected IndexSnapshot, got {other:?}"
+                    )));
+                }
+            };
 
         let (uploaded, peer_converged) = self.serve_chunk_requests(send, recv, governor).await?;
 
@@ -346,28 +632,30 @@ impl FolderSyncEngine {
                 governor,
             )
             .await?;
-        self.apply_peer_converged(peer_key, peer_converged);
+        self.apply_peer_converged(peer_key, peer_converged).await;
         stats.uploaded_files = uploaded;
-        send_sync_frame(send, &SyncMessage::ApplyComplete { converged }, governor).await?;
+        merge_deferred(&mut stats.deferred_files, skipped_locked);
+        send_sync_frame_with_buf(
+            send,
+            &SyncMessage::ApplyComplete { converged },
+            governor,
+            &mut wire_buf,
+        )
+        .await?;
         Ok(stats)
     }
 
-    fn apply_peer_converged(&self, peer_key: &str, converged: Vec<(String, [u8; 32])>) {
-        for (rel_path, root) in converged {
-            if let Ok(Some(cur)) = self.index.get_file(&self.config.folder_id, &rel_path)
-                && !cur.manifest.deleted
-                && cur.manifest.blake3_root == root
-            {
-                let _ = self
-                    .index
-                    .set_peer_baseline(&self.config.folder_id, peer_key, &rel_path, root);
-                if cur.synced_base_root != Some(root) {
-                    let _ =
-                        self.index
-                            .upsert_file(&self.config.folder_id, &cur.manifest, Some(root));
-                }
-            }
+    async fn apply_peer_converged(&self, peer_key: &str, converged: Vec<(String, [u8; 32])>) {
+        if converged.is_empty() {
+            return;
         }
+        let index = self.index.clone();
+        let folder_id = self.config.folder_id.clone();
+        let peer_key = peer_key.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = index.apply_peer_converged_batch(&folder_id, &peer_key, &converged);
+        })
+        .await;
     }
 
     async fn serve_chunk_requests(
@@ -377,8 +665,10 @@ impl FolderSyncEngine {
         governor: &Arc<BandwidthGovernor>,
     ) -> Result<(usize, Vec<(String, [u8; 32])>), SyncError> {
         let mut files_served = HashSet::new();
+        let mut chunk_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE);
+        let mut wire_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE + 256);
         let peer_converged = loop {
-            match recv_sync_frame::<SyncMessage>(recv).await? {
+            match recv_sync_frame_with_buf::<SyncMessage>(recv, &mut wire_buf).await? {
                 SyncMessage::RequestChunks {
                     folder_id,
                     rel_path,
@@ -388,22 +678,78 @@ impl FolderSyncEngine {
                     let indexed = self.index.get_file(&self.config.folder_id, &rel_path)?;
                     let chunks_meta = indexed.map(|i| i.manifest.chunks).unwrap_or_default();
 
-                    for idx in chunk_indices {
-                        let meta = chunks_meta.get(idx as usize).ok_or_else(|| {
-                            SyncError::TransferFailed(format!("missing chunk {idx} for {rel_path}"))
-                        })?;
-                        let data = read_chunk_slice(&abs, meta.offset, meta.len)?;
-                        send_sync_frame(
-                            send,
-                            &SyncMessage::ChunkResponse {
-                                folder_id: folder_id.clone(),
-                                rel_path: rel_path.clone(),
-                                chunk_index: idx,
-                                data,
-                            },
-                            governor,
-                        )
-                        .await?;
+                    if !chunk_indices.is_empty() {
+                        let mut file = match open_shared_read(&abs) {
+                            Ok(f) => f,
+                            Err(err) => {
+                                warn!(path = %rel_path, %err, "cannot open file to serve chunks; notifying peer");
+                                send_sync_frame_with_buf(
+                                    send,
+                                    &SyncMessage::ChunkUnavailable {
+                                        folder_id,
+                                        rel_path,
+                                        reason: err.to_string(),
+                                    },
+                                    governor,
+                                    &mut wire_buf,
+                                )
+                                .await?;
+                                continue;
+                            }
+                        };
+                        let mut resp = SyncMessage::ChunkResponse {
+                            folder_id: folder_id.clone(),
+                            rel_path: rel_path.clone(),
+                            chunk_index: 0,
+                            data: std::mem::take(&mut chunk_buf),
+                        };
+                        let mut unavailable_reason: Option<String> = None;
+
+                        for idx in chunk_indices {
+                            let Some(meta) = chunks_meta.get(idx as usize) else {
+                                unavailable_reason =
+                                    Some(format!("missing chunk metadata {idx} for {rel_path}"));
+                                break;
+                            };
+                            if let SyncMessage::ChunkResponse {
+                                chunk_index, data, ..
+                            } = &mut resp
+                            {
+                                *chunk_index = idx;
+                                if let Err(err) =
+                                    read_chunk_into(&mut file, meta.offset, meta.len, data)
+                                {
+                                    unavailable_reason = Some(err.to_string());
+                                    break;
+                                }
+                                if *blake3::hash(data).as_bytes() != meta.blake3_hash {
+                                    unavailable_reason = Some(
+                                        "file content changed while serving chunks".to_string(),
+                                    );
+                                    break;
+                                }
+                            }
+                            send_sync_frame_with_buf(send, &resp, governor, &mut wire_buf).await?;
+                        }
+
+                        if let SyncMessage::ChunkResponse { data, .. } = resp {
+                            chunk_buf = data;
+                        }
+                        if let Some(reason) = unavailable_reason {
+                            warn!(path = %rel_path, %reason, "chunk unavailable while serving; keeping stream alive");
+                            send_sync_frame_with_buf(
+                                send,
+                                &SyncMessage::ChunkUnavailable {
+                                    folder_id,
+                                    rel_path,
+                                    reason,
+                                },
+                                governor,
+                                &mut wire_buf,
+                            )
+                            .await?;
+                            continue;
+                        }
                     }
                     files_served.insert(rel_path);
                 }
@@ -433,233 +779,347 @@ impl FolderSyncEngine {
             return Ok((stats, converged));
         }
 
-        let local_list = self.index.list_files(&self.config.folder_id)?;
+        let (local_list, peer_baselines) = {
+            let idx = self.index.clone();
+            let fid = self.config.folder_id.clone();
+            let pk = peer_key.to_string();
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, SyncError>((idx.list_files(&fid)?, idx.list_peer_baselines(&fid, &pk)?))
+            })
+            .await
+            .map_err(|e| SyncError::TransferFailed(format!("index query task failed: {e}")))??
+        };
         let local_map: HashMap<String, _> = local_list
             .into_iter()
             .map(|e| (e.manifest.rel_path.clone(), e))
             .collect();
-        let peer_baselines = self
-            .index
-            .list_peer_baselines(&self.config.folder_id, peer_key)?;
 
-        for remote in remote_entries {
-            let local_opt = local_map.get(&remote.rel_path);
-            let peer_base = peer_baselines.get(&remote.rel_path).copied().or_else(|| {
-                if peer_key == "default" {
-                    local_opt.and_then(|l| l.synced_base_root)
-                } else {
-                    None
+        let mut reuse_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE);
+        let mut wire_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE + 256);
+        let mut pending_ops: Vec<IndexBatchOp> = Vec::new();
+
+        let result: Result<(), SyncError> = async {
+            for remote in remote_entries {
+                let local_opt = local_map.get(&remote.rel_path);
+                let peer_base = peer_baselines.get(&remote.rel_path).copied().or_else(|| {
+                    if peer_key == "default" {
+                        local_opt.and_then(|l| l.synced_base_root)
+                    } else {
+                        None
+                    }
+                });
+
+                if remote.deleted {
+                    if let Some(local) = local_opt
+                        && !local.manifest.deleted
+                    {
+                        let local_dirty = peer_base != Some(local.manifest.blake3_root);
+                        if !local_dirty {
+                            let abs = resolve_rel_path(&self.config.root_dir, &remote.rel_path)?;
+                            let _in_flight_guard = self.in_flight.guard(&[abs.as_path()]);
+                            if abs.exists()
+                                && let Err(err) = std::fs::remove_file(&abs)
+                                && is_sharing_or_lock_io_error(&err)
+                            {
+                                warn!(path = %remote.rel_path, %err, "cannot delete locked file; deferring");
+                                push_deferred(&mut stats.deferred_files, &remote.rel_path);
+                                continue;
+                            }
+                            pending_ops.push(IndexBatchOp::UpsertFile {
+                                manifest: remote.clone(),
+                                synced_base_root: None,
+                            });
+                            pending_ops.push(IndexBatchOp::ClearPeerBaseline {
+                                peer_key: peer_key.to_string(),
+                                rel_path: remote.rel_path.clone(),
+                            });
+                            stats.deleted_files += 1;
+                        }
+                    }
+                    continue;
                 }
-            });
 
-            if remote.deleted {
                 if let Some(local) = local_opt
                     && !local.manifest.deleted
+                    && local.manifest.blake3_root == remote.blake3_root
                 {
-                    let local_dirty = peer_base != Some(local.manifest.blake3_root);
-                    if !local_dirty {
-                        let abs = resolve_rel_path(&self.config.root_dir, &remote.rel_path)?;
-                        self.in_flight.mark(&abs);
-                        if abs.exists() {
-                            let _ = std::fs::remove_file(&abs);
-                        }
-                        self.in_flight.unmark(&abs);
-                        self.index
-                            .upsert_file(&self.config.folder_id, remote, None)?;
-                        let _ = self.index.clear_peer_baseline(
-                            &self.config.folder_id,
-                            peer_key,
-                            &remote.rel_path,
-                        );
-                        stats.deleted_files += 1;
-                    }
-                }
-                continue;
-            }
-
-            if let Some(local) = local_opt
-                && !local.manifest.deleted
-                && local.manifest.blake3_root == remote.blake3_root
-            {
-                if peer_base != Some(remote.blake3_root) {
-                    self.index.set_peer_baseline(
-                        &self.config.folder_id,
-                        peer_key,
-                        &remote.rel_path,
-                        remote.blake3_root,
-                    )?;
-                }
-                if local.synced_base_root != Some(remote.blake3_root) {
-                    self.index.upsert_file(
-                        &self.config.folder_id,
-                        &local.manifest,
-                        Some(remote.blake3_root),
-                    )?;
-                }
-                continue;
-            }
-
-            let (local_dirty, remote_dirty) = if let Some(local) = local_opt {
-                let ld = if local.manifest.deleted {
-                    peer_base.is_some()
-                } else {
-                    peer_base != Some(local.manifest.blake3_root)
-                };
-                let rd = peer_base != Some(remote.blake3_root);
-                (ld, rd)
-            } else {
-                (false, true)
-            };
-
-            if local_dirty && !remote_dirty {
-                // Local modified or deleted while remote stayed at baseline; do not overwrite local.
-                continue;
-            }
-            let is_conflict = local_opt.is_some_and(|l| !l.manifest.deleted) && local_dirty && remote_dirty;
-
-            let abs_dest = resolve_rel_path(&self.config.root_dir, &remote.rel_path)?;
-            let target_path = if is_conflict {
-                conflict_copy_path(&abs_dest, &self.config.peer_name)
-            } else {
-                abs_dest.clone()
-            };
-
-            let local_chunks = if !is_conflict {
-                local_opt
-                    .filter(|l| !l.manifest.deleted)
-                    .map(|l| l.manifest.chunks.as_slice())
-                    .unwrap_or(&[])
-            } else {
-                &[]
-            };
-            let missing = diff_missing_chunks(local_chunks, &remote.chunks);
-            let missing_set: HashSet<u32> = missing.iter().copied().collect();
-
-            if let Some(parent) = target_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let tmp_name = format!(
-                "{}.zerocast.tmp",
-                target_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("file")
-            );
-            let tmp_path = target_path.with_file_name(tmp_name);
-            self.in_flight.mark(&target_path);
-            self.in_flight.mark(&tmp_path);
-
-            {
-                let mut tmp_file = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(&tmp_path)?;
-                tmp_file.set_len(remote.size)?;
-
-                // Copy any matching unmodified chunks from the local file on disk first.
-                if !is_conflict && abs_dest.exists() {
-                    for chunk in &remote.chunks {
-                        if !missing_set.contains(&chunk.index) {
-                            let reused = read_chunk_slice(&abs_dest, chunk.offset, chunk.len)?;
-                            tmp_file.seek(SeekFrom::Start(chunk.offset))?;
-                            tmp_file.write_all(&reused)?;
-                        }
-                    }
-                }
-
-                if !missing.is_empty() {
-                    send_sync_frame(
-                        send,
-                        &SyncMessage::RequestChunks {
-                            folder_id: self.config.folder_id.clone(),
+                    if peer_base != Some(remote.blake3_root) {
+                        pending_ops.push(IndexBatchOp::SetPeerBaseline {
+                            peer_key: peer_key.to_string(),
                             rel_path: remote.rel_path.clone(),
-                            chunk_indices: missing.clone(),
-                        },
-                        governor,
-                    )
-                    .await?;
+                            root: remote.blake3_root,
+                        });
+                    }
+                    if local.synced_base_root != Some(remote.blake3_root) {
+                        pending_ops.push(IndexBatchOp::UpsertFile {
+                            manifest: local.manifest.clone(),
+                            synced_base_root: Some(remote.blake3_root),
+                        });
+                    }
+                    continue;
+                }
 
-                    for _ in 0..missing.len() {
-                        match recv_sync_frame::<SyncMessage>(recv).await? {
-                            SyncMessage::ChunkResponse {
-                                chunk_index, data, ..
-                            } => {
-                                let meta =
-                                    remote.chunks.get(chunk_index as usize).ok_or_else(|| {
-                                        SyncError::TransferFailed(format!(
-                                            "unknown chunk {chunk_index}"
-                                        ))
-                                    })?;
-                                if data.len() != meta.len as usize
-                                    || *blake3::hash(&data).as_bytes() != meta.blake3_hash
-                                {
-                                    return Err(SyncError::IntegrityMismatch(
-                                        remote.rel_path.clone(),
-                                    ));
+                let (local_dirty, remote_dirty) = if let Some(local) = local_opt {
+                    let ld = if local.manifest.deleted {
+                        peer_base.is_some()
+                    } else {
+                        peer_base != Some(local.manifest.blake3_root)
+                    };
+                    let rd = peer_base != Some(remote.blake3_root);
+                    (ld, rd)
+                } else {
+                    (false, true)
+                };
+
+                if local_dirty && !remote_dirty {
+                    // Local modified or deleted while remote stayed at baseline; do not overwrite local.
+                    continue;
+                }
+
+                if !verify_manifest_chunks_contiguous(remote) {
+                    return Err(SyncError::IntegrityMismatch(remote.rel_path.clone()));
+                }
+
+                let is_conflict =
+                    local_opt.is_some_and(|l| !l.manifest.deleted) && local_dirty && remote_dirty;
+
+                let abs_dest = resolve_rel_path(&self.config.root_dir, &remote.rel_path)?;
+                let target_path = if is_conflict {
+                    conflict_copy_path(&abs_dest, &self.config.peer_name)
+                } else {
+                    abs_dest.clone()
+                };
+
+                if !is_conflict && is_file_locked_for_replace(&target_path) {
+                    warn!(
+                        path = %remote.rel_path,
+                        "destination file is locked by another process; deferring update"
+                    );
+                    push_deferred(&mut stats.deferred_files, &remote.rel_path);
+                    continue;
+                }
+
+                let dest_exists = !is_conflict && abs_dest.exists();
+                let local_chunks = if dest_exists {
+                    local_opt
+                        .filter(|l| !l.manifest.deleted)
+                        .map(|l| l.manifest.chunks.as_slice())
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                };
+                let mut missing = diff_missing_chunks(local_chunks, &remote.chunks);
+                let mut missing_set: HashSet<u32> = missing.iter().copied().collect();
+                let mut verified_chunks = vec![false; remote.chunks.len()];
+
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let tmp_name = format!(
+                    "{}.zerocast.tmp",
+                    target_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                );
+                let tmp_path = target_path.with_file_name(tmp_name);
+                let _in_flight_guard =
+                    self.in_flight.guard(&[target_path.as_path(), tmp_path.as_path()]);
+                let mut tmp_cleanup = TmpFileCleanup {
+                    path: &tmp_path,
+                    active: true,
+                };
+                let mut file_deferred = false;
+
+                let tmp_actual_size = {
+                    let mut tmp_file = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .read(true)
+                        .write(true)
+                        .open(&tmp_path)?;
+                    tmp_file.set_len(remote.size)?;
+
+                    // Copy any matching unmodified chunks from the local file on disk first.
+                    if dest_exists && missing.len() < remote.chunks.len() {
+                        match open_shared_read(&abs_dest) {
+                            Ok(mut local_file) => {
+                                for chunk in &remote.chunks {
+                                    if !missing_set.contains(&chunk.index) {
+                                        if read_chunk_into(
+                                            &mut local_file,
+                                            chunk.offset,
+                                            chunk.len,
+                                            &mut reuse_buf,
+                                        )
+                                        .is_ok()
+                                            && *blake3::hash(&reuse_buf).as_bytes()
+                                                == chunk.blake3_hash
+                                        {
+                                            tmp_file.seek(SeekFrom::Start(chunk.offset))?;
+                                            tmp_file.write_all(&reuse_buf)?;
+                                            verified_chunks[chunk.index as usize] = true;
+                                        } else {
+                                            missing_set.insert(chunk.index);
+                                            missing.push(chunk.index);
+                                        }
+                                    }
                                 }
-                                tmp_file.seek(SeekFrom::Start(meta.offset))?;
-                                tmp_file.write_all(&data)?;
-                                stats.chunks_transferred += 1;
                             }
-                            other => {
-                                return Err(SyncError::TransferFailed(format!(
-                                    "expected ChunkResponse, got {other:?}"
-                                )));
+                            Err(_) => {
+                                for chunk in &remote.chunks {
+                                    if missing_set.insert(chunk.index) {
+                                        missing.push(chunk.index);
+                                    }
+                                }
                             }
                         }
                     }
+
+                    if !missing.is_empty() {
+                        send_sync_frame_with_buf(
+                            send,
+                            &SyncMessage::RequestChunks {
+                                folder_id: self.config.folder_id.clone(),
+                                rel_path: remote.rel_path.clone(),
+                                chunk_indices: missing.clone(),
+                            },
+                            governor,
+                            &mut wire_buf,
+                        )
+                        .await?;
+
+                        for _ in 0..missing.len() {
+                            match recv_sync_frame_with_buf::<SyncMessage>(recv, &mut wire_buf)
+                                .await?
+                            {
+                                SyncMessage::ChunkResponse {
+                                    chunk_index, data, ..
+                                } => {
+                                    let meta = remote.chunks.get(chunk_index as usize).ok_or_else(
+                                        || {
+                                            SyncError::TransferFailed(format!(
+                                                "unknown chunk {chunk_index}"
+                                            ))
+                                        },
+                                    )?;
+                                    if data.len() != meta.len as usize
+                                        || *blake3::hash(&data).as_bytes() != meta.blake3_hash
+                                    {
+                                        return Err(SyncError::IntegrityMismatch(
+                                            remote.rel_path.clone(),
+                                        ));
+                                    }
+                                    tmp_file.seek(SeekFrom::Start(meta.offset))?;
+                                    tmp_file.write_all(&data)?;
+                                    verified_chunks[chunk_index as usize] = true;
+                                    stats.chunks_transferred += 1;
+                                }
+                                SyncMessage::ChunkUnavailable {
+                                    rel_path, reason, ..
+                                } => {
+                                    warn!(path = %rel_path, %reason, "remote reported chunk unavailable; deferring file");
+                                    file_deferred = true;
+                                    break;
+                                }
+                                other => {
+                                    return Err(SyncError::TransferFailed(format!(
+                                        "expected ChunkResponse, got {other:?}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if file_deferred {
+                        0
+                    } else {
+                        tmp_file.flush()?;
+                        tmp_file.metadata()?.len()
+                    }
+                };
+
+                if file_deferred {
+                    push_deferred(&mut stats.deferred_files, &remote.rel_path);
+                    continue;
                 }
-                tmp_file.flush()?;
-            }
 
-            let verified = hash_file_chunks(&tmp_path, &remote.rel_path, remote.revision)?;
-            if verified.blake3_root != remote.blake3_root {
-                let _ = std::fs::remove_file(&tmp_path);
-                self.in_flight.unmark(&tmp_path);
-                self.in_flight.unmark(&target_path);
-                return Err(SyncError::IntegrityMismatch(remote.rel_path.clone()));
-            }
-
-            atomic_replace_file(&tmp_path, &target_path)?;
-            self.in_flight.unmark(&tmp_path);
-            self.in_flight.unmark(&target_path);
-
-            if is_conflict {
-                warn!(path = %remote.rel_path, conflict = %target_path.display(), "sync conflict materialized");
-                stats.conflicts += 1;
-                if let Some(local) = local_opt {
-                    self.index.upsert_file(
-                        &self.config.folder_id,
-                        &local.manifest,
-                        Some(local.manifest.blake3_root),
-                    )?;
-                    self.index.set_peer_baseline(
-                        &self.config.folder_id,
-                        peer_key,
-                        &remote.rel_path,
-                        local.manifest.blake3_root,
-                    )?;
+                if tmp_actual_size != remote.size || !verified_chunks.iter().all(|&v| v) {
+                    return Err(SyncError::IntegrityMismatch(remote.rel_path.clone()));
                 }
-            } else {
-                let updated = hash_file_chunks(&target_path, &remote.rel_path, remote.revision)?;
-                self.index.upsert_file(
-                    &self.config.folder_id,
-                    &updated,
-                    Some(remote.blake3_root),
-                )?;
-                self.index.set_peer_baseline(
-                    &self.config.folder_id,
-                    peer_key,
-                    &remote.rel_path,
-                    remote.blake3_root,
-                )?;
-                converged.push((remote.rel_path.clone(), remote.blake3_root));
-                stats.downloaded_files += 1;
-                debug!(path = %remote.rel_path, chunks = missing.len(), "applied remote file delta");
+
+                match atomic_replace_file(&tmp_path, &target_path) {
+                    Ok(()) => {
+                        tmp_cleanup.active = false;
+                    }
+                    Err(SyncError::FileLocked { reason, .. }) => {
+                        warn!(path = %remote.rel_path, %reason, "cannot replace locked file; deferring update");
+                        push_deferred(&mut stats.deferred_files, &remote.rel_path);
+                        continue;
+                    }
+                    Err(SyncError::Io(err)) if is_sharing_or_lock_io_error(&err) => {
+                        warn!(path = %remote.rel_path, %err, "cannot replace locked file; deferring update");
+                        push_deferred(&mut stats.deferred_files, &remote.rel_path);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+
+                if is_conflict {
+                    warn!(path = %remote.rel_path, conflict = %target_path.display(), "sync conflict materialized");
+                    stats.conflicts += 1;
+                    if let Some(local) = local_opt {
+                        pending_ops.push(IndexBatchOp::UpsertFile {
+                            manifest: local.manifest.clone(),
+                            synced_base_root: Some(local.manifest.blake3_root),
+                        });
+                        pending_ops.push(IndexBatchOp::SetPeerBaseline {
+                            peer_key: peer_key.to_string(),
+                            rel_path: remote.rel_path.clone(),
+                            root: local.manifest.blake3_root,
+                        });
+                    }
+                } else {
+                    let meta = std::fs::metadata(&target_path)?;
+                    let updated = FileManifest {
+                        rel_path: remote.rel_path.clone(),
+                        size: meta.len(),
+                        mtime_unix_ms: metadata_mtime_ms(&meta),
+                        blake3_root: remote.blake3_root,
+                        chunks: remote.chunks.clone(),
+                        revision: remote.revision,
+                        deleted: false,
+                    };
+                    pending_ops.push(IndexBatchOp::UpsertFile {
+                        manifest: updated,
+                        synced_base_root: Some(remote.blake3_root),
+                    });
+                    pending_ops.push(IndexBatchOp::SetPeerBaseline {
+                        peer_key: peer_key.to_string(),
+                        rel_path: remote.rel_path.clone(),
+                        root: remote.blake3_root,
+                    });
+                    converged.push((remote.rel_path.clone(), remote.blake3_root));
+                    stats.downloaded_files += 1;
+                    debug!(path = %remote.rel_path, chunks = missing.len(), "applied remote file delta");
+                }
             }
+            Ok(())
         }
+        .await;
+
+        if !pending_ops.is_empty() {
+            let idx = self.index.clone();
+            let fid = self.config.folder_id.clone();
+            let batch_res =
+                tokio::task::spawn_blocking(move || idx.apply_batch(&fid, &pending_ops))
+                    .await
+                    .map_err(|e| {
+                        SyncError::TransferFailed(format!("index batch task failed: {e}"))
+                    })?;
+            batch_res?;
+        }
+
+        result?;
 
         info!(
             folder = %self.config.folder_id,
@@ -667,25 +1127,93 @@ impl FolderSyncEngine {
             deleted = stats.deleted_files,
             conflicts = stats.conflicts,
             chunks = stats.chunks_transferred,
+            deferred = stats.deferred_files.len(),
             "folder sync pass applied"
         );
         Ok((stats, converged))
     }
 }
 
+fn push_deferred(list: &mut Vec<String>, rel_path: &str) {
+    if !list.iter().any(|p| p == rel_path) {
+        list.push(rel_path.to_string());
+    }
+}
+
+fn merge_deferred(dst: &mut Vec<String>, src: Vec<String>) {
+    for p in src {
+        push_deferred(dst, &p);
+    }
+}
+
+fn has_active_editor_lock(root: &Path, rel_path: &str) -> bool {
+    let abs = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let Some(parent) = abs.parent() else {
+        return false;
+    };
+    let Some(file_name) = abs.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    let lower_ext = abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    let libre_lock = format!(".~lock.{lower_name}#");
+    let exact_office_lock = format!("~${lower_name}");
+
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        if name == libre_lock || name == exact_office_lock {
+            return true;
+        }
+        if let Some(suffix) = name.strip_prefix("~$")
+            && suffix.len() >= 3
+            && lower_name.ends_with(suffix)
+            && let Some(ext) = &lower_ext
+            && name.ends_with(ext)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_files_recursive(
     root: &Path,
     dir: &Path,
     matcher: &FolderIgnoreMatcher,
-    out: &mut HashMap<String, PathBuf>,
+    out: &mut HashMap<String, (PathBuf, u64, i64)>,
 ) -> Result<(), SyncError> {
     if !dir.exists() {
         return Ok(());
     }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    };
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                debug!(dir = %dir.display(), %err, "skipping unreadable directory entry");
+                continue;
+            }
+        };
         let path = entry.path();
-        let file_type = entry.file_type()?;
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                debug!(path = %path.display(), %err, "skipping transient entry during file_type");
+                continue;
+            }
+        };
         let is_dir = file_type.is_dir();
 
         if matcher.is_ignored(&path, is_dir) {
@@ -696,8 +1224,15 @@ fn collect_files_recursive(
         } else if file_type.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(err) => {
+                    debug!(path = %path.display(), %err, "skipping transient file during metadata");
+                    continue;
+                }
+            };
             let rel_norm = rel.to_string_lossy().replace('\\', "/");
-            out.insert(rel_norm, path);
+            out.insert(rel_norm, (path, meta.len(), metadata_mtime_ms(&meta)));
         }
     }
     Ok(())
@@ -716,4 +1251,174 @@ fn resolve_rel_path(root: &Path, rel_path: &str) -> Result<PathBuf, SyncError> {
         }
     }
     Ok(root.join(rel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_writes_normalizes_without_canonicalize() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let tracker = InFlightWrites::with_root_and_cooldown(root, Duration::ZERO);
+
+        let non_existent = root.join("sub").join("nested.zerocast.tmp");
+        tracker.mark(&non_existent);
+        assert!(tracker.contains(&non_existent));
+
+        let dotdot = root.join("sub").join("a").join("..").join("nested.zerocast.tmp");
+        assert!(tracker.contains(&dotdot));
+
+        #[cfg(windows)]
+        {
+            let verbatim = PathBuf::from(format!(r"\\?\{}", non_existent.display()));
+            assert!(tracker.contains(&verbatim));
+            let upper = PathBuf::from(non_existent.to_string_lossy().to_ascii_uppercase());
+            assert!(tracker.contains(&upper));
+        }
+
+        tracker.unmark(&dotdot);
+        assert!(!tracker.contains(&non_existent));
+    }
+
+    #[test]
+    fn in_flight_guard_unmarks_on_drop_and_respects_cooldown_ttl() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tracker = InFlightWrites::with_root_and_cooldown(dir.path(), Duration::from_millis(80));
+        let p = dir.path().join("slides.pptx");
+
+        {
+            let _guard = tracker.guard(&[p.as_path()]);
+            assert!(tracker.contains(&p));
+        }
+
+        // Still suppressed during cooldown TTL after guard drops.
+        assert!(tracker.contains(&p));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!tracker.contains(&p));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_local_isolates_locked_file_and_guards_office_lock_tombstone() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = Arc::new(SyncIndex::open_in_memory().unwrap());
+        let engine = FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "lock-scan".into(),
+                root_dir: dir.path().to_path_buf(),
+                mode: SyncMode::TwoWay,
+                peer_name: "local".into(),
+            },
+            idx,
+        )
+        .unwrap();
+
+        let locked = dir.path().join("deck.pptx");
+        let normal = dir.path().join("notes.txt");
+        let vanished = dir.path().join("report.docx");
+        std::fs::write(&locked, b"deck-v1").unwrap();
+        std::fs::write(&normal, b"notes-v1").unwrap();
+        std::fs::write(&vanished, b"report-v1").unwrap();
+
+        let (initial, skipped0) = engine.scan_local_with_skipped().unwrap();
+        assert_eq!(initial.len(), 3);
+        assert!(skipped0.is_empty());
+
+        // Lock deck.pptx exclusively, modify notes.txt, and simulate Office save-to-temp
+        // where report.docx momentarily disappears while ~$report.docx exists.
+        std::fs::write(&normal, b"notes-v2").unwrap();
+        std::fs::remove_file(&vanished).unwrap();
+        std::fs::write(dir.path().join("~$report.docx"), b"lock").unwrap();
+
+        let _lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        engine
+            .index
+            .upsert_file(
+                "lock-scan",
+                &FileManifest {
+                    rel_path: "deck.pptx".into(),
+                    size: 999,
+                    mtime_unix_ms: 0,
+                    blake3_root: [0u8; 32],
+                    chunks: Vec::new(),
+                    revision: 1,
+                    deleted: false,
+                },
+                None,
+            )
+            .unwrap();
+
+        let (after, skipped) = engine.scan_local_with_skipped().unwrap();
+        assert!(skipped.iter().any(|p| p == "deck.pptx"));
+        assert!(skipped.iter().any(|p| p == "report.docx"));
+
+        let notes_entry = after.iter().find(|m| m.rel_path == "notes.txt").unwrap();
+        assert_eq!(notes_entry.revision, 2);
+        let report_entry = after.iter().find(|m| m.rel_path == "report.docx").unwrap();
+        assert!(
+            !report_entry.deleted,
+            "Office lock file must prevent false tombstone"
+        );
+    }
+
+    #[test]
+    fn scan_local_tracks_create_skip_touch_modify_and_delete() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = Arc::new(SyncIndex::open_in_memory().unwrap());
+        let engine = FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "scan-test".into(),
+                root_dir: dir.path().to_path_buf(),
+                mode: SyncMode::TwoWay,
+                peer_name: "local".into(),
+            },
+            idx.clone(),
+        )
+        .unwrap();
+
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"bravo").unwrap();
+
+        let m1 = engine.scan_local().unwrap();
+        assert_eq!(m1.len(), 2);
+        assert_eq!(m1[0].rel_path, "a.txt");
+        assert_eq!(m1[0].revision, 1);
+        assert_eq!(m1[1].rel_path, "b.txt");
+        assert_eq!(m1[1].revision, 1);
+
+        // Second scan with no changes skips hashing and preserves revision.
+        let m2 = engine.scan_local().unwrap();
+        assert_eq!(m2, m1);
+
+        // Rewrite a.txt with identical bytes after sleeping briefly to advance mtime: revision stays 1.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file_a, b"alpha").unwrap();
+        // Modify b.txt with new content and delete nothing yet.
+        std::fs::write(&file_b, b"bravo-v2").unwrap();
+
+        let m3 = engine.scan_local().unwrap();
+        assert_eq!(m3[0].rel_path, "a.txt");
+        assert_eq!(m3[0].revision, 1);
+        assert_eq!(m3[1].rel_path, "b.txt");
+        assert_eq!(m3[1].revision, 2);
+
+        // Delete b.txt -> tombstone revision 3.
+        std::fs::remove_file(&file_b).unwrap();
+        let m4 = engine.scan_local().unwrap();
+        assert_eq!(m4.len(), 2);
+        assert!(!m4[0].deleted);
+        assert!(m4[1].deleted);
+        assert_eq!(m4[1].revision, 3);
+    }
 }

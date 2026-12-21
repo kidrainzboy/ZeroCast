@@ -1,26 +1,27 @@
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_void},
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
 
 use zerocast_media::{
-    D3D11Context, EncodedVideoFrame, MfVideoDecoder, Nv12StagingReader, OpusAudioDecoder,
-    SharedGpuTexture,
+    CpuNv12Frame, D3D11Context, EncodedVideoFrame, MfVideoDecoder, Nv12StagingReader,
+    OpusAudioDecoder, ensure_com_mta,
 };
 use zerocast_net::{
-    MdnsBrowser, QuicClient, ServerIdentity, TofuStore, UdpSessionState, UdpTransport,
-    send_control_frame,
+    MdnsBrowser, NetError, QuicClient, ServerIdentity, TofuStore, UdpSessionState, UdpTransport,
+    recv_control_frame, send_control_frame,
 };
 use zerocast_protocol::{
     AudioOpusHeader, ClientRole, ControlMessage, DEFAULT_QUIC_PORT, FeedbackPayload, StreamConfig,
     UdpPacketType, VideoChunkHeader, VideoCodec, VideoReassembler,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -43,7 +44,6 @@ const KEY_FEC: &CStr = c"fec_preset";
 const KEY_AUDIO: &CStr = c"audio_enabled";
 const KEY_BITRATE: &CStr = c"bitrate_kbps";
 const KEY_FPS: &CStr = c"target_fps";
-const KEY_ZERO_COPY: &CStr = c"zero_copy_gpu";
 
 static SHARED_BROWSER: RwLock<Option<MdnsBrowser>> = RwLock::new(None);
 
@@ -80,7 +80,6 @@ pub struct ObsSourceConfig {
     pub audio_enabled: bool,
     pub bitrate_kbps: u32,
     pub fps: u32,
-    pub zero_copy_gpu: bool,
 }
 
 impl Default for ObsSourceConfig {
@@ -94,7 +93,6 @@ impl Default for ObsSourceConfig {
             audio_enabled: true,
             bitrate_kbps: 25_000,
             fps: 60,
-            zero_copy_gpu: false,
         }
     }
 }
@@ -124,7 +122,6 @@ impl ObsSourceConfig {
             let bitrate_kbps =
                 ((api.obs_data_get_int)(settings, KEY_BITRATE.as_ptr())).clamp(1_000, 150_000) as u32;
             let fps = ((api.obs_data_get_int)(settings, KEY_FPS.as_ptr())).clamp(15, 240) as u32;
-            let zero_copy_gpu = (api.obs_data_get_bool)(settings, KEY_ZERO_COPY.as_ptr());
 
             Self {
                 server_addr,
@@ -135,7 +132,6 @@ impl ObsSourceConfig {
                 audio_enabled,
                 bitrate_kbps,
                 fps,
-                zero_copy_gpu,
             }
         }
     }
@@ -158,6 +154,8 @@ pub struct ZeroCastObsSource {
     config: Arc<RwLock<ObsSourceConfig>>,
     cancel: CancellationToken,
     reload_notify: Arc<Notify>,
+    visible: Arc<AtomicBool>,
+    visibility_notify: Arc<Notify>,
     dims: Arc<(AtomicU32, AtomicU32)>,
     done_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
@@ -169,13 +167,17 @@ impl ZeroCastObsSource {
         let config = Arc::new(RwLock::new(initial_cfg));
         let cancel = CancellationToken::new();
         let reload_notify = Arc::new(Notify::new());
-        let dims = Arc::new((AtomicU32::new(1920), AtomicU32::new(1080)));
+        let visible = Arc::new(AtomicBool::new(true));
+        let visibility_notify = Arc::new(Notify::new());
+        let dims = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let ptr_bg = source_ptr.clone();
         let cfg_bg = config.clone();
         let cancel_bg = cancel.clone();
         let reload_bg = reload_notify.clone();
+        let visible_bg = visible.clone();
+        let vis_notify_bg = visibility_notify.clone();
         let dims_bg = dims.clone();
 
         let worker = match std::thread::Builder::new()
@@ -191,6 +193,8 @@ impl ZeroCastObsSource {
                             cfg_bg,
                             cancel_bg,
                             reload_bg,
+                            visible_bg,
+                            vis_notify_bg,
                             dims_bg,
                         ));
                     }
@@ -218,6 +222,8 @@ impl ZeroCastObsSource {
             config,
             cancel,
             reload_notify,
+            visible,
+            visibility_notify,
             dims,
             done_rx: Mutex::new(Some(done_rx)),
             worker_thread: worker,
@@ -225,29 +231,75 @@ impl ZeroCastObsSource {
     }
 }
 
+enum ObsSessionError {
+    FatalAuth(String),
+    Transient(String),
+}
+
 async fn run_obs_receiver_loop(
     source_ptr: Arc<Mutex<usize>>,
     config: Arc<RwLock<ObsSourceConfig>>,
     cancel: CancellationToken,
     reload_notify: Arc<Notify>,
+    visible: Arc<AtomicBool>,
+    visibility_notify: Arc<Notify>,
     dims: Arc<(AtomicU32, AtomicU32)>,
 ) {
     let mut last_err: Option<String> = None;
     let mut same_err_count: u32 = 0;
+    let mut backoff_secs: u64 = 2;
 
     while !cancel.is_cancelled() {
+        if !visible.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = reload_notify.notified() => {}
+                _ = visibility_notify.notified() => {}
+            }
+            backoff_secs = 2;
+            continue;
+        }
+
         let cfg = config.read().clone();
         let addr_res = resolve_server_addr(&cfg.server_addr);
         match addr_res {
             Ok(addr) => {
-                match stream_single_session(&source_ptr, addr, &cfg, &cancel, &reload_notify, &dims)
-                    .await
+                match stream_single_session(
+                    &source_ptr,
+                    addr,
+                    &cfg,
+                    &cancel,
+                    &reload_notify,
+                    &visible,
+                    &visibility_notify,
+                    &dims,
+                )
+                .await
                 {
                     Ok(()) => {
                         last_err = None;
                         same_err_count = 0;
+                        backoff_secs = 2;
                     }
-                    Err(err) => {
+                    Err(ObsSessionError::FatalAuth(err)) => {
+                        obs_blog(
+                            OBS_LOG_ERROR,
+                            &format!(
+                                "authentication failed ({}): {err}; waiting for settings change in OBS",
+                                cfg.server_addr
+                            ),
+                        );
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = reload_notify.notified() => {
+                                last_err = None;
+                                same_err_count = 0;
+                                backoff_secs = 2;
+                                continue;
+                            }
+                        }
+                    }
+                    Err(ObsSessionError::Transient(err)) => {
                         let is_new = last_err.as_deref() != Some(err.as_str());
                         if is_new {
                             last_err = Some(err.clone());
@@ -258,7 +310,7 @@ async fn run_obs_receiver_loop(
                             );
                         } else {
                             same_err_count = same_err_count.saturating_add(1);
-                            if same_err_count % 15 == 0 {
+                            if same_err_count.is_multiple_of(15) {
                                 obs_blog(
                                     OBS_LOG_WARNING,
                                     &format!(
@@ -281,8 +333,17 @@ async fn run_obs_receiver_loop(
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = reload_notify.notified() => continue,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            _ = reload_notify.notified() => {
+                backoff_secs = 2;
+                continue;
+            }
+            _ = visibility_notify.notified() => {
+                backoff_secs = 2;
+                continue;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
         }
     }
 }
@@ -296,6 +357,7 @@ fn resolve_server_addr(raw: &str) -> Result<SocketAddr, String> {
     {
         return Ok(addr);
     }
+    start_shared_mdns();
     if let Some(browser) = SHARED_BROWSER.read().as_ref() {
         for srv in browser.snapshot() {
             if srv.server_name.eq_ignore_ascii_case(raw)
@@ -308,14 +370,22 @@ fn resolve_server_addr(raw: &str) -> Result<SocketAddr, String> {
     Err(format!("invalid server address: {raw}"))
 }
 
+struct DecodeQueue {
+    frames: VecDeque<EncodedVideoFrame>,
+    closed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_single_session(
     source_ptr: &Arc<Mutex<usize>>,
     addr: SocketAddr,
     cfg: &ObsSourceConfig,
     cancel: &CancellationToken,
     reload_notify: &Arc<Notify>,
+    visible: &Arc<AtomicBool>,
+    visibility_notify: &Arc<Notify>,
     dims: &Arc<(AtomicU32, AtomicU32)>,
-) -> Result<(), String> {
+) -> Result<(), ObsSessionError> {
     let tofu = match ServerIdentity::default_config_dir() {
         Ok(dir) => TofuStore::open(dir.join("known_servers.json"))
             .unwrap_or_else(|_| TofuStore::in_memory()),
@@ -334,7 +404,12 @@ async fn stream_single_session(
             "OBS-ZeroCast",
             tofu,
             true,
-        ) => res.map_err(|e| e.to_string())?,
+        ) => res.map_err(|e| match e {
+            NetError::AuthRejected(_)
+            | NetError::CertFingerprintMismatch { .. }
+            | NetError::UntrustedServer { .. } => ObsSessionError::FatalAuth(e.to_string()),
+            other => ObsSessionError::Transient(other.to_string()),
+        })?,
     };
 
     let token = client.session.session_token;
@@ -344,7 +419,9 @@ async fn stream_single_session(
     } else {
         SocketAddr::from(([0, 0, 0, 0], 0))
     };
-    let udp = UdpTransport::bind(bind_addr).await.map_err(|e| e.to_string())?;
+    let udp = UdpTransport::bind(bind_addr)
+        .await
+        .map_err(|e| ObsSessionError::Transient(e.to_string()))?;
     udp.register_session(Arc::new(UdpSessionState::new_client(
         token,
         &client.session.udp_keys,
@@ -353,10 +430,27 @@ async fn stream_single_session(
 
     udp.send_feedback(token, &FeedbackPayload::ClientHelloHolePunch)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ObsSessionError::Transient(e.to_string()))?;
+
+    let effective_monitor_index = if !client.session.monitors.is_empty()
+        && (cfg.monitor_index as usize) >= client.session.monitors.len()
+    {
+        let fallback_idx = client.session.monitors[0].index;
+        obs_blog(
+            OBS_LOG_WARNING,
+            &format!(
+                "requested monitor={} exceeds server monitor count ({}); clamping to monitor={fallback_idx}",
+                cfg.monitor_index,
+                client.session.monitors.len()
+            ),
+        );
+        fallback_idx
+    } else {
+        cfg.monitor_index
+    };
 
     let stream_cfg = StreamConfig {
-        monitor_index: cfg.monitor_index,
+        monitor_index: effective_monitor_index,
         codec: cfg.codec,
         target_bitrate_kbps: cfg.bitrate_kbps,
         target_fps: cfg.fps,
@@ -365,22 +459,16 @@ async fn stream_single_session(
     };
     send_control_frame(&mut client.control_send, &ControlMessage::StartStream(stream_cfg))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ObsSessionError::Transient(e.to_string()))?;
 
     obs_blog(
         OBS_LOG_INFO,
         &format!(
-            "connected to ZeroCast Server {addr} (monitor={})",
-            cfg.monitor_index
+            "connected to ZeroCast Server {addr} (monitor={effective_monitor_index})"
         ),
     );
 
-    let d3d11_ctx = D3D11Context::default_hardware().map_err(|e| e.to_string())?;
-    let mut decoder = MfVideoDecoder::new(&d3d11_ctx, cfg.codec).map_err(|e| e.to_string())?;
-    let mut staging_reader = Nv12StagingReader::new(&d3d11_ctx);
-    let mut shared_gpu: Option<SharedGpuTexture> = None;
-    let mut shared_gs_tex: Option<*mut c_void> = None;
-    let mut logged_zero_copy_fallback = false;
+    let obs_api = get_obs_api();
     let mut audio_dec = if cfg.audio_enabled {
         OpusAudioDecoder::new().ok()
     } else {
@@ -390,7 +478,7 @@ async fn stream_single_session(
     let mut color_matrix = [0.0f32; 16];
     let mut color_range_min = [0.0f32; 3];
     let mut color_range_max = [1.0f32; 3];
-    if let Some(api) = get_obs_api() {
+    if let Some(api) = obs_api {
         unsafe {
             (api.video_format_get_parameters)(
                 VIDEO_CS_709,
@@ -402,105 +490,336 @@ async fn stream_single_session(
         }
     }
 
+    let received_frame = Arc::new(AtomicBool::new(false));
+    let decode_queue = Arc::new((
+        Mutex::new(DecodeQueue {
+            frames: VecDeque::with_capacity(2),
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let dec_queue_bg = decode_queue.clone();
+    let dec_codec = cfg.codec;
+    let dec_ptr = source_ptr.clone();
+    let dec_cancel = cancel.clone();
+    let dec_dims = dims.clone();
+    let dec_received = received_frame.clone();
+    let dec_handle = std::thread::Builder::new()
+        .name("zerocast-obs-dec".into())
+        .spawn(move || {
+            ensure_com_mta();
+            let d3d11_ctx = match D3D11Context::default_hardware() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = init_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+            let (mut decoder, mut using_software) = match MfVideoDecoder::new(&d3d11_ctx, dec_codec) {
+                Ok(d) => (d, false),
+                Err(hw_err) => {
+                    obs_blog(
+                        OBS_LOG_WARNING,
+                        &format!(
+                            "MfVideoDecoder HW init failed ({hw_err}); trying software MFT"
+                        ),
+                    );
+                    match MfVideoDecoder::new_software(&d3d11_ctx, dec_codec) {
+                        Ok(d) => (d, true),
+                        Err(err) => {
+                            let _ = init_tx.send(Err(err.to_string()));
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = init_tx.send(Ok(()));
+
+            let mut staging_reader = Nv12StagingReader::new(&d3d11_ctx);
+            let mut cpu = CpuNv12Frame::default();
+            let mut consecutive_decode_errors: u32 = 0;
+            let mut consecutive_staging_errors: u32 = 0;
+            let (lock, cvar) = &*dec_queue_bg;
+
+            loop {
+                let enc = {
+                    let mut q = lock.lock();
+                    while q.frames.is_empty() && !q.closed {
+                        cvar.wait(&mut q);
+                    }
+                    if let Some(frame) = q.frames.pop_front() {
+                        frame
+                    } else if q.closed {
+                        break;
+                    } else {
+                        continue;
+                    }
+                };
+
+                match decoder.decode_to_gpu(&enc) {
+                    Ok(gpu_frames) => {
+                        consecutive_decode_errors = 0;
+                        for gpu in gpu_frames {
+                            match staging_reader
+                                .read_nv12_into(&gpu.texture, 0, gpu.pts_us, &mut cpu)
+                            {
+                                Ok(()) => {
+                                    consecutive_staging_errors = 0;
+                                    if !dec_received.swap(true, Ordering::AcqRel) {
+                                        obs_blog(
+                                            OBS_LOG_INFO,
+                                            &format!(
+                                                "receiving video from {addr} ({}x{})",
+                                                cpu.width, cpu.height
+                                            ),
+                                        );
+                                    }
+                                    dec_dims.0.store(cpu.width, Ordering::Relaxed);
+                                    dec_dims.1.store(cpu.height, Ordering::Relaxed);
+                                    if let Some(api) = obs_api {
+                                        let mut obs_frame = ObsSourceFrame {
+                                            width: cpu.width,
+                                            height: cpu.height,
+                                            timestamp: unsafe { (api.os_gettime_ns)() },
+                                            format: VIDEO_FORMAT_NV12,
+                                            color_matrix,
+                                            full_range: false,
+                                            color_range_min,
+                                            color_range_max,
+                                            ..Default::default()
+                                        };
+                                        obs_frame.data[0] = cpu.y_plane.as_mut_ptr();
+                                        obs_frame.data[1] = cpu.uv_plane.as_mut_ptr();
+                                        obs_frame.linesize[0] = cpu.y_stride as u32;
+                                        obs_frame.linesize[1] = cpu.uv_stride as u32;
+                                        let guard = dec_ptr.lock();
+                                        if *guard != 0 && !dec_cancel.is_cancelled() {
+                                            unsafe {
+                                                (api.obs_source_output_video)(
+                                                    *guard as *mut ObsSource,
+                                                    &obs_frame,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    consecutive_staging_errors =
+                                        consecutive_staging_errors.saturating_add(1);
+                                    if consecutive_staging_errors == 1
+                                        || consecutive_staging_errors.is_multiple_of(30)
+                                    {
+                                        obs_blog(
+                                            OBS_LOG_WARNING,
+                                            &format!(
+                                                "NV12 staging read failed (x{consecutive_staging_errors}): {err}"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
+                        if consecutive_decode_errors == 1
+                            || consecutive_decode_errors.is_multiple_of(15)
+                        {
+                            obs_blog(
+                                OBS_LOG_WARNING,
+                                &format!(
+                                    "MF decode_to_gpu error (x{consecutive_decode_errors}, sw={using_software}): {err}"
+                                ),
+                            );
+                        }
+                        if !using_software && consecutive_decode_errors >= 5 {
+                            obs_blog(
+                                OBS_LOG_WARNING,
+                                "switching OBS video decoder to software MFT after consecutive errors",
+                            );
+                            match MfVideoDecoder::new_software(&d3d11_ctx, dec_codec) {
+                                Ok(sw) => {
+                                    decoder = sw;
+                                    using_software = true;
+                                    consecutive_decode_errors = 0;
+                                    dec_received.store(false, Ordering::Release);
+                                }
+                                Err(sw_err) => {
+                                    obs_blog(
+                                        OBS_LOG_ERROR,
+                                        &format!("OBS software decoder fallback failed: {sw_err}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .map_err(|e| ObsSessionError::Transient(format!("failed to spawn OBS decode thread: {e}")))?;
+
+    match init_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            {
+                let (lock, cvar) = &*decode_queue;
+                lock.lock().closed = true;
+                cvar.notify_all();
+            }
+            let _ = dec_handle.join();
+            return Err(ObsSessionError::Transient(err));
+        }
+        Err(_) => {
+            {
+                let (lock, cvar) = &*decode_queue;
+                lock.lock().closed = true;
+                cvar.notify_all();
+            }
+            let _ = dec_handle.join();
+            return Err(ObsSessionError::Transient(
+                "OBS decode thread exited during initialization".into(),
+            ));
+        }
+    }
+
     let mut reassembler = VideoReassembler::new();
+    let mut reassembler_err_count: u64 = 0;
+    let mut last_err_idr_req: Option<std::time::Instant> = None;
+    let mut session_err: Option<String> = None;
     let mut left_plane: Vec<f32> = Vec::with_capacity(960);
     let mut right_plane: Vec<f32> = Vec::with_capacity(960);
-    let mut received_frame = false;
     let mut idr_tick = tokio::time::interval(Duration::from_millis(500));
+    let mut hide_deadline: Option<tokio::time::Instant> = if !visible.load(Ordering::Acquire) {
+        Some(tokio::time::Instant::now() + Duration::from_secs(2))
+    } else {
+        None
+    };
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = reload_notify.notified() => break,
-            _ = idr_tick.tick(), if !received_frame => {
+            _ = visibility_notify.notified() => {
+                if !visible.load(Ordering::Acquire) {
+                    if hide_deadline.is_none() {
+                        hide_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                } else {
+                    hide_deadline = None;
+                }
+            }
+            _ = async {
+                if let Some(deadline) = hide_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if hide_deadline.is_some() => {
+                if !visible.load(Ordering::Acquire) {
+                    break;
+                }
+                hide_deadline = None;
+            }
+            _ = idr_tick.tick(), if !received_frame.load(Ordering::Acquire) => {
                 let _ = udp.send_feedback(token, &FeedbackPayload::ClientHelloHolePunch).await;
                 let _ = udp.send_feedback(token, &FeedbackPayload::RequestIdr { last_good_frame: 0 }).await;
                 let _ = send_control_frame(&mut client.control_send, &ControlMessage::RequestIdr { last_good_frame: 0 }).await;
             }
+            ctrl_in = recv_control_frame(&mut client.control_recv) => {
+                match ctrl_in {
+                    Ok(_) => {}
+                    Err(err) => {
+                        session_err = Some(format!("QUIC control channel closed: {err}"));
+                        break;
+                    }
+                }
+            }
             pkt = udp.recv_packet() => {
-                let (hdr, payload, _) = pkt.map_err(|e| e.to_string())?;
+                let (hdr, payload, _) = match pkt {
+                    Ok(p) => p,
+                    Err(err) => {
+                        session_err = Some(err.to_string());
+                        break;
+                    }
+                };
                 match hdr.packet_type {
                     UdpPacketType::VideoData | UdpPacketType::VideoFecParity => {
                         if payload.len() >= VideoChunkHeader::SIZE {
-                            let chunk_hdr = VideoChunkHeader::decode(&payload[..VideoChunkHeader::SIZE])
-                                .map_err(|e| e.to_string())?;
-                            let is_parity = hdr.packet_type == UdpPacketType::VideoFecParity;
-                            let out = reassembler
-                                .push_chunk(is_parity, chunk_hdr, &payload[VideoChunkHeader::SIZE..])
-                                .map_err(|e| e.to_string())?;
+                            let chunk_res = VideoChunkHeader::decode(&payload[..VideoChunkHeader::SIZE])
+                                .and_then(|chunk_hdr| {
+                                    let is_parity = hdr.packet_type == UdpPacketType::VideoFecParity;
+                                    reassembler.push_chunk(
+                                        is_parity,
+                                        chunk_hdr,
+                                        &payload[VideoChunkHeader::SIZE..],
+                                    )
+                                });
 
-                            if let Some(last_good) = out.unrecoverable_loss {
-                                let _ = udp
-                                    .send_feedback(token, &FeedbackPayload::RequestIdr { last_good_frame: last_good })
-                                    .await;
-                            }
-                            if let Some(frame) = out.completed {
-                                let enc = EncodedVideoFrame {
-                                    frame_id: frame.frame_id,
-                                    pts_us: frame.pts_us,
-                                    is_keyframe: frame.is_keyframe,
-                                    codec: frame.codec,
-                                    data: frame.data.into(),
-                                };
-                                if let Ok(gpu_frames) = decoder.decode_to_gpu(&enc) {
-                                    for gpu in gpu_frames {
-                                        if cfg.zero_copy_gpu {
-                                            let zero_copy_ok = try_update_shared_gpu(
-                                                &d3d11_ctx,
-                                                &gpu.texture,
-                                                gpu.width,
-                                                gpu.height,
-                                                &mut shared_gpu,
-                                                &mut shared_gs_tex,
-                                            );
-                                            if !zero_copy_ok && !logged_zero_copy_fallback {
-                                                logged_zero_copy_fallback = true;
-                                                obs_blog(
-                                                    OBS_LOG_WARNING,
-                                                    "zero-copy GPU shared texture unavailable; falling back to NV12 staging output",
-                                                );
+                            match chunk_res {
+                                Ok(out) => {
+                                    if let Some(last_good) = out.unrecoverable_loss {
+                                        let _ = udp
+                                            .send_feedback(
+                                                token,
+                                                &FeedbackPayload::RequestIdr {
+                                                    last_good_frame: last_good,
+                                                },
+                                            )
+                                            .await;
+                                    }
+                                    if let Some(frame) = out.completed {
+                                        let enc = EncodedVideoFrame {
+                                            frame_id: frame.frame_id,
+                                            pts_us: frame.pts_us,
+                                            is_keyframe: frame.is_keyframe,
+                                            codec: frame.codec,
+                                            data: frame.data.into(),
+                                        };
+                                        let (lock, cvar) = &*decode_queue;
+                                        let mut q = lock.lock();
+                                        if !q.closed {
+                                            if enc.is_keyframe {
+                                                q.frames.clear();
+                                            } else if q.frames.len() >= 2 {
+                                                q.frames.pop_front();
                                             }
+                                            q.frames.push_back(enc);
+                                            cvar.notify_one();
                                         }
-                                        if let Ok(mut cpu) = staging_reader.read_nv12(&gpu.texture, 0, gpu.pts_us) {
-                                            if !received_frame {
-                                                obs_blog(
-                                                    OBS_LOG_INFO,
-                                                    &format!(
-                                                        "receiving video from {addr} ({}x{})",
-                                                        cpu.width, cpu.height
-                                                    ),
-                                                );
-                                            }
-                                            received_frame = true;
-                                            dims.0.store(cpu.width, Ordering::Relaxed);
-                                            dims.1.store(cpu.height, Ordering::Relaxed);
-                                            if let Some(api) = get_obs_api() {
-                                                let mut obs_frame = ObsSourceFrame {
-                                                    width: cpu.width,
-                                                    height: cpu.height,
-                                                    timestamp: unsafe { (api.os_gettime_ns)() },
-                                                    format: VIDEO_FORMAT_NV12,
-                                                    color_matrix,
-                                                    full_range: false,
-                                                    color_range_min,
-                                                    color_range_max,
-                                                    ..Default::default()
-                                                };
-                                                obs_frame.data[0] = cpu.y_plane.as_mut_ptr();
-                                                obs_frame.data[1] = cpu.uv_plane.as_mut_ptr();
-                                                obs_frame.linesize[0] = cpu.y_stride as u32;
-                                                obs_frame.linesize[1] = cpu.uv_stride as u32;
-                                                let guard = source_ptr.lock();
-                                                if *guard != 0 && !cancel.is_cancelled() {
-                                                    unsafe {
-                                                        (api.obs_source_output_video)(
-                                                            *guard as *mut ObsSource,
-                                                            &obs_frame,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    reassembler_err_count = reassembler_err_count.saturating_add(1);
+                                    if reassembler_err_count == 1
+                                        || reassembler_err_count.is_multiple_of(20)
+                                    {
+                                        obs_blog(
+                                            OBS_LOG_WARNING,
+                                            &format!(
+                                                "video reassembler error (x{reassembler_err_count}); resetting and requesting IDR: {err}"
+                                            ),
+                                        );
+                                    }
+                                    reassembler.reset();
+                                    let should_req = last_err_idr_req
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+                                    if should_req {
+                                        last_err_idr_req = Some(std::time::Instant::now());
+                                        let _ = udp
+                                            .send_feedback(
+                                                token,
+                                                &FeedbackPayload::RequestIdr {
+                                                    last_good_frame: 0,
+                                                },
+                                            )
+                                            .await;
+                                        let _ = send_control_frame(
+                                            &mut client.control_send,
+                                            &ControlMessage::RequestIdr {
+                                                last_good_frame: 0,
+                                            },
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -509,7 +828,7 @@ async fn stream_single_session(
                     UdpPacketType::AudioOpus => {
                         if let Some(dec) = &mut audio_dec
                             && payload.len() > AudioOpusHeader::SIZE
-                            && let Ok(pcm) = dec.decode_frame(&payload[AudioOpusHeader::SIZE..])
+                            && let Ok(pcm) = dec.decode_frame_ref(&payload[AudioOpusHeader::SIZE..])
                         {
                             let frames = pcm.len() / 2;
                             if frames > 0 {
@@ -519,7 +838,7 @@ async fn stream_single_session(
                                     left_plane.push(pair[0]);
                                     right_plane.push(pair[1]);
                                 }
-                                if let Some(api) = get_obs_api() {
+                                if let Some(api) = obs_api {
                                     let mut audio = ObsSourceAudio {
                                         frames: frames as u32,
                                         speakers: SPEAKERS_STEREO,
@@ -549,84 +868,19 @@ async fn stream_single_session(
         }
     }
 
-    if let Some(gs_tex) = shared_gs_tex.take()
-        && let Some(api) = get_obs_api()
-        && let (Some(enter), Some(leave), Some(destroy)) = (
-            api.obs_enter_graphics,
-            api.obs_leave_graphics,
-            api.gs_texture_destroy,
-        )
     {
-        unsafe {
-            enter();
-            destroy(gs_tex);
-            leave();
-        }
+        let (lock, cvar) = &*decode_queue;
+        lock.lock().closed = true;
+        cvar.notify_all();
     }
+    let _ = dec_handle.join();
 
     let _ = send_control_frame(&mut client.control_send, &ControlMessage::StopStream).await;
     client.connection.close(0u32.into(), b"obs-stop");
+    if let Some(err) = session_err {
+        return Err(ObsSessionError::Transient(err));
+    }
     Ok(())
-}
-
-fn try_update_shared_gpu(
-    ctx: &D3D11Context,
-    nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
-    width: u32,
-    height: u32,
-    shared_gpu: &mut Option<SharedGpuTexture>,
-    shared_gs_tex: &mut Option<*mut c_void>,
-) -> bool {
-    let Some(api) = get_obs_api() else {
-        return false;
-    };
-    let (Some(enter), Some(leave), Some(open_shared)) = (
-        api.obs_enter_graphics,
-        api.obs_leave_graphics,
-        api.gs_texture_open_shared,
-    ) else {
-        return false;
-    };
-
-    let recreate = shared_gpu
-        .as_ref()
-        .is_none_or(|s| s.width() != width || s.height() != height);
-    if recreate {
-        if let Some(old_gs) = shared_gs_tex.take()
-            && let Some(destroy) = api.gs_texture_destroy
-        {
-            unsafe {
-                enter();
-                destroy(old_gs);
-                leave();
-            }
-        }
-        match SharedGpuTexture::new(ctx, width, height) {
-            Ok(s) => *shared_gpu = Some(s),
-            Err(_) => return false,
-        }
-    }
-
-    let Some(shared) = shared_gpu.as_mut() else {
-        return false;
-    };
-    if shared.copy_from_nv12_to_shared_bgra(nv12_tex).is_err() {
-        return false;
-    }
-
-    if shared_gs_tex.is_none() {
-        let gs_ptr = unsafe {
-            enter();
-            let ptr = open_shared(shared.shared_handle());
-            leave();
-            ptr
-        };
-        if gs_ptr.is_null() {
-            return false;
-        }
-        *shared_gs_tex = Some(gs_ptr);
-    }
-    true
 }
 
 // ---- OBS Source Callbacks ----
@@ -667,6 +921,7 @@ unsafe extern "C" fn obs_destroy(data: *mut c_void) {
         let mut boxed: Box<ZeroCastObsSource> = unsafe { Box::from_raw(data.cast()) };
         boxed.cancel.cancel();
         boxed.reload_notify.notify_waiters();
+        boxed.visibility_notify.notify_waiters();
         if let Some(rx) = boxed.done_rx.lock().take() {
             let _ = rx.recv_timeout(Duration::from_millis(1500));
         }
@@ -752,6 +1007,40 @@ unsafe extern "C" fn obs_update(data: *mut c_void, settings: *mut ObsData) {
     }
 }
 
+unsafe extern "C" fn obs_show(data: *mut c_void) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            return;
+        }
+        let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
+        if !src.visible.swap(true, Ordering::AcqRel) {
+            src.visibility_notify.notify_one();
+        }
+    })) {
+        obs_blog(
+            OBS_LOG_ERROR,
+            &format!("panic in obs_show: {}", format_panic_payload(payload)),
+        );
+    }
+}
+
+unsafe extern "C" fn obs_hide(data: *mut c_void) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if data.is_null() {
+            return;
+        }
+        let src = unsafe { &*(data.cast::<ZeroCastObsSource>()) };
+        if src.visible.swap(false, Ordering::AcqRel) {
+            src.visibility_notify.notify_one();
+        }
+    })) {
+        obs_blog(
+            OBS_LOG_ERROR,
+            &format!("panic in obs_hide: {}", format_panic_payload(payload)),
+        );
+    }
+}
+
 unsafe extern "C" fn obs_get_defaults(settings: *mut ObsData) {
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(api) = get_obs_api() else {
@@ -775,7 +1064,6 @@ unsafe extern "C" fn obs_get_defaults(settings: *mut ObsData) {
             (api.obs_data_set_default_bool)(settings, KEY_AUDIO.as_ptr(), true);
             (api.obs_data_set_default_int)(settings, KEY_BITRATE.as_ptr(), 25_000);
             (api.obs_data_set_default_int)(settings, KEY_FPS.as_ptr(), 60);
-            (api.obs_data_set_default_bool)(settings, KEY_ZERO_COPY.as_ptr(), false);
         }
     })) {
         obs_blog(
@@ -791,6 +1079,7 @@ unsafe extern "C" fn obs_get_properties(_data: *mut c_void) -> *mut ObsPropertie
             return std::ptr::null_mut();
         };
         unsafe {
+            start_shared_mdns();
             let props = (api.obs_properties_create)();
             let server_list = (api.obs_properties_add_list)(
                 props,
@@ -858,11 +1147,6 @@ unsafe extern "C" fn obs_get_properties(_data: *mut c_void) -> *mut ObsPropertie
                 KEY_AUDIO.as_ptr(),
                 c"Capture Server Audio (WASAPI Opus)".as_ptr(),
             );
-            (api.obs_properties_add_bool)(
-                props,
-                KEY_ZERO_COPY.as_ptr(),
-                c"Zero-Copy GPU Shared Texture (Same Adapter)".as_ptr(),
-            );
             props
         }
     })) {
@@ -893,6 +1177,8 @@ pub fn build_source_info() -> ObsSourceInfo {
         get_defaults: Some(obs_get_defaults),
         get_properties: Some(obs_get_properties),
         update: Some(obs_update),
+        show: Some(obs_show),
+        hide: Some(obs_hide),
         icon_type: OBS_ICON_TYPE_DESKTOP_CAPTURE,
         ..Default::default()
     }

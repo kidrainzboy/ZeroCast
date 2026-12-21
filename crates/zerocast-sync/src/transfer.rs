@@ -1,6 +1,6 @@
 use std::{
-    fs::OpenOptions,
-    io::{Read, Seek, SeekFrom, Write},
+    fs::{File, OpenOptions},
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -9,10 +9,10 @@ use zerocast_net::BandwidthGovernor;
 use tracing::{debug, info};
 
 use crate::{
-    SyncError, TRANSFER_STREAM_MAGIC, TransferMessage, atomic_replace_file,
-    chunker::read_chunk_slice,
+    DEFAULT_CHUNK_SIZE, SyncError, TRANSFER_STREAM_MAGIC, TransferMessage, atomic_replace_file,
+    chunker::{read_chunk_into, verify_manifest_chunks_contiguous},
     hash_file_chunks,
-    wire::{recv_sync_frame, send_sync_frame},
+    wire::{recv_sync_frame_with_buf, send_sync_frame_with_buf},
 };
 
 #[derive(Debug, Clone)]
@@ -42,7 +42,11 @@ where
         .ok_or_else(|| SyncError::TransferFailed("invalid file name".into()))?
         .to_string();
 
-    let manifest = hash_file_chunks(file_path, &file_name, 1)?;
+    let hash_path = file_path.to_path_buf();
+    let hash_name = file_name.clone();
+    let manifest = tokio::task::spawn_blocking(move || hash_file_chunks(&hash_path, &hash_name, 1))
+        .await
+        .map_err(|e| SyncError::TransferFailed(format!("hash task failed: {e}")))??;
     let total_chunks = manifest.chunks.len();
     let total_bytes = manifest.size;
 
@@ -55,7 +59,9 @@ where
         .await
         .map_err(|e| zerocast_net::NetError::QuicTransport(e.to_string()))?;
 
-    send_sync_frame(
+    let mut wire_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE + 256);
+
+    send_sync_frame_with_buf(
         &mut send,
         &TransferMessage::Offer {
             transfer_id: transfer_id.to_string(),
@@ -63,10 +69,11 @@ where
             manifest: manifest.clone(),
         },
         governor,
+        &mut wire_buf,
     )
     .await?;
 
-    let missing_indices = match recv_sync_frame::<TransferMessage>(&mut recv).await? {
+    let missing_indices = match recv_sync_frame_with_buf::<TransferMessage>(&mut recv, &mut wire_buf).await? {
         TransferMessage::ResumePlan {
             missing_chunk_indices,
             ..
@@ -97,32 +104,40 @@ where
     };
     on_progress(&progress);
 
-    for idx in missing_indices {
-        let chunk = manifest
-            .chunks
-            .get(idx as usize)
-            .ok_or_else(|| SyncError::TransferFailed(format!("bad chunk index {idx}")))?;
-        let data = read_chunk_slice(file_path, chunk.offset, chunk.len)?;
-        let len = data.len() as u64;
+    if !missing_indices.is_empty() {
+        let mut file = File::open(file_path)?;
+        let mut chunk_msg = TransferMessage::ChunkData {
+            transfer_id: transfer_id.to_string(),
+            chunk_index: 0,
+            data: Vec::with_capacity(DEFAULT_CHUNK_SIZE),
+        };
 
-        send_sync_frame(
-            &mut send,
-            &TransferMessage::ChunkData {
-                transfer_id: transfer_id.to_string(),
-                chunk_index: idx,
-                data,
-            },
-            governor,
-        )
-        .await?;
+        for idx in missing_indices {
+            let chunk = manifest
+                .chunks
+                .get(idx as usize)
+                .ok_or_else(|| SyncError::TransferFailed(format!("bad chunk index {idx}")))?;
+            let len = match &mut chunk_msg {
+                TransferMessage::ChunkData {
+                    chunk_index, data, ..
+                } => {
+                    *chunk_index = idx;
+                    read_chunk_into(&mut file, chunk.offset, chunk.len, data)?;
+                    data.len() as u64
+                }
+                _ => unreachable!(),
+            };
 
-        chunks_sent += 1;
-        progress.transferred_bytes += len;
-        progress.chunks_sent = chunks_sent;
-        on_progress(&progress);
+            send_sync_frame_with_buf(&mut send, &chunk_msg, governor, &mut wire_buf).await?;
+
+            chunks_sent += 1;
+            progress.transferred_bytes += len;
+            progress.chunks_sent = chunks_sent;
+            on_progress(&progress);
+        }
     }
 
-    match recv_sync_frame::<TransferMessage>(&mut recv).await? {
+    match recv_sync_frame_with_buf::<TransferMessage>(&mut recv, &mut wire_buf).await? {
         TransferMessage::Complete { verified: true, .. } => {
             let _ = send.finish();
             info!(%file_name, chunks_sent, total_chunks, "resumable transfer completed");
@@ -161,18 +176,20 @@ where
 {
     std::fs::create_dir_all(dest_dir)?;
 
-    let (transfer_id, file_name, manifest) = match recv_sync_frame::<TransferMessage>(recv).await? {
-        TransferMessage::Offer {
-            transfer_id,
-            file_name,
-            manifest,
-        } => (transfer_id, file_name, manifest),
-        other => {
-            return Err(SyncError::TransferFailed(format!(
-                "expected Offer, got {other:?}"
-            )));
-        }
-    };
+    let mut wire_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE + 256);
+    let (transfer_id, file_name, manifest) =
+        match recv_sync_frame_with_buf::<TransferMessage>(recv, &mut wire_buf).await? {
+            TransferMessage::Offer {
+                transfer_id,
+                file_name,
+                manifest,
+            } => (transfer_id, file_name, manifest),
+            other => {
+                return Err(SyncError::TransferFailed(format!(
+                    "expected Offer, got {other:?}"
+                )));
+            }
+        };
 
     let safe_name = Path::new(&file_name)
         .file_name()
@@ -180,24 +197,38 @@ where
         .ok_or_else(|| SyncError::InvalidPath(file_name.clone()))?
         .to_string();
 
+    if !verify_manifest_chunks_contiguous(&manifest) {
+        let _ = send_sync_frame_with_buf(
+            send,
+            &TransferMessage::Error {
+                transfer_id,
+                reason: format!("invalid manifest chunk layout for {safe_name}"),
+            },
+            governor,
+            &mut wire_buf,
+        )
+        .await;
+        return Err(SyncError::IntegrityMismatch(safe_name));
+    }
+
     let final_path = dest_dir.join(&safe_name);
     let part_path = dest_dir.join(format!("{safe_name}.zerocast.part"));
 
     // Inspect any existing .part file to skip already-valid chunks on resume.
+    let mut verified_chunks = vec![false; manifest.chunks.len()];
     let mut missing = Vec::new();
     if part_path.exists() {
         let mut part_file = OpenOptions::new().read(true).open(&part_path)?;
         let part_len = part_file.metadata()?.len();
+        let mut chunk_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE);
         for chunk in &manifest.chunks {
             let end = chunk.offset + chunk.len as u64;
-            if part_len >= end {
-                let mut buf = vec![0u8; chunk.len as usize];
-                part_file.seek(SeekFrom::Start(chunk.offset))?;
-                if part_file.read_exact(&mut buf).is_ok()
-                    && *blake3::hash(&buf).as_bytes() == chunk.blake3_hash
-                {
-                    continue;
-                }
+            if part_len >= end
+                && read_chunk_into(&mut part_file, chunk.offset, chunk.len, &mut chunk_buf).is_ok()
+                && *blake3::hash(&chunk_buf).as_bytes() == chunk.blake3_hash
+            {
+                verified_chunks[chunk.index as usize] = true;
+                continue;
             }
             missing.push(chunk.index);
         }
@@ -224,17 +255,18 @@ where
 
     debug!(%safe_name, missing_count, total = manifest.chunks.len(), "sending ResumePlan");
 
-    send_sync_frame(
+    send_sync_frame_with_buf(
         send,
         &TransferMessage::ResumePlan {
             transfer_id: transfer_id.clone(),
             missing_chunk_indices: missing.clone(),
         },
         governor,
+        &mut wire_buf,
     )
     .await?;
 
-    {
+    let actual_size = {
         let mut part_file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -244,7 +276,7 @@ where
         part_file.set_len(manifest.size)?;
 
         for _ in 0..missing_count {
-            match recv_sync_frame::<TransferMessage>(recv).await? {
+            match recv_sync_frame_with_buf::<TransferMessage>(recv, &mut wire_buf).await? {
                 TransferMessage::ChunkData {
                     chunk_index, data, ..
                 } => {
@@ -260,6 +292,7 @@ where
                     }
                     part_file.seek(SeekFrom::Start(expected.offset))?;
                     part_file.write_all(&data)?;
+                    verified_chunks[chunk_index as usize] = true;
                     progress.chunks_sent += 1;
                     progress.transferred_bytes += data.len() as u64;
                     on_progress(&progress);
@@ -275,30 +308,32 @@ where
             }
         }
         part_file.flush()?;
-    }
+        part_file.metadata()?.len()
+    };
 
-    let verified_manifest = hash_file_chunks(&part_path, &safe_name, manifest.revision)?;
-    if verified_manifest.blake3_root != manifest.blake3_root {
-        let _ = send_sync_frame(
+    if actual_size != manifest.size || !verified_chunks.iter().all(|&v| v) {
+        let _ = send_sync_frame_with_buf(
             send,
             &TransferMessage::Complete {
                 transfer_id,
                 verified: false,
             },
             governor,
+            &mut wire_buf,
         )
         .await;
         return Err(SyncError::IntegrityMismatch(safe_name));
     }
 
     atomic_replace_file(&part_path, &final_path)?;
-    send_sync_frame(
+    send_sync_frame_with_buf(
         send,
         &TransferMessage::Complete {
             transfer_id,
             verified: true,
         },
         governor,
+        &mut wire_buf,
     )
     .await?;
 

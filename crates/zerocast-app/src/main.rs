@@ -52,6 +52,23 @@ struct HubWindow {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     next_repaint_at: Option<Instant>,
+    hidden: bool,
+}
+
+impl HubWindow {
+    fn is_renderable(&self) -> bool {
+        if self.hidden || self.window.is_minimized() == Some(true) {
+            return false;
+        }
+        let sz = self.window.inner_size();
+        sz.width > 0 && sz.height > 0
+    }
+
+    fn request_redraw_if_visible(&self) {
+        if self.is_renderable() {
+            self.window.request_redraw();
+        }
+    }
 }
 
 struct RemoteWindow {
@@ -67,9 +84,27 @@ struct RemoteWindow {
     next_repaint_at: Option<Instant>,
     base_request: ConnectRequest,
     last_title_name: String,
+    ui_dirty: bool,
+    last_ui_refresh: Instant,
+    cached_primitives: Vec<egui::ClippedPrimitive>,
+    cached_pixels_per_point: f32,
 }
 
 impl RemoteWindow {
+    fn is_renderable(&self) -> bool {
+        if self.window.is_minimized() == Some(true) {
+            return false;
+        }
+        let sz = self.window.inner_size();
+        sz.width > 0 && sz.height > 0
+    }
+
+    fn request_redraw_if_visible(&self) {
+        if self.is_renderable() {
+            self.window.request_redraw();
+        }
+    }
+
     fn apply_mouse_lock(&mut self, locked: bool) {
         self.ui_state.mouse_locked = locked;
         if locked {
@@ -85,6 +120,8 @@ impl RemoteWindow {
         if self.hwnd != 0 {
             let _ = set_cursor_lock(self.hwnd, locked);
         }
+        self.ui_dirty = true;
+        self.request_redraw_if_visible();
     }
 
     fn apply_fullscreen(&mut self, fullscreen: bool) {
@@ -95,6 +132,7 @@ impl RemoteWindow {
         } else {
             self.window.set_fullscreen(None);
         }
+        self.ui_dirty = true;
     }
 }
 
@@ -108,6 +146,7 @@ struct ZeroCastApp {
     bridge: Option<SessionBridge>,
     tray: Option<SystemTrayState>,
     ui_state: AppUiState,
+    last_hub_visible: bool,
 }
 
 impl ZeroCastApp {
@@ -122,6 +161,23 @@ impl ZeroCastApp {
             bridge: None,
             tray: None,
             ui_state: AppUiState::default(),
+            last_hub_visible: true,
+        }
+    }
+
+    fn active_renderable_window_count(&self) -> usize {
+        let hub_vis = usize::from(self.hub.as_ref().is_some_and(|h| h.is_renderable()));
+        let rem_vis = self.remotes.values().filter(|rw| rw.is_renderable()).count();
+        hub_vis + rem_vis
+    }
+
+    fn sync_hub_visibility(&mut self) {
+        let vis = self.hub.as_ref().is_some_and(|h| h.is_renderable());
+        if vis != self.last_hub_visible {
+            self.last_hub_visible = vis;
+            if let Some(bridge) = &self.bridge {
+                bridge.set_hub_visible(vis);
+            }
         }
     }
 
@@ -231,6 +287,7 @@ impl ZeroCastApp {
             .ui_state
             .settings
             .has_custom_stream_settings(&req.server_key);
+        let scale_factor = window.scale_factor() as f32;
         let rw = RemoteWindow {
             session,
             window,
@@ -248,11 +305,15 @@ impl ZeroCastApp {
             next_repaint_at: None,
             base_request: req,
             last_title_name: title_name,
+            ui_dirty: true,
+            last_ui_refresh: Instant::now(),
+            cached_primitives: Vec::new(),
+            cached_pixels_per_point: scale_factor,
         };
         self.remotes.insert(wid, rw);
         self.session_to_window.insert(sess_id, wid);
         if let Some(hub) = &self.hub {
-            hub.window.request_redraw();
+            hub.request_redraw_if_visible();
         }
     }
 
@@ -267,7 +328,7 @@ impl ZeroCastApp {
                 b.close_session(sid);
             }
             if let Some(hub) = &self.hub {
-                hub.window.request_redraw();
+                hub.request_redraw_if_visible();
             }
         }
     }
@@ -283,7 +344,7 @@ impl ZeroCastApp {
             b.close_all_sessions();
         }
         if let Some(hub) = &self.hub {
-            hub.window.request_redraw();
+            hub.request_redraw_if_visible();
         }
     }
 
@@ -293,14 +354,17 @@ impl ZeroCastApp {
         {
             match action {
                 TrayAction::Show => {
-                    if let Some(hub) = &self.hub {
+                    if let Some(hub) = &mut self.hub {
+                        hub.hidden = false;
                         hub.window.set_minimized(false);
                         hub.window.set_visible(true);
                         hub.window.focus_window();
                         hub.window.request_redraw();
                     }
+                    self.sync_hub_visibility();
                 }
                 TrayAction::Quit => {
+                    self.ui_state.flush_settings_now();
                     self.close_all_remote_windows();
                     if let Some(b) = &self.bridge {
                         b.shutdown();
@@ -312,20 +376,30 @@ impl ZeroCastApp {
     }
 
     fn handle_hub_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let has_renderable_remote = self.remotes.values().any(|rw| rw.is_renderable());
         let Some(hub) = &mut self.hub else {
             return;
         };
 
         let resp = hub.egui_state.on_window_event(&hub.window, &event);
         if resp.repaint {
-            hub.window.request_redraw();
+            hub.request_redraw_if_visible();
         }
 
         match event {
             WindowEvent::CloseRequested => {
+                self.ui_state.flush_settings_now();
                 if self.tray.is_some() {
                     // Hide Hub to System Tray so Server/Sync & open remote sessions stay active.
+                    hub.hidden = true;
+                    hub.next_repaint_at = None;
                     hub.window.set_visible(false);
+                    if self.last_hub_visible {
+                        self.last_hub_visible = false;
+                        if let Some(b) = &self.bridge {
+                            b.set_hub_visible(false);
+                        }
+                    }
                     return;
                 }
                 self.close_all_remote_windows();
@@ -338,11 +412,12 @@ impl ZeroCastApp {
                 if !self.ui_state.adhoc_files.contains(&path) {
                     self.ui_state.adhoc_files.push(path);
                 }
-                hub.window.request_redraw();
+                hub.request_redraw_if_visible();
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
                     let _ = hub.renderer.resize(new_size.width, new_size.height);
+                    hub.request_redraw_if_visible();
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -350,9 +425,26 @@ impl ZeroCastApp {
                 if new_size.width > 0 && new_size.height > 0 {
                     let _ = hub.renderer.resize(new_size.width, new_size.height);
                 }
-                hub.window.request_redraw();
+                hub.request_redraw_if_visible();
+            }
+            WindowEvent::Occluded(false) => {
+                hub.request_redraw_if_visible();
             }
             WindowEvent::RedrawRequested => {
+                if !hub.is_renderable() {
+                    hub.next_repaint_at = None;
+                    if self.last_hub_visible {
+                        self.last_hub_visible = false;
+                        if let Some(b) = &self.bridge {
+                            b.set_hub_visible(false);
+                        }
+                    }
+                    return;
+                }
+                if has_renderable_remote && !hub.renderer.try_acquire_present_slot(0) {
+                    hub.next_repaint_at = Some(Instant::now() + Duration::from_millis(8));
+                    return;
+                }
                 let Some(bridge) = &self.bridge else {
                     return;
                 };
@@ -370,7 +462,7 @@ impl ZeroCastApp {
                     .map(|v| v.repaint_delay)
                     .unwrap_or(Duration::MAX);
                 hub.next_repaint_at = if delay < Duration::from_secs(60) {
-                    Some(Instant::now() + delay.max(Duration::from_millis(8)))
+                    Some(Instant::now() + delay.max(Duration::from_millis(33)))
                 } else {
                     None
                 };
@@ -383,7 +475,7 @@ impl ZeroCastApp {
                 let render_res = hub.renderer.render_frame(
                     None,
                     0.0,
-                    self.ui_state.settings.vsync,
+                    true,
                     |device, context, screen_px| {
                         hub.painter
                             .upload_textures(device, context, &full_output.textures_delta)?;
@@ -423,10 +515,11 @@ impl ZeroCastApp {
                 }
 
                 if ui_actions.new_language.is_some() || ui_actions.new_theme_mode.is_some() {
-                    for rw in self.remotes.values() {
+                    for rw in self.remotes.values_mut() {
                         if let Some(mode) = ui_actions.new_theme_mode {
                             theme::apply_theme_mode(&rw.egui_ctx, mode);
                         }
+                        rw.ui_dirty = true;
                         rw.window.request_redraw();
                     }
                 }
@@ -477,10 +570,12 @@ impl ZeroCastApp {
             rw.base_request.auto_reconnect = new_cfg.auto_reconnect;
             rw.session.reconnect(rw.base_request.clone());
         }
+        rw.ui_dirty = true;
         rw.window.request_redraw();
     }
 
     fn handle_remote_event(&mut self, window_id: WindowId, event: WindowEvent) {
+        let multi_window = self.active_renderable_window_count() > 1;
         let mut close_this_window = false;
         let mut sync_vsync = None;
         let mut save_stream_cfg: Option<(String, String, u32, ServerStreamSettings)> = None;
@@ -492,11 +587,46 @@ impl ZeroCastApp {
                 return;
             };
 
-            let resp = rw.egui_state.on_window_event(&rw.window, &event);
-            let egui_consumed = resp.consumed && !rw.ui_state.mouse_locked;
-            if resp.repaint {
-                rw.window.request_redraw();
-            }
+            let bypass_egui_input = rw.ui_state.mouse_locked
+                && !rw.ui_state.stream_dialog_open
+                && matches!(
+                    &event,
+                    WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::ModifiersChanged(_)
+                        | WindowEvent::CursorMoved { .. }
+                        | WindowEvent::CursorEntered { .. }
+                        | WindowEvent::CursorLeft { .. }
+                        | WindowEvent::MouseInput { .. }
+                        | WindowEvent::MouseWheel { .. }
+                        | WindowEvent::AxisMotion { .. }
+                        | WindowEvent::Ime(_)
+                );
+            let egui_consumed = if bypass_egui_input {
+                false
+            } else {
+                let resp = rw.egui_state.on_window_event(&rw.window, &event);
+                if resp.repaint {
+                    rw.ui_dirty = true;
+                    rw.request_redraw_if_visible();
+                } else {
+                    match &event {
+                        WindowEvent::RedrawRequested => {}
+                        WindowEvent::CursorMoved { position, .. } => {
+                            if !rw.ui_state.mouse_locked
+                                && (rw.ui_state.hud_hover_open
+                                    || rw.ui_state.hud_pinned
+                                    || position.y <= 36.0)
+                            {
+                                rw.ui_dirty = true;
+                            }
+                        }
+                        _ => {
+                            rw.ui_dirty = true;
+                        }
+                    }
+                }
+                resp.consumed && !rw.ui_state.mouse_locked
+            };
 
             let is_connected = rw.session.is_connected();
 
@@ -513,6 +643,7 @@ impl ZeroCastApp {
                 WindowEvent::Resized(new_size) => {
                     if new_size.width > 0 && new_size.height > 0 {
                         let _ = rw.renderer.resize(new_size.width, new_size.height);
+                        rw.request_redraw_if_visible();
                     }
                 }
                 WindowEvent::ScaleFactorChanged { .. } => {
@@ -564,6 +695,7 @@ impl ZeroCastApp {
                                 rw.ui_state.hud_pinned = !rw.ui_state.hud_pinned;
                                 rw.ui_state.hud_hover_open = false;
                                 rw.ui_state.hud_hide_deadline = None;
+                                rw.ui_dirty = true;
                                 rw.window.request_redraw();
                                 return;
                             }
@@ -620,6 +752,17 @@ impl ZeroCastApp {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    if !rw.is_renderable() {
+                        rw.next_repaint_at = None;
+                        return;
+                    }
+                    if rw.ui_state.vsync
+                        && multi_window
+                        && !rw.renderer.try_acquire_present_slot(0)
+                    {
+                        rw.next_repaint_at = Some(Instant::now() + Duration::from_millis(4));
+                        return;
+                    }
                     let cur_name = rw.session.display_name.read().clone();
                     if cur_name != rw.last_title_name {
                         rw.last_title_name = cur_name.clone();
@@ -627,35 +770,48 @@ impl ZeroCastApp {
                             .set_title(&format!("ZeroCast • {cur_name} ({})", rw.session.addr));
                     }
 
-                    let raw_input = rw.egui_state.take_egui_input(&rw.window);
+                    if rw.ui_state.hud_pinned
+                        && rw.last_ui_refresh.elapsed() >= Duration::from_millis(500)
+                    {
+                        rw.ui_dirty = true;
+                    }
+
                     let mut remote_actions = ui::RemoteFrameActions::default();
-                    let lang = self.ui_state.settings.language;
-                    let full_output = rw.egui_ctx.run_ui(raw_input, |ui| {
-                        remote_actions = draw_remote_window_ui(
-                            ui,
-                            &mut rw.ui_state,
-                            &rw.session,
-                            &rw.base_request,
-                            lang,
-                        );
-                    });
-                    rw.egui_state
-                        .handle_platform_output(&rw.window, full_output.platform_output);
+                    let mut textures_delta = None;
+                    if rw.ui_dirty || rw.cached_primitives.is_empty() {
+                        let raw_input = rw.egui_state.take_egui_input(&rw.window);
+                        let lang = self.ui_state.settings.language;
+                        let full_output = rw.egui_ctx.run_ui(raw_input, |ui| {
+                            remote_actions = draw_remote_window_ui(
+                                ui,
+                                &mut rw.ui_state,
+                                &rw.session,
+                                &rw.base_request,
+                                lang,
+                            );
+                        });
+                        rw.egui_state
+                            .handle_platform_output(&rw.window, full_output.platform_output);
 
-                    let delay = full_output
-                        .viewport_output
-                        .get(&egui::ViewportId::ROOT)
-                        .map(|v| v.repaint_delay)
-                        .unwrap_or(Duration::MAX);
-                    rw.next_repaint_at = if delay < Duration::from_secs(60) {
-                        Some(Instant::now() + delay.max(Duration::from_millis(8)))
-                    } else {
-                        None
-                    };
+                        let delay = full_output
+                            .viewport_output
+                            .get(&egui::ViewportId::ROOT)
+                            .map(|v| v.repaint_delay)
+                            .unwrap_or(Duration::MAX);
+                        rw.next_repaint_at = if delay < Duration::from_secs(60) {
+                            Some(Instant::now() + delay.max(Duration::from_millis(8)))
+                        } else {
+                            None
+                        };
 
-                    let primitives = rw
-                        .egui_ctx
-                        .tessellate(full_output.shapes, full_output.pixels_per_point);
+                        rw.cached_pixels_per_point = full_output.pixels_per_point;
+                        rw.cached_primitives = rw
+                            .egui_ctx
+                            .tessellate(full_output.shapes, full_output.pixels_per_point);
+                        rw.ui_dirty = false;
+                        rw.last_ui_refresh = Instant::now();
+                        textures_delta = Some(full_output.textures_delta);
+                    }
 
                     let is_connected = matches!(
                         *rw.session.state.read(),
@@ -670,7 +826,7 @@ impl ZeroCastApp {
                         .as_ref()
                         .map(|f| (&f.texture, f.width, f.height));
                     let top_inset_px = if rw.ui_state.hud_pinned {
-                        rw.ui_state.hud_pinned_height_pts * full_output.pixels_per_point
+                        rw.ui_state.hud_pinned_height_pts * rw.cached_pixels_per_point
                     } else {
                         0.0
                     };
@@ -680,16 +836,19 @@ impl ZeroCastApp {
                         top_inset_px,
                         rw.ui_state.vsync,
                         |device, context, screen_px| {
-                            rw.painter
-                                .upload_textures(device, context, &full_output.textures_delta)?;
+                            if let Some(delta) = textures_delta.as_ref() {
+                                rw.painter.upload_textures(device, context, delta)?;
+                            }
                             let res = rw.painter.paint(
                                 device,
                                 context,
                                 screen_px,
-                                full_output.pixels_per_point,
-                                &primitives,
+                                rw.cached_pixels_per_point,
+                                &rw.cached_primitives,
                             );
-                            rw.painter.free_textures(&full_output.textures_delta);
+                            if let Some(delta) = textures_delta.as_ref() {
+                                rw.painter.free_textures(delta);
+                            }
                             res
                         },
                     );
@@ -760,7 +919,7 @@ impl ZeroCastApp {
                 .update_saved_password_if_remembered(&addr_str, new_pw)
             && let Some(hub) = &self.hub
         {
-            hub.window.request_redraw();
+            hub.request_redraw_if_visible();
         }
         if let Some((display_name, addr_str, monitors, new_cfg)) = save_stream_cfg {
             self.ui_state.settings.set_server_stream_settings(
@@ -773,7 +932,7 @@ impl ZeroCastApp {
                 Self::apply_live_stream_settings_to_window(rw, new_cfg, true);
             }
             if let Some(hub) = &self.hub {
-                hub.window.request_redraw();
+                hub.request_redraw_if_visible();
             }
         } else if let Some((display_name, addr_str, monitors)) = reset_stream_cfg {
             self.ui_state.settings.set_server_stream_settings(
@@ -787,7 +946,7 @@ impl ZeroCastApp {
                 Self::apply_live_stream_settings_to_window(rw, default_cfg, false);
             }
             if let Some(hub) = &self.hub {
-                hub.window.request_redraw();
+                hub.request_redraw_if_visible();
             }
         } else if let Some((addr_str, display_name, monitors, has_custom, custom_cfg, v)) = sync_vsync
         {
@@ -800,10 +959,10 @@ impl ZeroCastApp {
                 );
             } else {
                 self.ui_state.settings.vsync = v;
-                self.ui_state.settings.save();
+                self.ui_state.mark_settings_dirty();
             }
             if let Some(hub) = &self.hub {
-                hub.window.request_redraw();
+                hub.request_redraw_if_visible();
             }
         }
         if close_this_window {
@@ -876,11 +1035,12 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         theme::setup_theme(&egui_ctx, self.ui_state.settings.theme_mode);
         let repaint_proxy = self.proxy.clone();
         egui_ctx.set_request_repaint_callback(move |info| {
-            if info.delay <= Duration::from_millis(8) {
+            if info.delay.is_zero() {
                 let _ = repaint_proxy.send_event(AppWakeup::HubRepaint);
             } else if info.delay < Duration::from_secs(60) {
-                let _ = repaint_proxy
-                    .send_event(AppWakeup::HubRepaintAt(Instant::now() + info.delay));
+                let _ = repaint_proxy.send_event(AppWakeup::HubRepaintAt(
+                    Instant::now() + info.delay.max(Duration::from_millis(33)),
+                ));
             }
         });
 
@@ -904,6 +1064,7 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
             egui_ctx,
             egui_state,
             next_repaint_at: None,
+            hidden: false,
         });
         self.bridge = Some(bridge);
         self.tray = tray;
@@ -915,24 +1076,36 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_tray(event_loop);
+        self.sync_hub_visibility();
         let now = Instant::now();
         let mut earliest: Option<Instant> = None;
 
-        if let Some(hub) = &mut self.hub
-            && let Some(at) = hub.next_repaint_at
-        {
-            if now >= at {
+        if let Some(due) = self.ui_state.flush_settings_if_due(Duration::from_millis(400)) {
+            earliest = Some(due);
+        }
+
+        if let Some(hub) = &mut self.hub {
+            if !hub.is_renderable() {
                 hub.next_repaint_at = None;
-                hub.window.request_redraw();
-            } else {
-                earliest = Some(earliest.map_or(at, |e| e.min(at)));
+            } else if let Some(at) = hub.next_repaint_at {
+                if now >= at {
+                    hub.next_repaint_at = None;
+                    hub.window.request_redraw();
+                } else {
+                    earliest = Some(earliest.map_or(at, |e| e.min(at)));
+                }
             }
         }
 
         for rw in self.remotes.values_mut() {
+            if !rw.is_renderable() {
+                rw.next_repaint_at = None;
+                continue;
+            }
             if let Some(at) = rw.next_repaint_at {
                 if now >= at {
                     rw.next_repaint_at = None;
+                    rw.ui_dirty = true;
                     rw.window.request_redraw();
                 } else {
                     earliest = Some(earliest.map_or(at, |e| e.min(at)));
@@ -950,37 +1123,49 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppWakeup) {
         match event {
             AppWakeup::HubRepaintAt(at) => {
-                if let Some(hub) = &mut self.hub {
+                if let Some(hub) = &mut self.hub
+                    && hub.is_renderable()
+                {
                     hub.next_repaint_at = Some(hub.next_repaint_at.map_or(at, |prev| prev.min(at)));
                 }
             }
             AppWakeup::HubStateChanged | AppWakeup::HubRepaint => {
                 if let Some(hub) = &self.hub {
-                    hub.window.request_redraw();
+                    hub.request_redraw_if_visible();
                 }
             }
             AppWakeup::SessionRepaintAt(sid, at) => {
                 if let Some(wid) = self.session_to_window.get(&sid)
                     && let Some(rw) = self.remotes.get_mut(wid)
+                    && rw.is_renderable()
                 {
                     rw.next_repaint_at = Some(rw.next_repaint_at.map_or(at, |prev| prev.min(at)));
                 }
             }
-            AppWakeup::SessionFrame(sid) | AppWakeup::SessionRepaint(sid) => {
+            AppWakeup::SessionFrame(sid) => {
                 if let Some(wid) = self.session_to_window.get(&sid)
                     && let Some(rw) = self.remotes.get(wid)
                 {
-                    rw.window.request_redraw();
+                    rw.request_redraw_if_visible();
+                }
+            }
+            AppWakeup::SessionRepaint(sid) => {
+                if let Some(wid) = self.session_to_window.get(&sid)
+                    && let Some(rw) = self.remotes.get_mut(wid)
+                {
+                    rw.ui_dirty = true;
+                    rw.request_redraw_if_visible();
                 }
             }
             AppWakeup::SessionStateChanged(sid) => {
                 if let Some(wid) = self.session_to_window.get(&sid)
-                    && let Some(rw) = self.remotes.get(wid)
+                    && let Some(rw) = self.remotes.get_mut(wid)
                 {
-                    rw.window.request_redraw();
+                    rw.ui_dirty = true;
+                    rw.request_redraw_if_visible();
                 }
                 if let Some(hub) = &self.hub {
-                    hub.window.request_redraw();
+                    hub.request_redraw_if_visible();
                 }
             }
         }

@@ -17,7 +17,8 @@ use windows::Win32::{
             D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
             ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-            ID3D11VideoProcessorEnumerator,
+            ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+            ID3D11VideoProcessorOutputView,
         },
         Dxgi::{
             Common::{
@@ -75,7 +76,7 @@ pub fn enable_per_monitor_dpi_awareness() {
 }
 
 /// CPU-accessible copy of an NV12 frame (used by tests and OBS staging output).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CpuNv12Frame {
     pub width: u32,
     pub height: u32,
@@ -207,17 +208,14 @@ fn query_monitor_refresh_hz(device_name: &[u16; 32]) -> Option<u32> {
     }
 }
 
-/// Queries the physical pixel dimensions of `monitor_index` via `EnumDisplaySettingsW`.
-pub fn monitor_physical_dimensions(monitor_index: u32) -> Option<(u32, u32)> {
-    let matched = find_monitor_adapter_and_output(monitor_index).ok()?;
-    let out_desc = unsafe { matched.output.GetDesc().ok()? };
+pub(crate) fn query_device_physical_dimensions(device_name: &[u16; 32]) -> Option<(u32, u32)> {
     unsafe {
         let mut devmode = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
         if EnumDisplaySettingsW(
-            PCWSTR(out_desc.DeviceName.as_ptr()),
+            PCWSTR(device_name.as_ptr()),
             ENUM_CURRENT_SETTINGS,
             &mut devmode,
         )
@@ -227,6 +225,16 @@ pub fn monitor_physical_dimensions(monitor_index: u32) -> Option<(u32, u32)> {
         {
             return Some((devmode.dmPelsWidth, devmode.dmPelsHeight));
         }
+    }
+    None
+}
+
+/// Queries the physical pixel dimensions of `monitor_index` via `EnumDisplaySettingsW`.
+pub fn monitor_physical_dimensions(monitor_index: u32) -> Option<(u32, u32)> {
+    let matched = find_monitor_adapter_and_output(monitor_index).ok()?;
+    let out_desc = unsafe { matched.output.GetDesc().ok()? };
+    if let Some(dims) = query_device_physical_dimensions(&out_desc.DeviceName) {
+        return Some(dims);
     }
     let rect = out_desc.DesktopCoordinates;
     let w = (rect.right - rect.left).max(2) as u32;
@@ -358,7 +366,9 @@ pub struct BgraToNv12Converter {
     context: ID3D11DeviceContext,
     width: u32,
     height: u32,
-    nv12_ring: [ID3D11Texture2D; 6],
+    nv12_ring: [ID3D11Texture2D; 3],
+    nv12_out_views: [ID3D11VideoProcessorOutputView; 3],
+    cached_in_view: Option<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     ring_idx: usize,
 }
 
@@ -420,9 +430,26 @@ impl BgraToNv12Converter {
                 create_nv12_vp_output(&ctx.device, width, height)?,
                 create_nv12_vp_output(&ctx.device, width, height)?,
                 create_nv12_vp_output(&ctx.device, width, height)?,
-                create_nv12_vp_output(&ctx.device, width, height)?,
-                create_nv12_vp_output(&ctx.device, width, height)?,
-                create_nv12_vp_output(&ctx.device, width, height)?,
+            ];
+            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
+                        MipSlice: 0,
+                    },
+                },
+            };
+            let create_out_view = |tex: &ID3D11Texture2D| -> Result<ID3D11VideoProcessorOutputView, MediaError> {
+                let mut ov = None;
+                video_device
+                    .CreateVideoProcessorOutputView(tex, &enumerator, &out_desc, Some(&mut ov))
+                    .map_err(|e| MediaError::Win32(format!("CreateVideoProcessorOutputView: {e}")))?;
+                ov.ok_or_else(|| MediaError::Win32("null VP output view".into()))
+            };
+            let nv12_out_views = [
+                create_out_view(&nv12_ring[0])?,
+                create_out_view(&nv12_ring[1])?,
+                create_out_view(&nv12_ring[2])?,
             ];
 
             Ok(Self {
@@ -435,6 +462,8 @@ impl BgraToNv12Converter {
                 width,
                 height,
                 nv12_ring,
+                nv12_out_views,
+                cached_in_view: None,
                 ring_idx: 0,
             })
         }
@@ -451,48 +480,41 @@ impl BgraToNv12Converter {
     /// Converts `bgra_tex` directly on the GPU and returns a reference to the reusable NV12 texture.
     pub fn convert(&mut self, bgra_tex: &ID3D11Texture2D) -> Result<&ID3D11Texture2D, MediaError> {
         unsafe {
-            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
+            let ptr = Interface::as_raw(bgra_tex) as usize;
+            let hit = matches!(&self.cached_in_view, Some((p, _, _)) if *p == ptr);
+            if !hit {
+                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
                     },
-                },
-            };
-            let mut in_view = None;
-            self.video_device
-                .CreateVideoProcessorInputView(
-                    bgra_tex,
-                    &self.enumerator,
-                    &in_desc,
-                    Some(&mut in_view),
-                )
-                .map_err(|e| MediaError::Win32(format!("CreateVideoProcessorInputView: {e}")))?;
-            let in_view = in_view.ok_or_else(|| MediaError::Win32("null VP input view".into()))?;
+                };
+                let mut in_view = None;
+                self.video_device
+                    .CreateVideoProcessorInputView(
+                        bgra_tex,
+                        &self.enumerator,
+                        &in_desc,
+                        Some(&mut in_view),
+                    )
+                    .map_err(|e| MediaError::Win32(format!("CreateVideoProcessorInputView: {e}")))?;
+                let in_view =
+                    in_view.ok_or_else(|| MediaError::Win32("null VP input view".into()))?;
+                self.cached_in_view = Some((ptr, bgra_tex.clone(), in_view));
+            }
+            let in_view = self
+                .cached_in_view
+                .as_ref()
+                .expect("cached")
+                .2
+                .clone();
 
-            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
-                        MipSlice: 0,
-                    },
-                },
-            };
             self.ring_idx = (self.ring_idx + 1) % self.nv12_ring.len();
-            let target_tex = &self.nv12_ring[self.ring_idx];
-            let mut out_view = None;
-            self.video_device
-                .CreateVideoProcessorOutputView(
-                    target_tex,
-                    &self.enumerator,
-                    &out_desc,
-                    Some(&mut out_view),
-                )
-                .map_err(|e| MediaError::Win32(format!("CreateVideoProcessorOutputView: {e}")))?;
-            let out_view =
-                out_view.ok_or_else(|| MediaError::Win32("null VP output view".into()))?;
+            let out_view = &self.nv12_out_views[self.ring_idx];
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -510,7 +532,7 @@ impl BgraToNv12Converter {
 
             let res = self.video_context.VideoProcessorBlt(
                 &self.processor,
-                &out_view,
+                out_view,
                 0,
                 std::slice::from_ref(&stream),
             );
@@ -624,6 +646,18 @@ impl Nv12StagingReader {
         src_subresource: u32,
         pts_us: u64,
     ) -> Result<CpuNv12Frame, MediaError> {
+        let mut frame = CpuNv12Frame::default();
+        self.read_nv12_into(src, src_subresource, pts_us, &mut frame)?;
+        Ok(frame)
+    }
+
+    pub fn read_nv12_into(
+        &mut self,
+        src: &ID3D11Texture2D,
+        src_subresource: u32,
+        pts_us: u64,
+        dst: &mut CpuNv12Frame,
+    ) -> Result<(), MediaError> {
         unsafe {
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             src.GetDesc(&mut src_desc);
@@ -670,20 +704,20 @@ impl Nv12StagingReader {
             let uv_rows = (h as usize) / 2;
             let uv_len = pitch * uv_rows;
 
-            let y_plane = std::slice::from_raw_parts(base, y_len).to_vec();
-            let uv_plane = std::slice::from_raw_parts(base.add(y_len), uv_len).to_vec();
+            dst.width = w;
+            dst.height = h;
+            dst.pts_us = pts_us;
+            dst.y_stride = pitch;
+            dst.uv_stride = pitch;
+            dst.y_plane.clear();
+            dst.y_plane
+                .extend_from_slice(std::slice::from_raw_parts(base, y_len));
+            dst.uv_plane.clear();
+            dst.uv_plane
+                .extend_from_slice(std::slice::from_raw_parts(base.add(y_len), uv_len));
 
             self.context.Unmap(staging_tex, 0);
-
-            Ok(CpuNv12Frame {
-                width: w,
-                height: h,
-                pts_us,
-                y_stride: pitch,
-                uv_stride: pitch,
-                y_plane,
-                uv_plane,
-            })
+            Ok(())
         }
     }
 }
@@ -695,7 +729,9 @@ pub struct SharedGpuTexture {
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    shared_tex: ID3D11Texture2D,
+    _shared_tex: ID3D11Texture2D,
+    out_view: ID3D11VideoProcessorOutputView,
+    cached_in_view: Option<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     shared_handle: u32,
     width: u32,
     height: u32,
@@ -780,13 +816,35 @@ impl SharedGpuTexture {
                 return Err(MediaError::Win32("GetSharedHandle returned null handle".into()));
             }
 
+            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
+                        MipSlice: 0,
+                    },
+                },
+            };
+            let mut out_view = None;
+            video_device
+                .CreateVideoProcessorOutputView(
+                    &shared_tex,
+                    &enumerator,
+                    &out_desc,
+                    Some(&mut out_view),
+                )
+                .map_err(|e| MediaError::Win32(format!("Shared VP OutputView: {e}")))?;
+            let out_view =
+                out_view.ok_or_else(|| MediaError::Win32("null shared VP output".into()))?;
+
             Ok(Self {
                 ctx: ctx.clone(),
                 video_device,
                 video_context,
                 enumerator,
                 processor,
-                shared_tex,
+                _shared_tex: shared_tex,
+                out_view,
+                cached_in_view: None,
                 shared_handle,
                 width,
                 height,
@@ -812,46 +870,38 @@ impl SharedGpuTexture {
         nv12_tex: &ID3D11Texture2D,
     ) -> Result<(), MediaError> {
         unsafe {
-            let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
+            let ptr = Interface::as_raw(nv12_tex) as usize;
+            let hit = matches!(&self.cached_in_view, Some((p, _, _)) if *p == ptr);
+            if !hit {
+                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
                     },
-                },
-            };
-            let mut in_view = None;
-            self.video_device
-                .CreateVideoProcessorInputView(
-                    nv12_tex,
-                    &self.enumerator,
-                    &in_desc,
-                    Some(&mut in_view),
-                )
-                .map_err(|e| MediaError::Win32(format!("Shared VP InputView: {e}")))?;
-            let in_view = in_view.ok_or_else(|| MediaError::Win32("null shared VP input".into()))?;
-
-            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
-                        MipSlice: 0,
-                    },
-                },
-            };
-            let mut out_view = None;
-            self.video_device
-                .CreateVideoProcessorOutputView(
-                    &self.shared_tex,
-                    &self.enumerator,
-                    &out_desc,
-                    Some(&mut out_view),
-                )
-                .map_err(|e| MediaError::Win32(format!("Shared VP OutputView: {e}")))?;
-            let out_view =
-                out_view.ok_or_else(|| MediaError::Win32("null shared VP output".into()))?;
+                };
+                let mut in_view = None;
+                self.video_device
+                    .CreateVideoProcessorInputView(
+                        nv12_tex,
+                        &self.enumerator,
+                        &in_desc,
+                        Some(&mut in_view),
+                    )
+                    .map_err(|e| MediaError::Win32(format!("Shared VP InputView: {e}")))?;
+                let in_view =
+                    in_view.ok_or_else(|| MediaError::Win32("null shared VP input".into()))?;
+                self.cached_in_view = Some((ptr, nv12_tex.clone(), in_view));
+            }
+            let in_view = self
+                .cached_in_view
+                .as_ref()
+                .expect("cached")
+                .2
+                .clone();
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -869,7 +919,7 @@ impl SharedGpuTexture {
 
             let res = self.video_context.VideoProcessorBlt(
                 &self.processor,
-                &out_view,
+                &self.out_view,
                 0,
                 std::slice::from_ref(&stream),
             );

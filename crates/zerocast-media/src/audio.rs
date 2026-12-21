@@ -10,13 +10,18 @@ use bytes::Bytes;
 use opus_pure::{Application, MAX_PACKET_BYTES, OpusDecoder, OpusEncoder};
 use tracing::{debug, warn};
 use windows::Win32::{
+    Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT},
     Media::Audio::{
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
         IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
         WAVEFORMATEXTENSIBLE, eConsole, eRender,
     },
-    System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
+    System::{
+        Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
+        Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+    },
 };
 
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: windows_core::GUID =
@@ -84,23 +89,50 @@ impl AudioEncoder for OpusAudioEncoder {
 /// Pure-Rust low-delay Opus decoder (48kHz stereo).
 pub struct OpusAudioDecoder {
     decoder: OpusDecoder,
+    scratch: Vec<f32>,
 }
 
 impl OpusAudioDecoder {
     pub fn new() -> Result<Self, MediaError> {
         let decoder = OpusDecoder::new(AUDIO_SAMPLE_RATE as i32, AUDIO_CHANNELS as usize)
             .map_err(|e| MediaError::AudioError(format!("OpusDecoder init failed: {e}")))?;
-        Ok(Self { decoder })
+        Ok(Self {
+            decoder,
+            scratch: vec![0.0f32; AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize * 2],
+        })
     }
 
     pub fn decode_frame(&mut self, packet: &[u8]) -> Result<Vec<f32>, MediaError> {
-        let mut out = vec![0.0f32; AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize * 2];
+        self.decode_frame_ref(packet).map(|pcm| pcm.to_vec())
+    }
+
+    /// Decodes `packet` into the internal reusable scratch buffer and returns the decoded slice.
+    pub fn decode_frame_ref(&mut self, packet: &[u8]) -> Result<&[f32], MediaError> {
+        let max_samples = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize * 2;
+        if self.scratch.len() < max_samples {
+            self.scratch.resize(max_samples, 0.0);
+        }
         let samples_per_ch = self
             .decoder
-            .decode(packet, AUDIO_FRAME_SAMPLES * 2, &mut out)
+            .decode(packet, AUDIO_FRAME_SAMPLES * 2, &mut self.scratch)
+            .map_err(|e| MediaError::AudioError(format!("opus decode failed: {e}")))?;
+        Ok(&self.scratch[..samples_per_ch * AUDIO_CHANNELS as usize])
+    }
+
+    /// Decodes `packet` directly into a caller-provided reusable buffer.
+    pub fn decode_frame_into(
+        &mut self,
+        packet: &[u8],
+        out: &mut Vec<f32>,
+    ) -> Result<(), MediaError> {
+        let max_samples = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize * 2;
+        out.resize(max_samples, 0.0);
+        let samples_per_ch = self
+            .decoder
+            .decode(packet, AUDIO_FRAME_SAMPLES * 2, out)
             .map_err(|e| MediaError::AudioError(format!("opus decode failed: {e}")))?;
         out.truncate(samples_per_ch * AUDIO_CHANNELS as usize);
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -131,9 +163,54 @@ fn make_f32_stereo_format() -> WAVEFORMATEXTENSIBLE {
     }
 }
 
+const SILENCE_HANGOVER_FRAMES: u32 = 20;
+const SILENCE_THRESHOLD: f32 = 1e-5;
+
+#[inline]
+fn is_silent_pcm(pcm: &[f32]) -> bool {
+    pcm.iter().all(|&s| s.abs() < SILENCE_THRESHOLD)
+}
+
+struct WinEvent(HANDLE);
+
+unsafe impl Send for WinEvent {}
+unsafe impl Sync for WinEvent {}
+
+impl WinEvent {
+    fn new() -> Result<Self, MediaError> {
+        unsafe {
+            let h = CreateEventW(None, false, false, None)?;
+            Ok(Self(h))
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+
+    fn wait(&self, timeout_ms: u32) -> u32 {
+        unsafe { WaitForSingleObject(self.0, timeout_ms).0 }
+    }
+}
+
+impl Drop for WinEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// Captures system playback audio via WASAPI shared-mode loopback (48kHz stereo f32).
 pub struct WasapiLoopbackCapture {
     stop_flag: Arc<AtomicBool>,
+    event: Arc<WinEvent>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -144,40 +221,61 @@ impl WasapiLoopbackCapture {
     {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_worker = stop_flag.clone();
+        let event = Arc::new(WinEvent::new()?);
+        let event_worker = event.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), MediaError>>(1);
 
         let handle = std::thread::Builder::new()
             .name("zerocast-wasapi-loopback".into())
             .spawn(move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let init = (|| -> Result<(IAudioClient, IAudioCaptureClient), MediaError> {
+                let init = (|| -> Result<(IAudioClient, IAudioCaptureClient, bool), MediaError> {
                     let enumerator: IMMDeviceEnumerator =
                         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
                     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-                    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
 
                     let fmt = make_f32_stereo_format();
-                    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                    let base_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
                         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                    // 30ms buffer in 100ns units
-                    client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        flags,
-                        300_000,
-                        0,
-                        &fmt.Format,
-                        None,
-                    )?;
+
+                    let ev_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                    // 30ms buffer in 100ns units; prefer event-driven callback, fall back to polling if driver rejects it.
+                    let (client, event_driven) = if ev_client
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            300_000,
+                            0,
+                            &fmt.Format,
+                            None,
+                        )
+                        .is_ok()
+                        && ev_client.SetEventHandle(event_worker.handle()).is_ok()
+                    {
+                        (ev_client, true)
+                    } else {
+                        drop(ev_client);
+                        let poll_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                        poll_client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            base_flags,
+                            300_000,
+                            0,
+                            &fmt.Format,
+                            None,
+                        )?;
+                        (poll_client, false)
+                    };
                     let capture: IAudioCaptureClient = client.GetService()?;
                     client.Start()?;
-                    Ok((client, capture))
+                    Ok((client, capture, event_driven))
                 })();
 
-                let (client, capture) = match init {
-                    Ok(pair) => {
+                let (client, capture, event_driven) = match init {
+                    Ok(triple) => {
                         let _ = ready_tx.send(Ok(()));
-                        pair
+                        triple
                     }
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
@@ -187,12 +285,22 @@ impl WasapiLoopbackCapture {
 
                 let frame_floats = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize;
                 let mut accum: Vec<f32> = Vec::with_capacity(frame_floats * 4);
+                let mut consecutive_silent_frames = 0u32;
                 let epoch = Instant::now();
 
                 while !stop_worker.load(Ordering::Relaxed) {
                     let mut packet_frames = capture.GetNextPacketSize().unwrap_or(0);
                     if packet_frames == 0 {
-                        std::thread::sleep(Duration::from_millis(3));
+                        if event_driven {
+                            let wait_res = event_worker.wait(100);
+                            if wait_res == WAIT_TIMEOUT.0
+                                && consecutive_silent_frames >= SILENCE_HANGOVER_FRAMES
+                            {
+                                accum.clear();
+                            }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                         continue;
                     }
 
@@ -207,8 +315,18 @@ impl WasapiLoopbackCapture {
                             break;
                         }
 
+                        let is_silent_flag = (flags & 0x2) != 0 || data_ptr.is_null();
+                        if is_silent_flag
+                            && consecutive_silent_frames >= SILENCE_HANGOVER_FRAMES
+                            && accum.is_empty()
+                        {
+                            let _ = capture.ReleaseBuffer(num_frames);
+                            packet_frames = capture.GetNextPacketSize().unwrap_or(0);
+                            continue;
+                        }
+
                         let float_count = num_frames as usize * AUDIO_CHANNELS as usize;
-                        if (flags & 0x2) != 0 || data_ptr.is_null() {
+                        if is_silent_flag {
                             // AUDCLNT_BUFFERFLAGS_SILENT
                             accum.resize(accum.len() + float_count, 0.0);
                         } else {
@@ -221,8 +339,19 @@ impl WasapiLoopbackCapture {
                         let _ = capture.ReleaseBuffer(num_frames);
 
                         while accum.len() >= frame_floats {
-                            let pts_us = epoch.elapsed().as_micros() as u64;
-                            on_chunk(&accum[..frame_floats], pts_us);
+                            let chunk = &accum[..frame_floats];
+                            if is_silent_pcm(chunk) {
+                                consecutive_silent_frames =
+                                    consecutive_silent_frames.saturating_add(1);
+                                if consecutive_silent_frames <= SILENCE_HANGOVER_FRAMES {
+                                    let pts_us = epoch.elapsed().as_micros() as u64;
+                                    on_chunk(chunk, pts_us);
+                                }
+                            } else {
+                                consecutive_silent_frames = 0;
+                                let pts_us = epoch.elapsed().as_micros() as u64;
+                                on_chunk(chunk, pts_us);
+                            }
                             accum.drain(..frame_floats);
                         }
 
@@ -231,13 +360,14 @@ impl WasapiLoopbackCapture {
                 }
 
                 let _ = client.Stop();
-                debug!("WASAPI loopback capture stopped");
+                debug!(event_driven, "WASAPI loopback capture stopped");
             })
             .map_err(|e| MediaError::AudioError(format!("spawn failed: {e}")))?;
 
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 stop_flag,
+                event,
                 handle: Some(handle),
             }),
             Ok(Err(err)) => {
@@ -255,6 +385,7 @@ impl WasapiLoopbackCapture {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.event.signal();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -340,5 +471,23 @@ impl Drop for WasapiAudioPlayer {
         unsafe {
             let _ = self.client.Stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_detector_and_reusable_opus_decode() {
+        assert!(is_silent_pcm(&[0.0, 1e-7, -5e-6]));
+        assert!(!is_silent_pcm(&[0.0, 0.01, -0.02]));
+
+        let mut enc = OpusAudioEncoder::new(64_000).unwrap();
+        let mut dec = OpusAudioDecoder::new().unwrap();
+        let pcm = vec![0.15f32; AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize];
+        let pkt = enc.encode_frame(&pcm, 10_000).unwrap();
+        let decoded = dec.decode_frame_ref(&pkt.data).unwrap();
+        assert_eq!(decoded.len(), AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize);
     }
 }

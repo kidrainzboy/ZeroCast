@@ -490,6 +490,8 @@ async fn named_pipe_ipc_roundtrip() {
                 active_streams: 2,
                 qos_limit_bps: Some(10_000_000),
                 sync_folders: 1,
+                elevated: true,
+                running_as_service: false,
             },
             _ => IpcResponse::Ok {
                 message: "ok".into(),
@@ -520,9 +522,89 @@ async fn named_pipe_ipc_roundtrip() {
             active_streams: 2,
             qos_limit_bps: Some(10_000_000),
             sync_folders: 1,
+            elevated: true,
+            running_as_service: false,
         }
     );
 
     cancel.cancel();
     let _ = server_task.await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn open_locked_pptx_defers_without_conflict_or_aborting_other_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir_a = TempDir::new().unwrap();
+    let dir_b = TempDir::new().unwrap();
+    let idx_a = Arc::new(SyncIndex::open_in_memory().unwrap());
+    let idx_b = Arc::new(SyncIndex::open_in_memory().unwrap());
+
+    let engine_a = FolderSyncEngine::new(
+        SyncFolderConfig {
+            folder_id: "office".into(),
+            root_dir: dir_a.path().to_path_buf(),
+            mode: SyncMode::TwoWay,
+            peer_name: "peer-a".into(),
+        },
+        idx_a,
+    )
+    .unwrap();
+    let engine_b = Arc::new(
+        FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "office".into(),
+                root_dir: dir_b.path().to_path_buf(),
+                mode: SyncMode::TwoWay,
+                peer_name: "peer-b".into(),
+            },
+            idx_b,
+        )
+        .unwrap(),
+    );
+
+    let (host, hconn, cconn) = setup_quic_pair(ClientRole::FileSync).await;
+    let gov = Arc::new(BandwidthGovernor::default());
+
+    // Initial convergence.
+    std::fs::write(dir_a.path().join("deck.pptx"), b"pptx-v1").unwrap();
+    std::fs::write(dir_a.path().join("normal.txt"), b"txt-v1").unwrap();
+    let init = run_one_sync_round(&engine_a, engine_b.clone(), &hconn.connection, &cconn.connection, &gov).await;
+    assert!(init.deferred_files.is_empty());
+    assert_eq!(std::fs::read(dir_b.path().join("deck.pptx")).unwrap(), b"pptx-v1");
+
+    // Hold deck.pptx exclusively open on peer A while peer B updates both deck.pptx and normal.txt.
+    let lock_guard = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(dir_a.path().join("deck.pptx"))
+        .unwrap();
+    std::fs::write(dir_b.path().join("deck.pptx"), b"pptx-v2-from-B").unwrap();
+    std::fs::write(dir_b.path().join("normal.txt"), b"txt-v2-from-B").unwrap();
+    // Office temp/lock files must be ignored completely.
+    std::fs::write(dir_b.path().join("~$deck.pptx"), b"lock").unwrap();
+
+    let st1 = run_one_sync_round(&engine_a, engine_b.clone(), &hconn.connection, &cconn.connection, &gov).await;
+    assert_eq!(st1.conflicts, 0, "locked file must not create conflict copy");
+    assert!(st1.deferred_files.iter().any(|p| p == "deck.pptx"));
+    assert_eq!(std::fs::read(dir_a.path().join("normal.txt")).unwrap(), b"txt-v2-from-B");
+    assert!(!dir_a.path().join("~$deck.pptx").exists());
+    assert!(!dir_a.path().join("deck.pptx.zerocast.tmp").exists());
+    let has_conflict = std::fs::read_dir(dir_a.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().contains(".sync-conflict-"));
+    assert!(!has_conflict, "no .sync-conflict-* file may be generated");
+
+    // Release the lock on deck.pptx -> next round converges cleanly.
+    drop(lock_guard);
+    let st2 = run_one_sync_round(&engine_a, engine_b.clone(), &hconn.connection, &cconn.connection, &gov).await;
+    assert_eq!(st2.conflicts, 0);
+    assert!(st2.deferred_files.is_empty());
+    assert_eq!(std::fs::read(dir_a.path().join("deck.pptx")).unwrap(), b"pptx-v2-from-B");
+
+    cconn.connection.close(0u32.into(), b"done");
+    host.close();
 }

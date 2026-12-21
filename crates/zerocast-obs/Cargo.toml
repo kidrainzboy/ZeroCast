@@ -14,12 +14,14 @@ zerocast-media.workspace = true
 zerocast-net.workspace = true
 zerocast-protocol.workspace = true
 parking_lot.workspace = true
-postcard.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D11",
+    "Win32_System_LibraryLoader",
+] }
 windows-core.workspace = true
 
 [dev-dependencies]
