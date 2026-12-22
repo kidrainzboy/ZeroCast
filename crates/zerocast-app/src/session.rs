@@ -1,8 +1,7 @@
 use std::{
     collections::HashMap,
-    net::{SocketAddr, UdpSocket},
-    os::windows::process::CommandExt,
-    path::{Path, PathBuf},
+    net::SocketAddr,
+    path::PathBuf,
     process::Child,
     sync::{
         Arc,
@@ -30,9 +29,12 @@ use zerocast_protocol::{
     SyncFolderSummary, UDP_MAX_PACKET_SIZE, UdpPacketType, VideoChunkHeader, VideoCodec,
     VideoReassembler,
 };
-use zerocast_sync::send_file_resumable;
+use zerocast_sync::{RemoteDropTarget, send_file_resumable_at};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub use crate::daemon_launch::{
+    detect_local_lan_ip, install_obs_plugin_from_app, obs_plugin_installed_path, open_in_explorer,
+};
+use crate::daemon_launch::{spawn_daemon_process, spawn_daemon_process_elevated};
 
 pub type SessionId = u64;
 
@@ -80,6 +82,7 @@ pub struct DaemonStatusInfo {
     pub elevated: bool,
     pub running_as_service: bool,
     pub last_error: Option<String>,
+    pub last_ipc_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -107,6 +110,55 @@ pub struct TransferStatus {
     pub total_bytes: u64,
     pub done: bool,
     pub error: Option<String>,
+    pub finished_at: Option<Instant>,
+    pub auto_dismiss_remaining: Option<Duration>,
+    pub dismissed: bool,
+}
+
+impl TransferStatus {
+    pub const DONE_AUTO_DISMISS: Duration = Duration::from_secs(3);
+    pub const ERROR_AUTO_DISMISS: Duration = Duration::from_secs(8);
+
+    pub fn new_active(transfer_id: String, file_name: String, total_bytes: u64) -> Self {
+        Self {
+            transfer_id,
+            file_name,
+            transferred_bytes: 0,
+            total_bytes,
+            done: false,
+            error: None,
+            finished_at: None,
+            auto_dismiss_remaining: None,
+            dismissed: false,
+        }
+    }
+
+    pub fn new_error(transfer_id: String, file_name: String, error: String) -> Self {
+        Self {
+            transfer_id,
+            file_name,
+            transferred_bytes: 0,
+            total_bytes: 0,
+            done: true,
+            error: Some(error),
+            finished_at: Some(Instant::now()),
+            auto_dismiss_remaining: Some(Self::ERROR_AUTO_DISMISS),
+            dismissed: false,
+        }
+    }
+
+    pub fn mark_finished(&mut self, error: Option<String>) {
+        let has_err = error.is_some();
+        self.done = true;
+        self.error = error;
+        self.finished_at = Some(Instant::now());
+        self.auto_dismiss_remaining = Some(if has_err {
+            Self::ERROR_AUTO_DISMISS
+        } else {
+            Self::DONE_AUTO_DISMISS
+        });
+        self.dismissed = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +176,10 @@ enum RemoteSessionCmd {
     SwitchMonitor(u32),
     Input(InputEventPayload),
     FlushMouseRel,
-    SendFile(PathBuf),
+    SendFile {
+        path: PathBuf,
+        drop_target: Option<RemoteDropTarget>,
+    },
 }
 
 /// Handle to one live remote desktop session (each rendered in its own dedicated window).
@@ -185,8 +240,24 @@ impl RemoteSessionHandle {
         (dx, dy)
     }
 
-    pub fn send_file(&self, path: PathBuf) {
-        let _ = self.cmd_tx.send(RemoteSessionCmd::SendFile(path));
+    pub fn send_file_at(&self, path: PathBuf, drop_target: Option<RemoteDropTarget>) {
+        let _ = self
+            .cmd_tx
+            .send(RemoteSessionCmd::SendFile { path, drop_target });
+    }
+
+    pub fn push_local_transfer_error(&self, file_name: String, error: String) {
+        let tid = format!(
+            "local-err-{}-{}",
+            self.id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros()
+        );
+        self.transfers
+            .write()
+            .push(TransferStatus::new_error(tid, file_name, error));
     }
 }
 
@@ -209,6 +280,7 @@ enum SupervisorCmd {
         quic_port: u16,
         udp_port: u16,
         recv_dir: String,
+        run_as_admin: bool,
     },
     ApplyCapabilities {
         screen_sharing: bool,
@@ -218,8 +290,9 @@ enum SupervisorCmd {
         quic_port: u16,
         udp_port: u16,
         recv_dir: String,
+        run_as_admin: bool,
     },
-    RestartDaemonElevated {
+    RestartDaemon {
         screen_sharing: bool,
         file_sync: bool,
         screen_password: String,
@@ -227,12 +300,14 @@ enum SupervisorCmd {
         quic_port: u16,
         udp_port: u16,
         recv_dir: String,
+        elevated: bool,
     },
 }
 
 /// Shared handle between the Hub/Remote windows and the background Tokio network/media runtime.
 pub struct SessionBridge {
     cmd_tx: mpsc::UnboundedSender<SupervisorCmd>,
+    proxy: Option<EventLoopProxy<AppWakeup>>,
     next_session_id: AtomicU64,
     pub sessions: Arc<RwLock<HashMap<SessionId, Arc<RemoteSessionHandle>>>>,
     pub discovered: Arc<RwLock<Vec<DiscoveredServer>>>,
@@ -240,10 +315,12 @@ pub struct SessionBridge {
     pub sync_folders: Arc<RwLock<Vec<SyncFolderSummary>>>,
     pub daemon_transfers: Arc<RwLock<Vec<DaemonTransferSummary>>>,
     pub stop_flag: Arc<AtomicBool>,
+    d3d11_ctx: Arc<RwLock<Option<D3D11Context>>>,
 }
 
 impl SessionBridge {
     pub fn start(d3d11_ctx: D3D11Context, proxy: EventLoopProxy<AppWakeup>) -> Self {
+        let proxy_for_ui = proxy.clone();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let sessions = Arc::new(RwLock::new(HashMap::new()));
         let discovered = Arc::new(RwLock::new(Vec::new()));
@@ -251,12 +328,14 @@ impl SessionBridge {
         let sync_folders = Arc::new(RwLock::new(Vec::new()));
         let daemon_transfers = Arc::new(RwLock::new(Vec::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let d3d11_slot = Arc::new(RwLock::new(Some(d3d11_ctx)));
 
         let disc_bg = discovered.clone();
         let status_bg = daemon_info.clone();
         let folders_bg = sync_folders.clone();
         let transfers_bg = daemon_transfers.clone();
         let stop_bg = stop_flag.clone();
+        let d3d_bg = d3d11_slot.clone();
 
         std::thread::Builder::new()
             .name("zerocast-session-rt".into())
@@ -267,7 +346,7 @@ impl SessionBridge {
                     .build()
                     .expect("tokio runtime");
                 rt.block_on(run_session_supervisor(
-                    d3d11_ctx,
+                    d3d_bg,
                     proxy,
                     cmd_rx,
                     disc_bg,
@@ -281,6 +360,7 @@ impl SessionBridge {
 
         let bridge = Self {
             cmd_tx,
+            proxy: Some(proxy_for_ui),
             next_session_id: AtomicU64::new(1),
             sessions,
             discovered,
@@ -288,9 +368,14 @@ impl SessionBridge {
             sync_folders,
             daemon_transfers,
             stop_flag,
+            d3d11_ctx: d3d11_slot,
         };
         bridge.refresh_ipc();
         bridge
+    }
+
+    pub fn update_d3d11_context(&self, ctx: D3D11Context) {
+        *self.d3d11_ctx.write() = Some(ctx);
     }
 
     pub fn open_session(
@@ -367,6 +452,11 @@ impl SessionBridge {
         let _ = self.cmd_tx.send(SupervisorCmd::SetHubVisible(visible));
     }
 
+    pub fn proxy_clone(&self) -> Option<EventLoopProxy<AppWakeup>> {
+        self.proxy.clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn send_ipc_ensuring_sync(
         &self,
         req: IpcRequest,
@@ -375,6 +465,7 @@ impl SessionBridge {
         quic_port: u16,
         udp_port: u16,
         recv_dir: String,
+        run_as_admin: bool,
     ) {
         let _ = self.cmd_tx.send(SupervisorCmd::SendIpcEnsuringSync {
             req,
@@ -383,6 +474,7 @@ impl SessionBridge {
             quic_port,
             udp_port,
             recv_dir,
+            run_as_admin,
         });
     }
 
@@ -396,6 +488,7 @@ impl SessionBridge {
         quic_port: u16,
         udp_port: u16,
         recv_dir: String,
+        run_as_admin: bool,
     ) {
         let _ = self.cmd_tx.send(SupervisorCmd::ApplyCapabilities {
             screen_sharing,
@@ -405,11 +498,12 @@ impl SessionBridge {
             quic_port,
             udp_port,
             recv_dir,
+            run_as_admin,
         });
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn restart_daemon_elevated(
+    pub fn restart_daemon_with_elevation(
         &self,
         screen_sharing: bool,
         file_sync: bool,
@@ -418,8 +512,9 @@ impl SessionBridge {
         quic_port: u16,
         udp_port: u16,
         recv_dir: String,
+        elevated: bool,
     ) {
-        let _ = self.cmd_tx.send(SupervisorCmd::RestartDaemonElevated {
+        let _ = self.cmd_tx.send(SupervisorCmd::RestartDaemon {
             screen_sharing,
             file_sync,
             screen_password,
@@ -427,7 +522,20 @@ impl SessionBridge {
             quic_port,
             udp_port,
             recv_dir,
+            elevated,
         });
+    }
+
+    pub fn clear_transfer_history(&self) {
+        self.daemon_transfers
+            .write()
+            .retain(|t| !t.done && t.error.is_none());
+        for sess in self.active_sessions() {
+            sess.transfers
+                .write()
+                .retain(|t| !t.done && t.error.is_none());
+        }
+        self.send_ipc(IpcRequest::ClearTransfers);
     }
 
     pub fn shutdown(&self) {
@@ -440,6 +548,7 @@ impl SessionBridge {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         Self {
             cmd_tx,
+            proxy: None,
             next_session_id: AtomicU64::new(1),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             discovered: Arc::new(RwLock::new(Vec::new())),
@@ -447,6 +556,7 @@ impl SessionBridge {
             sync_folders: Arc::new(RwLock::new(Vec::new())),
             daemon_transfers: Arc::new(RwLock::new(Vec::new())),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            d3d11_ctx: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -488,293 +598,35 @@ fn is_fatal_auth_error(err: &anyhow::Error) -> bool {
         || msg.contains("rejected")
 }
 
-fn find_sibling_daemon_exe() -> Option<PathBuf> {
-    let cur = std::env::current_exe().ok()?;
-    let dir = cur.parent()?;
-    let direct = dir.join("zerocast-daemon.exe");
-    if direct.exists() {
-        return Some(direct);
-    }
-    None
+const IPC_ACCESS_DENIED_MSG: &str = "ZeroCast daemon is already running with restricted permissions (IPC access denied). Stop the existing daemon/service or run ZeroCast as Administrator.";
+
+fn is_ipc_permission_denied(err: &zerocast_net::NetError) -> bool {
+    matches!(err, zerocast_net::NetError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
-pub fn detect_local_lan_ip() -> String {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-        && sock.connect("8.8.8.8:80").is_ok()
-        && let Ok(local) = sock.local_addr()
+fn format_daemon_launch_poll_error(last_err: Option<zerocast_net::NetError>) -> String {
+    match last_err {
+        Some(err) if is_ipc_permission_denied(&err) => IPC_ACCESS_DENIED_MSG.to_string(),
+        Some(err) => format!("zerocast-daemon did not respond after launch: {err}"),
+        None => "zerocast-daemon did not respond after launch.".to_string(),
+    }
+}
+
+fn has_live_child(slot: &mut Option<Child>) -> bool {
+    if let Some(mut child) = slot.take()
+        && child.try_wait().ok().flatten().is_none()
     {
-        return local.ip().to_string();
+        *slot = Some(child);
+        return true;
     }
-    "127.0.0.1".to_string()
+    false
 }
 
-pub fn obs_plugin_installed_path() -> PathBuf {
-    let prog_data =
-        std::env::var_os("ProgramData").unwrap_or_else(|| std::ffi::OsString::from(r"C:\ProgramData"));
-    PathBuf::from(prog_data)
-        .join("obs-studio")
-        .join("plugins")
-        .join("zerocast-obs")
-        .join("bin")
-        .join("64bit")
-        .join("zerocast-obs.dll")
-}
-
-fn find_source_obs_dll() -> Option<PathBuf> {
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        for candidate in [
-            dir.join("obs-plugin").join("zerocast-obs.dll"),
-            dir.join("obs-plugin").join("zerocast_obs.dll"),
-            dir.join("zerocast-obs.dll"),
-            dir.join("zerocast_obs.dll"),
-        ] {
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    for candidate in [
-        Path::new("target/release/zerocast_obs.dll"),
-        Path::new("target/debug/zerocast_obs.dll"),
-    ] {
-        if candidate.exists() {
-            return Some(candidate.to_path_buf());
-        }
-    }
-    None
-}
-
-pub fn install_obs_plugin_from_app() -> Result<PathBuf, String> {
-    let src = find_source_obs_dll()
-        .ok_or_else(|| "zerocast-obs.dll not found next to app or in target/".to_string())?;
-    let dst = obs_plugin_installed_path();
-    let Some(dst_dir) = dst.parent() else {
-        return Err("invalid destination path".into());
-    };
-    let plugin_root = dst_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .ok_or_else(|| "invalid plugin root path".to_string())?;
-    let locale_dir = plugin_root.join("data").join("locale");
-    let locale_file = locale_dir.join("en-US.ini");
-    let legacy_dll = dst_dir.join("zerocast_obs.dll");
-    let locale_content = "ZeroCast.SourceName=\"ZeroCast Screen\"\r\n";
-
-    if std::fs::create_dir_all(dst_dir).is_ok()
-        && std::fs::create_dir_all(&locale_dir).is_ok()
-        && std::fs::copy(&src, &dst).is_ok()
-        && std::fs::write(&locale_file, locale_content).is_ok()
-    {
-        let _ = std::fs::remove_file(&legacy_dll);
-        return Ok(dst);
-    }
-
-    // Try elevated PowerShell copy when %ProgramData% is write-protected.
-    let src_esc = src.display().to_string().replace('\'', "''");
-    let dst_dir_esc = dst_dir.display().to_string().replace('\'', "''");
-    let dst_esc = dst.display().to_string().replace('\'', "''");
-    let legacy_esc = legacy_dll.display().to_string().replace('\'', "''");
-    let locale_dir_esc = locale_dir.display().to_string().replace('\'', "''");
-    let locale_file_esc = locale_file.display().to_string().replace('\'', "''");
-    let ps_script = format!(
-        "New-Item -ItemType Directory -Force -Path '{dst_dir_esc}' | Out-Null; \
-         New-Item -ItemType Directory -Force -Path '{locale_dir_esc}' | Out-Null; \
-         if (Test-Path '{legacy_esc}') {{ Remove-Item -Force '{legacy_esc}' -ErrorAction SilentlyContinue }}; \
-         Copy-Item -Force '{src_esc}' '{dst_esc}'; \
-         Set-Content -Path '{locale_file_esc}' -Value 'ZeroCast.SourceName=\"ZeroCast Screen\"' -Encoding UTF8"
-    );
-    let ps_launch = format!(
-        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-Command',\"{}\"",
-        ps_script.replace('"', "\\\"")
-    );
-    let elevated = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps_launch])
-        .creation_flags(CREATE_NO_WINDOW)
-        .status();
-
-    match elevated {
-        Ok(st) if st.success() && dst.exists() => Ok(dst),
-        Ok(_) => Err("Elevated copy was cancelled or failed.".to_string()),
-        Err(e) => Err(format!("Failed to launch installer helper: {e}")),
-    }
-}
-
-pub fn open_in_explorer(path: &Path) {
-    let target = if path.is_file() {
-        path.parent().unwrap_or(path)
-    } else {
-        let _ = std::fs::create_dir_all(path);
-        path
-    };
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(target)
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-}
-
-fn spawn_daemon_process(
-    screen_password: &str,
-    sync_password: &str,
-    quic_port: u16,
-    udp_port: u16,
-    recv_dir: &str,
-    screen_sharing: bool,
-    file_sync: bool,
-) -> Result<Child, String> {
-    let exe = find_sibling_daemon_exe()
-        .ok_or_else(|| "zerocast-daemon.exe not found next to zerocast.exe".to_string())?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args([
-        "server",
-        "--bind",
-        &format!("0.0.0.0:{quic_port}"),
-        "--udp-port",
-        &udp_port.to_string(),
-        "--password",
-        screen_password,
-        "--sync-password",
-        sync_password,
-        "--screen-sharing",
-        if screen_sharing { "true" } else { "false" },
-        "--file-sync",
-        if file_sync { "true" } else { "false" },
-    ]);
-    let trimmed_recv = recv_dir.trim();
-    if !trimmed_recv.is_empty() {
-        cmd.args(["--recv-dir", trimmed_recv]);
-    }
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|err| format!("Failed to start zerocast-daemon: {err}"))
-}
-
-fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        match ch {
-            '\\' => {
-                backslashes += 1;
-            }
-            '"' => {
-                for _ in 0..(backslashes * 2 + 1) {
-                    out.push('\\');
-                }
-                out.push('"');
-                backslashes = 0;
-            }
-            c => {
-                for _ in 0..backslashes {
-                    out.push('\\');
-                }
-                backslashes = 0;
-                out.push(c);
-            }
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
-
-fn build_daemon_server_args(
-    screen_password: &str,
-    sync_password: &str,
-    quic_port: u16,
-    udp_port: u16,
-    recv_dir: &str,
-    screen_sharing: bool,
-    file_sync: bool,
-) -> String {
-    let mut args = vec![
-        "server".to_string(),
-        "--bind".to_string(),
-        format!("0.0.0.0:{quic_port}"),
-        "--udp-port".to_string(),
-        udp_port.to_string(),
-        "--password".to_string(),
-        screen_password.to_string(),
-        "--sync-password".to_string(),
-        sync_password.to_string(),
-        "--screen-sharing".to_string(),
-        if screen_sharing { "true" } else { "false" }.to_string(),
-        "--file-sync".to_string(),
-        if file_sync { "true" } else { "false" }.to_string(),
-    ];
-    let trimmed_recv = recv_dir.trim();
-    if !trimmed_recv.is_empty() {
-        args.push("--recv-dir".to_string());
-        args.push(trimmed_recv.to_string());
-    }
-    args.iter()
-        .map(|a| quote_win32_arg(a))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn spawn_daemon_process_elevated(
-    screen_password: &str,
-    sync_password: &str,
-    quic_port: u16,
-    udp_port: u16,
-    recv_dir: &str,
-    screen_sharing: bool,
-    file_sync: bool,
-) -> Result<(), String> {
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE},
-    };
-    use windows_core::{HSTRING, w};
-
-    let exe = find_sibling_daemon_exe()
-        .ok_or_else(|| "zerocast-daemon.exe not found next to zerocast.exe".to_string())?;
-    let exe_w = HSTRING::from(exe.as_os_str());
-    let params = build_daemon_server_args(
-        screen_password,
-        sync_password,
-        quic_port,
-        udp_port,
-        recv_dir,
-        screen_sharing,
-        file_sync,
-    );
-    let params_w = HSTRING::from(params);
-
-    let hinst = unsafe {
-        ShellExecuteW(
-            HWND(std::ptr::null_mut()),
-            w!("runas"),
-            &exe_w,
-            &params_w,
-            None,
-            SW_HIDE,
-        )
-    };
-    let code = hinst.0 as isize;
-    if code <= 32 {
-        return Err(format!(
-            "Failed to start elevated zerocast-daemon (UAC cancelled or ShellExecuteW code {code})"
-        ));
-    }
-    Ok(())
-}
-
-async fn query_ipc_into(
-    daemon_info: &Arc<RwLock<DaemonStatusInfo>>,
-    sync_folders: &Arc<RwLock<Vec<SyncFolderSummary>>>,
-    daemon_transfers: &Arc<RwLock<Vec<DaemonTransferSummary>>>,
-    proxy: &EventLoopProxy<AppWakeup>,
-) {
-    let next_status = match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus).await {
+fn apply_status_poll_result(
+    prev: &DaemonStatusInfo,
+    resp: Result<IpcResponse, zerocast_net::NetError>,
+) -> Option<DaemonStatusInfo> {
+    match resp {
         Ok(IpcResponse::Status {
             server_name,
             quic_port,
@@ -802,9 +654,10 @@ async fn query_ipc_into(
             elevated,
             running_as_service,
             last_error: None,
+            last_ipc_error: prev.last_ipc_error.clone(),
         }),
         Ok(IpcResponse::Error { message }) => {
-            let mut d = daemon_info.read().clone();
+            let mut d = prev.clone();
             d.queried = true;
             d.online = false;
             d.screen_sharing_enabled = false;
@@ -816,7 +669,7 @@ async fn query_ipc_into(
         }
         Ok(_) => None,
         Err(err) => {
-            let mut d = daemon_info.read().clone();
+            let mut d = prev.clone();
             d.queried = true;
             d.online = false;
             d.screen_sharing_enabled = false;
@@ -829,6 +682,19 @@ async fn query_ipc_into(
             d.last_error = Some(err.to_string());
             Some(d)
         }
+    }
+}
+
+async fn query_ipc_into(
+    daemon_info: &Arc<RwLock<DaemonStatusInfo>>,
+    sync_folders: &Arc<RwLock<Vec<SyncFolderSummary>>>,
+    daemon_transfers: &Arc<RwLock<Vec<DaemonTransferSummary>>>,
+    proxy: &EventLoopProxy<AppWakeup>,
+) {
+    let resp = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus).await;
+    let next_status = {
+        let prev = daemon_info.read();
+        apply_status_poll_result(&prev, resp)
     };
 
     let mut changed = false;
@@ -866,7 +732,7 @@ async fn query_ipc_into(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session_supervisor(
-    d3d11_ctx: D3D11Context,
+    d3d11_ctx: Arc<RwLock<Option<D3D11Context>>>,
     proxy: EventLoopProxy<AppWakeup>,
     mut cmd_rx: mpsc::UnboundedReceiver<SupervisorCmd>,
     discovered: Arc<RwLock<Vec<DiscoveredServer>>>,
@@ -890,7 +756,8 @@ async fn run_session_supervisor(
 
     let governor = Arc::new(BandwidthGovernor::default());
     let mut active_tasks: HashMap<SessionId, tokio::task::JoinHandle<()>> = HashMap::new();
-    let mut owned_daemon_child: Option<Child> = None;
+    let daemon_lifecycle: Arc<tokio::sync::Mutex<Option<Child>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
     let mut hub_visible = true;
     let mut ipc_tick = tokio::time::interval(Duration::from_secs(2));
     ipc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -922,7 +789,10 @@ async fn run_session_supervisor(
                         if let Some(prev) = active_tasks.remove(&id) {
                             prev.abort();
                         }
-                        let ctx = d3d11_ctx.clone();
+                        let Some(ctx) = d3d11_ctx.read().clone() else {
+                            warn!(id, "skipping StartSession while D3D11 context is recovering");
+                            continue;
+                        };
                         let proxy_c = proxy.clone();
                         let gov_c = governor.clone();
                         let task = tokio::spawn(async move {
@@ -976,12 +846,16 @@ async fn run_session_supervisor(
                         tokio::spawn(async move {
                             match send_ipc_request(IPC_PIPE_NAME, &req).await {
                                 Ok(IpcResponse::Error { message }) => {
-                                    d_w.write().last_error = Some(message);
+                                    d_w.write().last_ipc_error = Some(message);
+                                    let _ = p.send_event(AppWakeup::HubStateChanged);
                                 }
                                 Err(err) => {
-                                    d_w.write().last_error = Some(err.to_string());
+                                    d_w.write().last_ipc_error = Some(err.to_string());
+                                    let _ = p.send_event(AppWakeup::HubStateChanged);
                                 }
-                                _ => {}
+                                Ok(_) => {
+                                    d_w.write().last_ipc_error = None;
+                                }
                             }
                             query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
                         });
@@ -993,43 +867,90 @@ async fn run_session_supervisor(
                         quic_port,
                         udp_port,
                         recv_dir,
+                        run_as_admin,
                     } => {
-                        if let Some(mut child) = owned_daemon_child.take()
-                            && child.try_wait().ok().flatten().is_none()
-                        {
-                            owned_daemon_child = Some(child);
-                        }
-                        let need_spawn = owned_daemon_child.is_none() && !daemon_info.read().online;
-                        if need_spawn {
-                            match spawn_daemon_process(
-                                &screen_password,
-                                &sync_password,
-                                quic_port,
-                                udp_port,
-                                &recv_dir,
-                                false,
-                                true,
-                            ) {
-                                Ok(child) => owned_daemon_child = Some(child),
-                                Err(err) => {
-                                    daemon_info.write().last_error = Some(err);
-                                }
-                            }
-                        }
+                        let lifecycle = daemon_lifecycle.clone();
                         let d_w = daemon_info.clone();
                         let fl_w = sync_folders.clone();
                         let tr_w = daemon_transfers.clone();
                         let p = proxy.clone();
                         tokio::spawn(async move {
-                            // Wait briefly if daemon was just spawned.
-                            for _ in 0..10 {
-                                if send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
-                                    .await
-                                    .is_ok()
-                                {
-                                    break;
+                            let mut owned_child = lifecycle.lock().await;
+                            let already_live = if has_live_child(&mut owned_child) {
+                                true
+                            } else {
+                                match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus).await {
+                                    Ok(_) => true,
+                                    Err(err) if is_ipc_permission_denied(&err) => {
+                                        d_w.write().last_ipc_error =
+                                            Some(IPC_ACCESS_DENIED_MSG.to_string());
+                                        let _ = p.send_event(AppWakeup::HubStateChanged);
+                                        drop(owned_child);
+                                        return;
+                                    }
+                                    Err(_) => false,
                                 }
-                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            };
+                            if !already_live {
+                                let spawn_res = if run_as_admin {
+                                    let sp = screen_password.clone();
+                                    let syp = sync_password.clone();
+                                    let rd = recv_dir.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        spawn_daemon_process_elevated(
+                                            &sp, &syp, quic_port, udp_port, &rd, false, true,
+                                        )
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("Elevation task failed: {e}")))
+                                    .map(|()| None)
+                                } else {
+                                    spawn_daemon_process(
+                                        &screen_password,
+                                        &sync_password,
+                                        quic_port,
+                                        udp_port,
+                                        &recv_dir,
+                                        false,
+                                        true,
+                                    )
+                                    .map(Some)
+                                };
+                                match spawn_res {
+                                    Ok(maybe_child) => {
+                                        if let Some(child) = maybe_child {
+                                            *owned_child = Some(child);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        d_w.write().last_ipc_error = Some(err);
+                                        let _ = p.send_event(AppWakeup::HubStateChanged);
+                                        return;
+                                    }
+                                }
+                                let attempts = if run_as_admin { 24 } else { 12 };
+                                let mut reached = false;
+                                let mut last_err = None;
+                                for _ in 0..attempts {
+                                    match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            reached = true;
+                                            break;
+                                        }
+                                        Err(err) => last_err = Some(err),
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                                if !reached {
+                                    d_w.write().last_ipc_error =
+                                        Some(format_daemon_launch_poll_error(last_err));
+                                    let _ = p.send_event(AppWakeup::HubStateChanged);
+                                    drop(owned_child);
+                                    query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                                    return;
+                                }
                             }
                             let _ = send_ipc_request(
                                 IPC_PIPE_NAME,
@@ -1057,13 +978,18 @@ async fn run_session_supervisor(
                             }
                             match send_ipc_request(IPC_PIPE_NAME, &req).await {
                                 Ok(IpcResponse::Error { message }) => {
-                                    d_w.write().last_error = Some(message);
+                                    d_w.write().last_ipc_error = Some(message);
+                                    let _ = p.send_event(AppWakeup::HubStateChanged);
                                 }
                                 Err(err) => {
-                                    d_w.write().last_error = Some(err.to_string());
+                                    d_w.write().last_ipc_error = Some(err.to_string());
+                                    let _ = p.send_event(AppWakeup::HubStateChanged);
                                 }
-                                _ => {}
+                                Ok(_) => {
+                                    d_w.write().last_ipc_error = None;
+                                }
                             }
+                            drop(owned_child);
                             query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
                         });
                     }
@@ -1075,22 +1001,22 @@ async fn run_session_supervisor(
                         quic_port,
                         udp_port,
                         recv_dir,
+                        run_as_admin,
                     } => {
-                        if let Some(mut child) = owned_daemon_child.take()
-                            && child.try_wait().ok().flatten().is_none()
-                        {
-                            owned_daemon_child = Some(child);
-                        }
-                        if !screen_sharing && !file_sync {
-                            let mut child_opt = owned_daemon_child.take();
-                            let d_w = daemon_info.clone();
-                            let fl_w = sync_folders.clone();
-                            let tr_w = daemon_transfers.clone();
-                            let p = proxy.clone();
-                            tokio::spawn(async move {
-                                let _ = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon)
-                                    .await;
-                                if let Some(mut c) = child_opt.take() {
+                        let lifecycle = daemon_lifecycle.clone();
+                        let d_w = daemon_info.clone();
+                        let fl_w = sync_folders.clone();
+                        let tr_w = daemon_transfers.clone();
+                        let p = proxy.clone();
+                        tokio::spawn(async move {
+                            let mut owned_child = lifecycle.lock().await;
+                            let _ = has_live_child(&mut owned_child);
+                            if !screen_sharing && !file_sync {
+                                let child_opt = owned_child.take();
+                                let shutdown_res =
+                                    send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon)
+                                        .await;
+                                if let Some(mut c) = child_opt {
                                     tokio::time::sleep(Duration::from_millis(250)).await;
                                     let _ = tokio::task::spawn_blocking(move || {
                                         let _ = c.kill();
@@ -1098,35 +1024,105 @@ async fn run_session_supervisor(
                                     })
                                     .await;
                                 }
-                                tokio::time::sleep(Duration::from_millis(200)).await;
-                                query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
-                            });
-                        } else {
-                            let is_running_locally =
-                                owned_daemon_child.is_some() || daemon_info.read().online;
-                            if !is_running_locally {
-                                match spawn_daemon_process(
-                                    &screen_password,
-                                    &sync_password,
-                                    quic_port,
-                                    udp_port,
-                                    &recv_dir,
-                                    screen_sharing,
-                                    file_sync,
-                                ) {
-                                    Ok(child) => owned_daemon_child = Some(child),
-                                    Err(err) => {
-                                        daemon_info.write().last_error = Some(err);
-                                    }
+                                if let Err(err) = shutdown_res
+                                    && is_ipc_permission_denied(&err)
+                                {
+                                    d_w.write().last_ipc_error =
+                                        Some(IPC_ACCESS_DENIED_MSG.to_string());
+                                    let _ = p.send_event(AppWakeup::HubStateChanged);
+                                } else {
+                                    d_w.write().last_ipc_error = None;
                                 }
-                            }
-                            let d_w = daemon_info.clone();
-                            let fl_w = sync_folders.clone();
-                            let tr_w = daemon_transfers.clone();
-                            let p = proxy.clone();
-                            tokio::spawn(async move {
-                                if !is_running_locally {
-                                    tokio::time::sleep(Duration::from_millis(450)).await;
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                drop(owned_child);
+                                query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+                            } else {
+                                let already_live = if has_live_child(&mut owned_child) {
+                                    true
+                                } else {
+                                    match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
+                                        .await
+                                    {
+                                        Ok(_) => true,
+                                        Err(err) if is_ipc_permission_denied(&err) => {
+                                            d_w.write().last_ipc_error =
+                                                Some(IPC_ACCESS_DENIED_MSG.to_string());
+                                            let _ = p.send_event(AppWakeup::HubStateChanged);
+                                            drop(owned_child);
+                                            return;
+                                        }
+                                        Err(_) => false,
+                                    }
+                                };
+                                if !already_live {
+                                    let spawn_res = if run_as_admin {
+                                        let sp = screen_password.clone();
+                                        let syp = sync_password.clone();
+                                        let rd = recv_dir.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            spawn_daemon_process_elevated(
+                                                &sp,
+                                                &syp,
+                                                quic_port,
+                                                udp_port,
+                                                &rd,
+                                                screen_sharing,
+                                                file_sync,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            Err(format!("Elevation task failed: {e}"))
+                                        })
+                                        .map(|()| None)
+                                    } else {
+                                        spawn_daemon_process(
+                                            &screen_password,
+                                            &sync_password,
+                                            quic_port,
+                                            udp_port,
+                                            &recv_dir,
+                                            screen_sharing,
+                                            file_sync,
+                                        )
+                                        .map(Some)
+                                    };
+                                    match spawn_res {
+                                        Ok(maybe_child) => {
+                                            if let Some(child) = maybe_child {
+                                                *owned_child = Some(child);
+                                            }
+                                            d_w.write().last_ipc_error = None;
+                                        }
+                                        Err(err) => {
+                                            d_w.write().last_ipc_error = Some(err);
+                                            let _ = p.send_event(AppWakeup::HubStateChanged);
+                                            return;
+                                        }
+                                    }
+                                    let attempts = if run_as_admin { 24 } else { 12 };
+                                    let mut reached = false;
+                                    let mut last_err = None;
+                                    for _ in 0..attempts {
+                                        match send_ipc_request(
+                                            IPC_PIPE_NAME,
+                                            &IpcRequest::GetStatus,
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                reached = true;
+                                                break;
+                                            }
+                                            Err(err) => last_err = Some(err),
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                    }
+                                    if !reached {
+                                        d_w.write().last_ipc_error =
+                                            Some(format_daemon_launch_poll_error(last_err));
+                                        let _ = p.send_event(AppWakeup::HubStateChanged);
+                                    }
                                 } else {
                                     let _ = send_ipc_request(
                                         IPC_PIPE_NAME,
@@ -1144,12 +1140,14 @@ async fn run_session_supervisor(
                                         },
                                     )
                                     .await;
+                                    d_w.write().last_ipc_error = None;
                                 }
+                                drop(owned_child);
                                 query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
-                            });
-                        }
+                            }
+                        });
                     }
-                    SupervisorCmd::RestartDaemonElevated {
+                    SupervisorCmd::RestartDaemon {
                         screen_sharing,
                         file_sync,
                         screen_password,
@@ -1157,16 +1155,19 @@ async fn run_session_supervisor(
                         quic_port,
                         udp_port,
                         recv_dir,
+                        elevated,
                     } => {
-                        let mut child_opt = owned_daemon_child.take();
+                        let lifecycle = daemon_lifecycle.clone();
                         let d_w = daemon_info.clone();
                         let fl_w = sync_folders.clone();
                         let tr_w = daemon_transfers.clone();
                         let p = proxy.clone();
                         tokio::spawn(async move {
+                            let mut owned_child = lifecycle.lock().await;
+                            let child_opt = owned_child.take();
                             let _ = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon)
                                 .await;
-                            if let Some(mut c) = child_opt.take() {
+                            if let Some(mut c) = child_opt {
                                 tokio::time::sleep(Duration::from_millis(250)).await;
                                 let _ = tokio::task::spawn_blocking(move || {
                                     let _ = c.kill();
@@ -1179,8 +1180,23 @@ async fn run_session_supervisor(
                             let sp = screen_password.clone();
                             let syp = sync_password.clone();
                             let rd = recv_dir.clone();
-                            let launch_res = tokio::task::spawn_blocking(move || {
-                                spawn_daemon_process_elevated(
+                            let launch_res = if elevated {
+                                tokio::task::spawn_blocking(move || {
+                                    spawn_daemon_process_elevated(
+                                        &sp,
+                                        &syp,
+                                        quic_port,
+                                        udp_port,
+                                        &rd,
+                                        screen_sharing,
+                                        file_sync,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(format!("Elevation task failed: {e}")))
+                                .map(|()| None)
+                            } else {
+                                spawn_daemon_process(
                                     &sp,
                                     &syp,
                                     quic_port,
@@ -1189,26 +1205,43 @@ async fn run_session_supervisor(
                                     screen_sharing,
                                     file_sync,
                                 )
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("Elevation task failed: {e}")));
+                                .map(Some)
+                            };
 
                             match launch_res {
-                                Ok(()) => {
-                                    for _ in 0..16 {
-                                        if send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
-                                            .await
-                                            .is_ok()
+                                Ok(maybe_child) => {
+                                    if let Some(child) = maybe_child {
+                                        *owned_child = Some(child);
+                                    }
+                                    d_w.write().last_ipc_error = None;
+                                    let mut reached = false;
+                                    let mut last_err = None;
+                                    for _ in 0..24 {
+                                        match send_ipc_request(
+                                            IPC_PIPE_NAME,
+                                            &IpcRequest::GetStatus,
+                                        )
+                                        .await
                                         {
-                                            break;
+                                            Ok(_) => {
+                                                reached = true;
+                                                break;
+                                            }
+                                            Err(err) => last_err = Some(err),
                                         }
                                         tokio::time::sleep(Duration::from_millis(250)).await;
                                     }
+                                    if !reached {
+                                        d_w.write().last_ipc_error =
+                                            Some(format_daemon_launch_poll_error(last_err));
+                                        let _ = p.send_event(AppWakeup::HubStateChanged);
+                                    }
+                                    drop(owned_child);
                                     query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
                                 }
                                 Err(err) => {
-                                    if screen_sharing || file_sync {
-                                        let _ = spawn_daemon_process(
+                                    if elevated && (screen_sharing || file_sync)
+                                        && let Ok(fallback_child) = spawn_daemon_process(
                                             &screen_password,
                                             &sync_password,
                                             quic_port,
@@ -1216,11 +1249,14 @@ async fn run_session_supervisor(
                                             &recv_dir,
                                             screen_sharing,
                                             file_sync,
-                                        );
+                                        )
+                                    {
+                                        *owned_child = Some(fallback_child);
                                         tokio::time::sleep(Duration::from_millis(450)).await;
                                     }
+                                    drop(owned_child);
                                     query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
-                                    d_w.write().last_error = Some(err);
+                                    d_w.write().last_ipc_error = Some(err);
                                     let _ = p.send_event(AppWakeup::HubStateChanged);
                                 }
                             }
@@ -1234,26 +1270,13 @@ async fn run_session_supervisor(
     for (_, task) in active_tasks.drain() {
         task.abort();
     }
-    if let Some(mut child) = owned_daemon_child.take() {
+    if let Ok(mut guard) = daemon_lifecycle.try_lock()
+        && let Some(mut child) = guard.take()
+    {
         let _ = child.kill();
     }
     if let Some(b) = browser {
         b.shutdown();
-    }
-}
-
-#[cfg(test)]
-mod elevation_tests {
-    use super::*;
-
-    #[test]
-    fn quote_win32_arg_handles_spaces_quotes_and_trailing_backslash() {
-        assert_eq!(quote_win32_arg("server"), "server");
-        assert_eq!(
-            quote_win32_arg(r"C:\Program Files\ZeroCast\"),
-            r#""C:\Program Files\ZeroCast\\""#
-        );
-        assert_eq!(quote_win32_arg(r#"pw "1""#), r#""pw \"1\"""#);
     }
 }
 
@@ -1460,7 +1483,7 @@ async fn run_active_session(
     )
     .await?;
 
-    governor.add_active_stream();
+    let _active_stream_guard = governor.track_active_stream();
     info!(session_id, %server_name, %udp_remote, "connected and streaming");
 
     let (vid_tx, mut vid_rx) = mpsc::channel::<EncodedVideoFrame>(4);
@@ -1558,7 +1581,7 @@ async fn run_active_session(
         })?;
 
     let mut audio_dec = OpusAudioDecoder::new().ok();
-    let audio_player = if req.config.audio_enabled {
+    let mut audio_player = if req.config.audio_enabled {
         WasapiAudioPlayer::new().ok()
     } else {
         None
@@ -1698,7 +1721,10 @@ async fn run_active_session(
                                 .await;
                         }
                     }
-                    Some(RemoteSessionCmd::SendFile(file_path)) => {
+                    Some(RemoteSessionCmd::SendFile {
+                        path: file_path,
+                        drop_target,
+                    }) => {
                         tx_seq += 1;
                         let tid = format!("drop-{session_id}-{tx_seq}");
                         let file_name = file_path
@@ -1707,40 +1733,45 @@ async fn run_active_session(
                             .unwrap_or("file")
                             .to_string();
                         let total_bytes = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-                        handle.transfers.write().push(TransferStatus {
-                            transfer_id: tid.clone(),
-                            file_name,
-                            transferred_bytes: 0,
-                            total_bytes,
-                            done: false,
-                            error: None,
-                        });
+                        handle
+                            .transfers
+                            .write()
+                            .push(TransferStatus::new_active(tid.clone(), file_name, total_bytes));
                         let qconn = client.connection.clone();
                         let gov_t = governor.clone();
                         let tx_list = handle.transfers.clone();
                         let p_tx = proxy.clone();
                         tokio::spawn(async move {
                             let mut last_notify = Instant::now() - Duration::from_millis(100);
-                            let res = send_file_resumable(&qconn, &file_path, &tid, &gov_t, |prog| {
-                                if last_notify.elapsed() < Duration::from_millis(100)
-                                    && prog.transferred_bytes < prog.total_bytes
-                                {
-                                    return;
-                                }
-                                last_notify = Instant::now();
-                                let mut list = tx_list.write();
-                                if let Some(entry) = list.iter_mut().find(|e| e.transfer_id == tid) {
-                                    entry.transferred_bytes = prog.transferred_bytes;
-                                    entry.total_bytes = prog.total_bytes;
-                                }
-                                let _ = p_tx.send_event(AppWakeup::SessionStateChanged(session_id));
-                            }).await;
+                            let res = send_file_resumable_at(
+                                &qconn,
+                                &file_path,
+                                &tid,
+                                drop_target,
+                                &gov_t,
+                                |prog| {
+                                    if last_notify.elapsed() < Duration::from_millis(100)
+                                        && prog.transferred_bytes < prog.total_bytes
+                                    {
+                                        return;
+                                    }
+                                    last_notify = Instant::now();
+                                    let mut list = tx_list.write();
+                                    if let Some(entry) =
+                                        list.iter_mut().find(|e| e.transfer_id == tid)
+                                    {
+                                        entry.transferred_bytes = prog.transferred_bytes;
+                                        entry.total_bytes = prog.total_bytes;
+                                    }
+                                    let _ = p_tx.send_event(AppWakeup::SessionStateChanged(
+                                        session_id,
+                                    ));
+                                },
+                            )
+                            .await;
                             let mut list = tx_list.write();
                             if let Some(entry) = list.iter_mut().find(|e| e.transfer_id == tid) {
-                                entry.done = true;
-                                if let Err(err) = res {
-                                    entry.error = Some(err.to_string());
-                                }
+                                entry.mark_finished(res.err().map(|e| e.to_string()));
                             }
                             let _ = p_tx.send_event(AppWakeup::SessionStateChanged(session_id));
                         });
@@ -1909,7 +1940,7 @@ async fn run_active_session(
                         }
                     }
                     UdpPacketType::AudioOpus => {
-                        if let (Some(dec), Some(player)) = (&mut audio_dec, &audio_player)
+                        if let (Some(dec), Some(player)) = (&mut audio_dec, &mut audio_player)
                             && payload.len() > AudioOpusHeader::SIZE
                             && let Ok(pcm) = dec.decode_frame_ref(&payload[AudioOpusHeader::SIZE..])
                         {
@@ -1917,7 +1948,7 @@ async fn run_active_session(
                         }
                     }
                     UdpPacketType::Feedback => {
-                        if let Ok(FeedbackPayload::Pong { echoed_sent_us, .. }) = postcard::from_bytes(&payload) {
+                        if let Ok(FeedbackPayload::Pong { echoed_sent_us, .. }) = postcard::from_bytes(payload) {
                             let now_us = epoch.elapsed().as_micros() as u64;
                             if now_us >= echoed_sent_us {
                                 handle.metrics.write().rtt_ms = (now_us - echoed_sent_us) as f32 / 1000.0;
@@ -1984,10 +2015,82 @@ async fn run_active_session(
         }
     }
 
-    governor.remove_active_stream();
     client.connection.close(0u32.into(), b"disconnect");
     if let Some(err) = session_err {
         return Err(err);
     }
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn daemon_status_preserves_last_ipc_error_across_status_update() {
+        let prev = DaemonStatusInfo {
+            queried: true,
+            online: true,
+            last_ipc_error: Some("UAC cancelled".to_string()),
+            ..Default::default()
+        };
+        let next = apply_status_poll_result(
+            &prev,
+            Ok(IpcResponse::Status {
+                server_name: "Host".to_string(),
+                quic_port: 27800,
+                udp_port: 27801,
+                screen_sharing_enabled: false,
+                file_sync_enabled: true,
+                recv_dir: r"D:\Inbox".to_string(),
+                active_streams: 0,
+                qos_limit_bps: None,
+                sync_folders: 1,
+                elevated: false,
+                running_as_service: false,
+            }),
+        )
+        .expect("status response updates info");
+        assert!(next.online);
+        assert_eq!(next.last_error, None);
+        assert_eq!(next.last_ipc_error.as_deref(), Some("UAC cancelled"));
+
+        let offline = apply_status_poll_result(
+            &next,
+            Err(zerocast_net::NetError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pipe closed",
+            ))),
+        )
+        .expect("error response updates info");
+        assert!(!offline.online);
+        assert_eq!(offline.last_error.as_deref(), Some("I/O error: pipe closed"));
+        assert_eq!(offline.last_ipc_error.as_deref(), Some("UAC cancelled"));
+    }
+
+    #[test]
+    fn ipc_permission_denied_detection_and_poll_error_message() {
+        let denied = zerocast_net::NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "access denied",
+        ));
+        let not_found = zerocast_net::NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "pipe missing",
+        ));
+        assert!(is_ipc_permission_denied(&denied));
+        assert!(!is_ipc_permission_denied(&not_found));
+        assert_eq!(
+            format_daemon_launch_poll_error(Some(denied)),
+            IPC_ACCESS_DENIED_MSG
+        );
+        assert_eq!(
+            format_daemon_launch_poll_error(Some(not_found)),
+            "zerocast-daemon did not respond after launch: I/O error: pipe missing"
+        );
+        assert_eq!(
+            format_daemon_launch_poll_error(None),
+            "zerocast-daemon did not respond after launch."
+        );
+    }
 }

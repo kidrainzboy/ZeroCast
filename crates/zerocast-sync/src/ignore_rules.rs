@@ -65,6 +65,7 @@ fn has_internal_ignore_name(path: &Path) -> bool {
         || lower.ends_with(".zerocast.part")
         || lower.ends_with(".zerocast.state.json")
         || lower.starts_with(".zerocast-index.db")
+        || lower == ".zerocastignore"
         || lower.contains(".sync-conflict-")
         || lower.starts_with("~$")
         || (lower.starts_with("~wrl") && lower.ends_with(".tmp"))
@@ -99,6 +100,7 @@ mod tests {
             "Thumbs.db",
             "doc.zerocast.tmp",
             "doc.sync-conflict-20261219-120000-PC1.pptx",
+            ".zerocastignore",
         ] {
             assert!(
                 matcher.is_ignored(&dir.path().join(ignored), false),

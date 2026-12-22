@@ -280,19 +280,6 @@ fn fanout_single_encode_multiple_subscribers() {
 }
 
 #[test]
-fn shared_gpu_texture_export_and_nv12_copy() {
-    let ctx = D3D11Context::default_hardware().unwrap();
-    let mut conv = BgraToNv12Converter::new(&ctx, 640, 360).unwrap();
-    let bgra = vec![96u8; 640 * 360 * 4];
-    let bgra_tex = create_bgra_texture_from_bytes(&ctx.device, 640, 360, &bgra).unwrap();
-    let nv12_tex = conv.convert(&bgra_tex).unwrap();
-
-    let mut shared = zerocast_media::SharedGpuTexture::new(&ctx, 640, 360).unwrap();
-    assert_ne!(shared.shared_handle(), 0);
-    shared.copy_from_nv12_to_shared_bgra(nv12_tex).unwrap();
-}
-
-#[test]
 fn keyframe_recovery_when_first_frame_dropped_and_sw_decoder_fallback() {
     let ctx = D3D11Context::default_hardware().expect("hardware D3D11Context");
     let width = 640u32;
@@ -435,4 +422,57 @@ fn cpu_bgra_nv12_software_encoder_decoder_roundtrip() {
         max_mae < 20.0,
         "pure-CPU decoded Y-plane MAE too high: {max_mae:.2}"
     );
+}
+
+#[test]
+fn bgra_to_nv12_ring_skips_held_texture() {
+    use windows_core::Interface;
+
+    let ctx = D3D11Context::default_hardware().expect("hardware D3D11Context");
+    let mut conv = BgraToNv12Converter::new(&ctx, 320, 180).unwrap();
+    let bgra = vec![64u8; 320 * 180 * 4];
+    let bgra_tex = create_bgra_texture_from_bytes(&ctx.device, 320, 180, &bgra).unwrap();
+
+    let held = conv.convert(&bgra_tex).unwrap().clone();
+    let held_ptr = held.as_raw();
+    for _ in 0..5 {
+        let next = conv.convert(&bgra_tex).unwrap();
+        assert_ne!(
+            next.as_raw(),
+            held_ptr,
+            "ring must skip the NV12 slot currently held by an external clone"
+        );
+    }
+    drop(held);
+}
+
+#[test]
+fn fanout_keys_pipelines_by_monitor_and_codec() {
+    let broker = MediaFanoutBroker::new_synthetic_for_test();
+    let h1 = broker
+        .subscribe(0, VideoCodec::H264, 60, 10_000, false)
+        .unwrap();
+    let hevc1 = broker
+        .subscribe(0, VideoCodec::Hevc, 60, 10_000, false)
+        .unwrap();
+    assert_eq!(
+        broker.active_encoder_starts.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(broker.subscriber_count(0), 2);
+
+    let h2 = broker
+        .subscribe(0, VideoCodec::H264, 60, 10_000, false)
+        .unwrap();
+    assert_eq!(
+        broker.active_encoder_starts.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(broker.subscriber_count(0), 3);
+
+    drop(h1);
+    drop(h2);
+    assert_eq!(broker.subscriber_count(0), 1);
+    drop(hevc1);
+    assert_eq!(broker.subscriber_count(0), 0);
 }

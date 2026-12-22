@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod brand;
+mod daemon_launch;
 mod egui_d3d11;
 mod i18n;
 mod renderer;
@@ -29,6 +31,7 @@ use winit::{
 use zerocast_input::set_cursor_lock;
 use zerocast_media::D3D11Context;
 use zerocast_protocol::InputEventPayload;
+use zerocast_sync::RemoteDropTarget;
 
 use crate::{
     egui_d3d11::EguiD3D11Painter,
@@ -47,7 +50,7 @@ use crate::{
 struct HubWindow {
     window: Arc<Window>,
     hwnd: isize,
-    renderer: D3D11ViewportRenderer,
+    renderer: Option<D3D11ViewportRenderer>,
     painter: EguiD3D11Painter,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -75,7 +78,7 @@ struct RemoteWindow {
     session: Arc<RemoteSessionHandle>,
     window: Arc<Window>,
     hwnd: isize,
-    renderer: D3D11ViewportRenderer,
+    renderer: Option<D3D11ViewportRenderer>,
     painter: EguiD3D11Painter,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -192,6 +195,86 @@ impl ZeroCastApp {
         }
     }
 
+    fn recover_d3d11(&mut self) {
+        // Drop every existing flip-model SwapChain and GPU frame reference before creating
+        // a new D3D11Context or calling CreateSwapChainForHwnd on the same HWNDs.
+        if let Some(hub) = &mut self.hub {
+            hub.renderer = None;
+        }
+        for rw in self.remotes.values_mut() {
+            rw.renderer = None;
+            rw.session.latest_frame.lock().take();
+        }
+        self.d3d11_ctx = None;
+
+        let new_ctx = match D3D11Context::default_hardware() {
+            Ok(c) => c,
+            Err(err) => {
+                error!(?err, "failed to recreate D3D11Context after device lost");
+                return;
+            }
+        };
+        self.d3d11_ctx = Some(new_ctx.clone());
+        if let Some(bridge) = &self.bridge {
+            bridge.update_d3d11_context(new_ctx.clone());
+        }
+
+        if let Some(hub) = &mut self.hub {
+            let sz = hub.window.inner_size();
+            match D3D11ViewportRenderer::new_with_context(
+                new_ctx.clone(),
+                hub.hwnd,
+                sz.width,
+                sz.height,
+            ) {
+                Ok(new_r) => {
+                    if let Err(err) = hub
+                        .painter
+                        .recreate_for_device(&new_r.ctx.device, &new_r.ctx.context)
+                    {
+                        error!(?err, "failed to recreate Hub egui painter after device lost");
+                    } else {
+                        hub.renderer = Some(new_r);
+                        hub.request_redraw_if_visible();
+                    }
+                }
+                Err(err) => {
+                    error!(?err, "failed to recreate Hub SwapChain after device lost");
+                }
+            }
+        }
+
+        for rw in self.remotes.values_mut() {
+            let sz = rw.window.inner_size();
+            match D3D11ViewportRenderer::new_with_context(
+                new_ctx.clone(),
+                rw.hwnd,
+                sz.width,
+                sz.height,
+            ) {
+                Ok(new_r) => {
+                    if let Err(err) = rw
+                        .painter
+                        .recreate_for_device(&new_r.ctx.device, &new_r.ctx.context)
+                    {
+                        error!(?err, "failed to recreate Remote egui painter after device lost");
+                    } else {
+                        rw.renderer = Some(new_r);
+                        rw.ui_dirty = true;
+                        rw.request_redraw_if_visible();
+                    }
+                }
+                Err(err) => {
+                    error!(?err, "failed to recreate Remote SwapChain after device lost");
+                }
+            }
+            if !matches!(*rw.session.state.read(), ConnectionState::Disconnected) {
+                rw.session.reconnect(rw.base_request.clone());
+            }
+        }
+        info!("D3D11 device-lost recovery completed");
+    }
+
     fn open_remote_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -292,7 +375,7 @@ impl ZeroCastApp {
             session,
             window,
             hwnd,
-            renderer,
+            renderer: Some(renderer),
             painter,
             egui_ctx,
             egui_state,
@@ -416,16 +499,32 @@ impl ZeroCastApp {
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
-                    let _ = hub.renderer.resize(new_size.width, new_size.height);
-                    hub.request_redraw_if_visible();
+                    let resize_failed = match hub.renderer.as_mut() {
+                        Some(r) => r.resize(new_size.width, new_size.height).is_err(),
+                        None => true,
+                    };
+                    if resize_failed {
+                        self.recover_d3d11();
+                    } else if let Some(h) = &self.hub {
+                        h.request_redraw_if_visible();
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let new_size = hub.window.inner_size();
                 if new_size.width > 0 && new_size.height > 0 {
-                    let _ = hub.renderer.resize(new_size.width, new_size.height);
+                    let resize_failed = match hub.renderer.as_mut() {
+                        Some(r) => r.resize(new_size.width, new_size.height).is_err(),
+                        None => true,
+                    };
+                    if resize_failed {
+                        self.recover_d3d11();
+                    } else if let Some(h) = &self.hub {
+                        h.request_redraw_if_visible();
+                    }
+                } else {
+                    hub.request_redraw_if_visible();
                 }
-                hub.request_redraw_if_visible();
             }
             WindowEvent::Occluded(false) => {
                 hub.request_redraw_if_visible();
@@ -441,7 +540,11 @@ impl ZeroCastApp {
                     }
                     return;
                 }
-                if has_renderable_remote && !hub.renderer.try_acquire_present_slot(0) {
+                let Some(renderer) = hub.renderer.as_mut() else {
+                    self.recover_d3d11();
+                    return;
+                };
+                if has_renderable_remote && !renderer.try_acquire_present_slot(0) {
                     hub.next_repaint_at = Some(Instant::now() + Duration::from_millis(8));
                     return;
                 }
@@ -472,7 +575,7 @@ impl ZeroCastApp {
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
 
                 let server_online = bridge.daemon_info.read().online;
-                let render_res = hub.renderer.render_frame(
+                let render_res = renderer.render_frame(
                     None,
                     0.0,
                     true,
@@ -490,22 +593,12 @@ impl ZeroCastApp {
                         res
                     },
                 );
-                if let Err(err) = render_res {
-                    error!(?err, "Hub render_frame error; attempting D3D11 SwapChain recovery");
-                    let sz = hub.window.inner_size();
-                    if let Some(ctx) = &self.d3d11_ctx
-                        && let Ok(new_r) = D3D11ViewportRenderer::new_with_context(
-                            ctx.clone(),
-                            hub.hwnd,
-                            sz.width,
-                            sz.height,
-                        )
-                        && let Ok(new_p) = EguiD3D11Painter::new(&new_r.ctx.device)
-                    {
-                        hub.renderer = new_r;
-                        hub.painter = new_p;
-                    }
-                }
+                let need_d3d_recovery = if let Err(err) = render_res {
+                    error!(?err, "Hub render_frame error; scheduling full D3D11 device recovery");
+                    true
+                } else {
+                    false
+                };
 
                 if let Some(tray) = &mut self.tray {
                     if let Some(new_lang) = ui_actions.new_language {
@@ -548,6 +641,9 @@ impl ZeroCastApp {
                 if let Some((req, display_name)) = ui_actions.open_remote {
                     self.open_remote_window(event_loop, req, display_name);
                 }
+                if need_d3d_recovery {
+                    self.recover_d3d11();
+                }
             }
             _ => {}
         }
@@ -581,6 +677,7 @@ impl ZeroCastApp {
         let mut save_stream_cfg: Option<(String, String, u32, ServerStreamSettings)> = None;
         let mut reset_stream_cfg: Option<(String, String, u32)> = None;
         let mut retry_pw_update: Option<(String, String)> = None;
+        let mut need_d3d_recovery = false;
 
         {
             let Some(rw) = self.remotes.get_mut(&window_id) else {
@@ -636,20 +733,61 @@ impl ZeroCastApp {
                 }
                 WindowEvent::DroppedFile(path) => {
                     if is_connected {
-                        info!(file = %path.display(), "dropped file queued for resumable QUIC transfer");
-                        rw.session.send_file(path);
+                        let drop_target = rw.renderer.as_ref().and_then(|r| {
+                            cursor_drop_target_for_remote(
+                                rw.hwnd,
+                                r.video_rect_px,
+                                rw.session.metrics.read().active_monitor,
+                            )
+                        });
+                        if let Some(dt) = drop_target {
+                            info!(
+                                file = %path.display(),
+                                monitor = dt.monitor_index,
+                                x_norm = dt.x_norm,
+                                y_norm = dt.y_norm,
+                                "dropped file queued for remote-folder QUIC transfer"
+                            );
+                            rw.session.send_file_at(path, Some(dt));
+                        } else {
+                            let file_name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            rw.session.push_local_transfer_error(
+                                file_name,
+                                "Hãy thả tệp trực tiếp vào cửa sổ File Explorer hoặc Desktop trên màn hình từ xa."
+                                    .to_string(),
+                            );
+                            rw.ui_dirty = true;
+                            rw.request_redraw_if_visible();
+                        }
                     }
                 }
                 WindowEvent::Resized(new_size) => {
                     if new_size.width > 0 && new_size.height > 0 {
-                        let _ = rw.renderer.resize(new_size.width, new_size.height);
-                        rw.request_redraw_if_visible();
+                        let failed = match rw.renderer.as_mut() {
+                            Some(r) => r.resize(new_size.width, new_size.height).is_err(),
+                            None => true,
+                        };
+                        if failed {
+                            need_d3d_recovery = true;
+                        } else {
+                            rw.request_redraw_if_visible();
+                        }
                     }
                 }
                 WindowEvent::ScaleFactorChanged { .. } => {
                     let new_size = rw.window.inner_size();
                     if new_size.width > 0 && new_size.height > 0 {
-                        let _ = rw.renderer.resize(new_size.width, new_size.height);
+                        let failed = match rw.renderer.as_mut() {
+                            Some(r) => r.resize(new_size.width, new_size.height).is_err(),
+                            None => true,
+                        };
+                        if failed {
+                            need_d3d_recovery = true;
+                        }
                     }
                     rw.window.request_redraw();
                 }
@@ -718,8 +856,9 @@ impl ZeroCastApp {
                     if is_connected
                         && !rw.ui_state.mouse_locked
                         && !egui_consumed
+                        && let Some(r) = rw.renderer.as_ref()
                         && let Some(evt) =
-                            make_abs_mouse_event(position.x, position.y, rw.renderer.video_rect_px)
+                            make_abs_mouse_event(position.x, position.y, r.video_rect_px)
                     {
                         rw.session.send_input(evt);
                     }
@@ -751,14 +890,18 @@ impl ZeroCastApp {
                         }
                     }
                 }
-                WindowEvent::RedrawRequested => {
+                WindowEvent::RedrawRequested => 'redraw: {
                     if !rw.is_renderable() {
                         rw.next_repaint_at = None;
                         return;
                     }
+                    let Some(renderer) = rw.renderer.as_mut() else {
+                        need_d3d_recovery = true;
+                        break 'redraw;
+                    };
                     if rw.ui_state.vsync
                         && multi_window
-                        && !rw.renderer.try_acquire_present_slot(0)
+                        && !renderer.try_acquire_present_slot(0)
                     {
                         rw.next_repaint_at = Some(Instant::now() + Duration::from_millis(4));
                         return;
@@ -831,7 +974,7 @@ impl ZeroCastApp {
                         0.0
                     };
 
-                    let render_res = rw.renderer.render_frame(
+                    let render_res = renderer.render_frame(
                         nv12_ref,
                         top_inset_px,
                         rw.ui_state.vsync,
@@ -853,20 +996,8 @@ impl ZeroCastApp {
                         },
                     );
                     if let Err(err) = render_res {
-                        error!(?err, "Remote render_frame error; attempting D3D11 SwapChain recovery");
-                        let sz = rw.window.inner_size();
-                        if let Some(ctx) = &self.d3d11_ctx
-                            && let Ok(new_r) = D3D11ViewportRenderer::new_with_context(
-                                ctx.clone(),
-                                rw.hwnd,
-                                sz.width,
-                                sz.height,
-                            )
-                            && let Ok(new_p) = EguiD3D11Painter::new(&new_r.ctx.device)
-                        {
-                            rw.renderer = new_r;
-                            rw.painter = new_p;
-                        }
+                        error!(?err, "Remote render_frame error; scheduling full D3D11 device recovery");
+                        need_d3d_recovery = true;
                     }
 
                     if let Some(new_lock) = remote_actions.toggle_mouse_lock {
@@ -912,6 +1043,9 @@ impl ZeroCastApp {
             }
         }
 
+        if need_d3d_recovery {
+            self.recover_d3d11();
+        }
         if let Some((addr_str, new_pw)) = retry_pw_update
             && self
                 .ui_state
@@ -1011,6 +1145,11 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         let shared_d3d = renderer.ctx.clone();
         let painter = EguiD3D11Painter::new(&shared_d3d.device).expect("init egui D3D11 painter");
         let bridge = SessionBridge::start(shared_d3d.clone(), self.proxy.clone());
+        let actual_autostart = autostart::is_server_autostart_enabled();
+        if self.ui_state.settings.start_server_with_windows != actual_autostart {
+            self.ui_state.settings.start_server_with_windows = actual_autostart;
+            self.ui_state.mark_settings_dirty();
+        }
         if self.ui_state.settings.sync_auto_start {
             bridge.apply_capabilities(
                 false,
@@ -1020,6 +1159,7 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
                 self.ui_state.settings.server_quic_port,
                 self.ui_state.settings.server_udp_port,
                 self.ui_state.settings.server_recv_dir.clone(),
+                self.ui_state.settings.run_server_as_admin,
             );
         }
 
@@ -1059,7 +1199,7 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
         self.hub = Some(HubWindow {
             window,
             hwnd,
-            renderer,
+            renderer: Some(renderer),
             painter,
             egui_ctx,
             egui_state,
@@ -1211,6 +1351,42 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
             self.handle_remote_event(window_id, event);
         }
     }
+}
+
+fn cursor_drop_target_for_remote(
+    hwnd: isize,
+    video_rect_px: [f32; 4],
+    monitor_index: u32,
+) -> Option<RemoteDropTarget> {
+    use windows::Win32::{
+        Foundation::{HWND, POINT},
+        Graphics::Gdi::ScreenToClient,
+        UI::WindowsAndMessaging::GetCursorPos,
+    };
+
+    let mut pt = POINT::default();
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
+        if !ScreenToClient(HWND(hwnd as *mut std::ffi::c_void), &mut pt).as_bool() {
+            return None;
+        }
+    }
+    let [vx, vy, vw, vh] = video_rect_px;
+    if vw <= 1.0 || vh <= 1.0 {
+        return None;
+    }
+    let rx = pt.x as f32;
+    let ry = pt.y as f32;
+    if rx < vx || rx >= vx + vw || ry < vy || ry >= vy + vh {
+        return None;
+    }
+    let x_norm = (((rx - vx) / vw).clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let y_norm = (((ry - vy) / vh).clamp(0.0, 1.0) * 65535.0).round() as u16;
+    Some(RemoteDropTarget {
+        monitor_index,
+        x_norm,
+        y_norm,
+    })
 }
 
 fn open_rolling_log_file(file_name: &str) -> Option<std::sync::Arc<std::sync::Mutex<std::fs::File>>> {

@@ -31,4 +31,3 @@ windows-core.workspace = true
 
 [dev-dependencies]
 zerocast-net.workspace = true
-rand.workspace = true

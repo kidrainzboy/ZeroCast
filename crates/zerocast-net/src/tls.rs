@@ -17,7 +17,10 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 
-use crate::NetError;
+use crate::{
+    NetError,
+    secrets::{atomic_write_file, with_file_lock},
+};
 
 static INIT_CRYPTO: Once = Once::new();
 
@@ -129,17 +132,34 @@ impl TofuStore {
         }
     }
 
+    fn read_disk_map(path: &Path) -> Result<HashMap<String, String>, NetError> {
+        if !path.exists() {
+            return Ok(HashMap::new());
+        }
+        let bytes = fs::read(path)?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            NetError::Tls(format!(
+                "corrupted known_servers.json at {}: {e}",
+                path.display()
+            ))
+        })
+    }
+
+    fn lock_path(path: &Path) -> PathBuf {
+        let mut s = path.as_os_str().to_os_string();
+        s.push(".lock");
+        PathBuf::from(s)
+    }
+
     /// Loads or initializes `known_servers.json` at `path`.
+    /// Fails closed if the file exists and contains invalid JSON (never wipes existing pins).
     pub fn open(path: PathBuf) -> Result<Self, NetError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
-        let map = if path.exists() {
-            let bytes = fs::read(&path)?;
-            serde_json::from_slice(&bytes).unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let map = Self::read_disk_map(&path)?;
         Ok(Self {
             entries: Arc::new(RwLock::new(map)),
             backing_path: Some(path),
@@ -147,22 +167,82 @@ impl TofuStore {
     }
 
     pub fn get(&self, server_key: &str) -> Option<String> {
-        self.entries.read().get(server_key).cloned()
+        if let Some(val) = self.entries.read().get(server_key).cloned() {
+            return Some(val);
+        }
+        let path = self.backing_path.as_ref()?;
+        let disk = Self::read_disk_map(path).ok()?;
+        let found = disk.get(server_key).cloned();
+        if let Some(val) = &found {
+            self.entries
+                .write()
+                .entry(server_key.to_string())
+                .or_insert_with(|| val.clone());
+        }
+        found
+    }
+
+    /// Atomically checks whether `server_key` is already pinned to a different fingerprint,
+    /// and otherwise persists `actual_fp` under a cross-process file lock.
+    pub fn check_or_pin(&self, server_key: &str, actual_fp: &str) -> Result<(), NetError> {
+        let mut guard = self.entries.write();
+        if let Some(path) = &self.backing_path {
+            let lock_path = Self::lock_path(path);
+            with_file_lock(&lock_path, || {
+                let disk = Self::read_disk_map(path)?;
+                for (k, v) in disk {
+                    guard.insert(k, v);
+                }
+                if let Some(expected) = guard.get(server_key) {
+                    if expected != actual_fp {
+                        return Err(NetError::CertFingerprintMismatch {
+                            server_key: server_key.to_string(),
+                            expected: expected.clone(),
+                            actual: actual_fp.to_string(),
+                        });
+                    }
+                    return Ok(());
+                }
+                guard.insert(server_key.to_string(), actual_fp.to_string());
+                let json = serde_json::to_vec_pretty(&*guard)
+                    .map_err(|e| NetError::Tls(format!("known_servers serialize failed: {e}")))?;
+                atomic_write_file(path, &json)?;
+                Ok(())
+            })
+        } else {
+            if let Some(expected) = guard.get(server_key) {
+                if expected != actual_fp {
+                    return Err(NetError::CertFingerprintMismatch {
+                        server_key: server_key.to_string(),
+                        expected: expected.clone(),
+                        actual: actual_fp.to_string(),
+                    });
+                }
+                return Ok(());
+            }
+            guard.insert(server_key.to_string(), actual_fp.to_string());
+            Ok(())
+        }
     }
 
     pub fn pin(&self, server_key: impl Into<String>, fingerprint_hex: String) -> Result<(), NetError> {
         let key = server_key.into();
-        {
-            let mut guard = self.entries.write();
-            guard.insert(key, fingerprint_hex);
-        }
+        let mut guard = self.entries.write();
         if let Some(path) = &self.backing_path {
-            let snapshot = self.entries.read().clone();
-            let json = serde_json::to_vec_pretty(&snapshot)
-                .map_err(|e| NetError::Tls(format!("known_servers serialize failed: {e}")))?;
-            fs::write(path, json)?;
+            let lock_path = Self::lock_path(path);
+            with_file_lock(&lock_path, || {
+                let mut disk = Self::read_disk_map(path)?;
+                disk.insert(key.clone(), fingerprint_hex.clone());
+                let json = serde_json::to_vec_pretty(&disk)
+                    .map_err(|e| NetError::Tls(format!("known_servers serialize failed: {e}")))?;
+                atomic_write_file(path, &json)?;
+                *guard = disk;
+                Ok(())
+            })
+        } else {
+            guard.insert(key, fingerprint_hex);
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -180,6 +260,7 @@ pub struct TofuCertVerifier {
     auto_trust_on_first_use: bool,
     supported_algs: WebPkiSupportedAlgorithms,
     last_rejection: Arc<Mutex<Option<CertRejectReason>>>,
+    pending_pin: Arc<Mutex<Option<String>>>,
 }
 
 impl TofuCertVerifier {
@@ -192,11 +273,16 @@ impl TofuCertVerifier {
             auto_trust_on_first_use,
             supported_algs,
             last_rejection: Arc::new(Mutex::new(None)),
+            pending_pin: Arc::new(Mutex::new(None)),
         }
     }
 
     pub(crate) fn take_rejection(&self) -> Option<CertRejectReason> {
         self.last_rejection.lock().take()
+    }
+
+    pub(crate) fn take_pending_pin(&self) -> Option<String> {
+        self.pending_pin.lock().take()
     }
 }
 
@@ -226,11 +312,8 @@ impl ServerCertVerifier for TofuCertVerifier {
         }
 
         if self.auto_trust_on_first_use {
-            if let Err(err) = self.store.pin(&self.server_key, actual_fp) {
-                return Err(rustls::Error::General(format!(
-                    "failed to persist TOFU fingerprint: {err}"
-                )));
-            }
+            // Defer pinning until after mutual PSK authentication completes.
+            *self.pending_pin.lock() = Some(actual_fp);
             return Ok(ServerCertVerified::assertion());
         }
 
@@ -325,4 +408,37 @@ pub fn build_client_config(verifier: Arc<TofuCertVerifier>) -> Result<quinn::Cli
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tofu_store_atomic_persistence_and_corrupt_file_protection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("known_servers.json");
+
+        let s1 = TofuStore::open(path.clone()).unwrap();
+        s1.check_or_pin("srv-a", "fp-a1").unwrap();
+
+        // Separate handle sees persisted pin and rejects mismatch without overwriting.
+        let s2 = TofuStore::open(path.clone()).unwrap();
+        assert_eq!(s2.get("srv-a").as_deref(), Some("fp-a1"));
+        let mismatch = s2.check_or_pin("srv-a", "fp-evil").unwrap_err();
+        assert!(matches!(mismatch, NetError::CertFingerprintMismatch { .. }));
+        assert_eq!(s2.get("srv-a").as_deref(), Some("fp-a1"));
+
+        // Sibling pin merges instead of clobbering srv-a.
+        s2.check_or_pin("srv-b", "fp-b1").unwrap();
+        assert_eq!(s1.get("srv-b").as_deref(), Some("fp-b1"));
+        assert_eq!(s1.get("srv-a").as_deref(), Some("fp-a1"));
+
+        // Corrupt JSON fails closed and preserves the original bytes on disk.
+        let bad = b"{not-valid-json";
+        fs::write(&path, bad).unwrap();
+        assert!(TofuStore::open(path.clone()).is_err());
+        assert!(s1.check_or_pin("srv-c", "fp-c1").is_err());
+        assert_eq!(fs::read(&path).unwrap(), bad);
+    }
 }

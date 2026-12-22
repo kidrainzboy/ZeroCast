@@ -374,6 +374,8 @@ impl UdpTransport {
                 Ok(pair) => pair,
                 // Windows Winsock emits WSAECONNRESET (10054) on UDP sockets after ICMP Port Unreachable.
                 Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                // Windows Winsock emits WSAEMSGSIZE (10040) when a datagram exceeds rx_buf.len().
+                Err(err) if err.raw_os_error() == Some(10040) => continue,
                 Err(err) => return Err(err.into()),
             };
             let datagram = &rx_buf[..n];
@@ -401,5 +403,53 @@ impl UdpTransport {
             state.set_remote_addr(src_addr);
             return Ok((header, src_addr));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recv_packet_ignores_oversized_udp_datagram() {
+        let keys = UdpSessionKeys {
+            server_to_client_key: [0x11u8; 32],
+            client_to_server_key: [0x22u8; 32],
+        };
+        let token = 42u32;
+        let server_udp = UdpTransport::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let server_addr = server_udp.local_addr().unwrap();
+        server_udp.register_session(Arc::new(UdpSessionState::new_server(token, &keys, None)));
+
+        let client_udp = UdpTransport::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        client_udp.register_session(Arc::new(UdpSessionState::new_client(
+            token,
+            &keys,
+            server_addr,
+        )));
+
+        let raw_sender = tokio::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let oversized = vec![0xABu8; 2500];
+        let _ = raw_sender.send_to(&oversized, server_addr).await.unwrap();
+        client_udp
+            .send_feedback(token, &FeedbackPayload::ClientHelloHolePunch)
+            .await
+            .unwrap();
+
+        let (hdr, _payload, _src) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            server_udp.recv_packet(),
+        )
+        .await
+        .expect("timed out waiting for valid UDP packet after oversized datagram")
+        .expect("recv_packet must not fail on WSAEMSGSIZE");
+        assert_eq!(hdr.packet_type, UdpPacketType::Feedback);
+        assert_eq!(hdr.session_token, token);
     }
 }

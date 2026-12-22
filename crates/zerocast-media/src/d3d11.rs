@@ -9,7 +9,7 @@ use windows::Win32::{
         Direct3D11::{
             D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
-            D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
             D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
             D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
@@ -26,7 +26,7 @@ use windows::Win32::{
                 DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
             },
             CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_OUTPUT_DESC, IDXGIAdapter1,
-            IDXGIFactory1, IDXGIOutput, IDXGIResource,
+            IDXGIFactory1, IDXGIOutput,
         },
         Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
     },
@@ -38,7 +38,7 @@ use windows::Win32::{
 };
 use windows_core::{Interface, PCWSTR};
 
-use crate::MediaError;
+use crate::{MediaError, mf_encoder::com_refcount};
 
 static MF_INIT: Once = Once::new();
 
@@ -356,6 +356,8 @@ impl D3D11Context {
     }
 }
 
+const NV12_RING_LEN: usize = 6;
+
 /// GPU-side BGRA -> NV12 color converter using `ID3D11VideoProcessor`.
 pub struct BgraToNv12Converter {
     video_device: ID3D11VideoDevice,
@@ -366,8 +368,9 @@ pub struct BgraToNv12Converter {
     context: ID3D11DeviceContext,
     width: u32,
     height: u32,
-    nv12_ring: [ID3D11Texture2D; 3],
-    nv12_out_views: [ID3D11VideoProcessorOutputView; 3],
+    nv12_ring: [ID3D11Texture2D; NV12_RING_LEN],
+    nv12_out_views: [ID3D11VideoProcessorOutputView; NV12_RING_LEN],
+    nv12_idle_refcount: u32,
     cached_in_view: Option<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     ring_idx: usize,
 }
@@ -430,6 +433,9 @@ impl BgraToNv12Converter {
                 create_nv12_vp_output(&ctx.device, width, height)?,
                 create_nv12_vp_output(&ctx.device, width, height)?,
                 create_nv12_vp_output(&ctx.device, width, height)?,
+                create_nv12_vp_output(&ctx.device, width, height)?,
+                create_nv12_vp_output(&ctx.device, width, height)?,
+                create_nv12_vp_output(&ctx.device, width, height)?,
             ];
             let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -450,7 +456,11 @@ impl BgraToNv12Converter {
                 create_out_view(&nv12_ring[0])?,
                 create_out_view(&nv12_ring[1])?,
                 create_out_view(&nv12_ring[2])?,
+                create_out_view(&nv12_ring[3])?,
+                create_out_view(&nv12_ring[4])?,
+                create_out_view(&nv12_ring[5])?,
             ];
+            let nv12_idle_refcount = com_refcount(&nv12_ring[0]);
 
             Ok(Self {
                 video_device,
@@ -463,6 +473,7 @@ impl BgraToNv12Converter {
                 height,
                 nv12_ring,
                 nv12_out_views,
+                nv12_idle_refcount,
                 cached_in_view: None,
                 ring_idx: 0,
             })
@@ -513,7 +524,12 @@ impl BgraToNv12Converter {
                 .2
                 .clone();
 
-            self.ring_idx = (self.ring_idx + 1) % self.nv12_ring.len();
+            let next = (self.ring_idx + 1) % self.nv12_ring.len();
+            let chosen = (0..self.nv12_ring.len())
+                .map(|off| (next + off) % self.nv12_ring.len())
+                .find(|&slot| com_refcount(&self.nv12_ring[slot]) <= self.nv12_idle_refcount)
+                .unwrap_or(next);
+            self.ring_idx = chosen;
             let out_view = &self.nv12_out_views[self.ring_idx];
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
@@ -722,216 +738,6 @@ impl Nv12StagingReader {
     }
 }
 
-/// GPU-shared BGRA texture exported via `IDXGIResource::GetSharedHandle` for OBS `gs_texture_open_shared`.
-pub struct SharedGpuTexture {
-    ctx: D3D11Context,
-    video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext,
-    enumerator: ID3D11VideoProcessorEnumerator,
-    processor: ID3D11VideoProcessor,
-    _shared_tex: ID3D11Texture2D,
-    out_view: ID3D11VideoProcessorOutputView,
-    cached_in_view: Option<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
-    shared_handle: u32,
-    width: u32,
-    height: u32,
-}
-
-unsafe impl Send for SharedGpuTexture {}
-
-impl SharedGpuTexture {
-    pub fn new(ctx: &D3D11Context, width: u32, height: u32) -> Result<Self, MediaError> {
-        let width = (width & !1).max(2);
-        let height = (height & !1).max(2);
-
-        unsafe {
-            let video_device: ID3D11VideoDevice = ctx.device.cast()?;
-            let video_context: ID3D11VideoContext = ctx.context.cast()?;
-
-            let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                InputWidth: width,
-                InputHeight: height,
-                OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: 60,
-                    Denominator: 1,
-                },
-                OutputWidth: width,
-                OutputHeight: height,
-                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-            };
-
-            let enumerator = video_device.CreateVideoProcessorEnumerator(&content_desc)?;
-            let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
-
-            if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
-                vc1.VideoProcessorSetStreamColorSpace1(
-                    &processor,
-                    0,
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                );
-                vc1.VideoProcessorSetOutputColorSpace1(
-                    &processor,
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                );
-            }
-
-            let rect = RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
-            };
-            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect));
-            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
-            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
-
-            let tex_desc = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
-            };
-            let mut tex = None;
-            ctx.device.CreateTexture2D(&tex_desc, None, Some(&mut tex))?;
-            let shared_tex = tex.ok_or_else(|| MediaError::Win32("null shared texture".into()))?;
-
-            let dxgi_res: IDXGIResource = shared_tex.cast()?;
-            let handle = dxgi_res.GetSharedHandle()?;
-            let shared_handle = handle.0 as usize as u32;
-            if shared_handle == 0 {
-                return Err(MediaError::Win32("GetSharedHandle returned null handle".into()));
-            }
-
-            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
-                        MipSlice: 0,
-                    },
-                },
-            };
-            let mut out_view = None;
-            video_device
-                .CreateVideoProcessorOutputView(
-                    &shared_tex,
-                    &enumerator,
-                    &out_desc,
-                    Some(&mut out_view),
-                )
-                .map_err(|e| MediaError::Win32(format!("Shared VP OutputView: {e}")))?;
-            let out_view =
-                out_view.ok_or_else(|| MediaError::Win32("null shared VP output".into()))?;
-
-            Ok(Self {
-                ctx: ctx.clone(),
-                video_device,
-                video_context,
-                enumerator,
-                processor,
-                _shared_tex: shared_tex,
-                out_view,
-                cached_in_view: None,
-                shared_handle,
-                width,
-                height,
-            })
-        }
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn shared_handle(&self) -> u32 {
-        self.shared_handle
-    }
-
-    /// Converts an NV12 GPU texture directly into the shared BGRA texture on GPU (zero CPU readback).
-    pub fn copy_from_nv12_to_shared_bgra(
-        &mut self,
-        nv12_tex: &ID3D11Texture2D,
-    ) -> Result<(), MediaError> {
-        unsafe {
-            let ptr = Interface::as_raw(nv12_tex) as usize;
-            let hit = matches!(&self.cached_in_view, Some((p, _, _)) if *p == ptr);
-            if !hit {
-                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                            MipSlice: 0,
-                            ArraySlice: 0,
-                        },
-                    },
-                };
-                let mut in_view = None;
-                self.video_device
-                    .CreateVideoProcessorInputView(
-                        nv12_tex,
-                        &self.enumerator,
-                        &in_desc,
-                        Some(&mut in_view),
-                    )
-                    .map_err(|e| MediaError::Win32(format!("Shared VP InputView: {e}")))?;
-                let in_view =
-                    in_view.ok_or_else(|| MediaError::Win32("null shared VP input".into()))?;
-                self.cached_in_view = Some((ptr, nv12_tex.clone(), in_view));
-            }
-            let in_view = self
-                .cached_in_view
-                .as_ref()
-                .expect("cached")
-                .2
-                .clone();
-
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                OutputIndex: 0,
-                InputFrameOrField: 0,
-                PastFrames: 0,
-                FutureFrames: 0,
-                ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-                ppFutureSurfaces: std::ptr::null_mut(),
-                ppPastSurfacesRight: std::ptr::null_mut(),
-                pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
-                ppFutureSurfacesRight: std::ptr::null_mut(),
-            };
-
-            let res = self.video_context.VideoProcessorBlt(
-                &self.processor,
-                &self.out_view,
-                0,
-                std::slice::from_ref(&stream),
-            );
-            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-            std::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
-            res.map_err(|e| MediaError::Win32(format!("Shared VideoProcessorBlt: {e}")))?;
-            self.ctx.context.Flush();
-            Ok(())
-        }
-    }
-}
-
 /// Converts a top-down 32-bit BGRA buffer into studio-range BT.709 NV12 on CPU (pure-CPU fallback).
 pub fn convert_bgra_to_nv12_cpu(
     bgra: &[u8],
@@ -949,7 +755,7 @@ pub fn convert_bgra_to_nv12_cpu(
     for y in 0..avail_h {
         let row = &bgra[y * src_stride..y * src_stride + w * 4];
         let y_row = &mut y_plane[y * w..(y + 1) * w];
-        for (x, px) in row.chunks_exact(4).take(w).enumerate() {
+        for (x, px) in row.as_chunks::<4>().0.iter().take(w).enumerate() {
             let b = px[0] as i32;
             let g = px[1] as i32;
             let r = px[2] as i32;

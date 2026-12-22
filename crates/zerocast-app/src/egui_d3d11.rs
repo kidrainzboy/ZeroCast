@@ -86,6 +86,12 @@ struct GpuTexture {
     height: u32,
 }
 
+struct CpuTexture {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
 struct DrawBatch {
     index_start: u32,
     index_count: u32,
@@ -107,6 +113,7 @@ pub struct EguiD3D11Painter {
     vb: Option<(ID3D11Buffer, usize)>,
     ib: Option<(ID3D11Buffer, usize)>,
     textures: HashMap<egui::TextureId, GpuTexture>,
+    cpu_textures: HashMap<egui::TextureId, CpuTexture>,
     scratch_vertices: Vec<EguiVertex>,
     scratch_indices: Vec<u32>,
     scratch_draws: Vec<DrawBatch>,
@@ -239,6 +246,7 @@ impl EguiD3D11Painter {
                 vb: None,
                 ib: None,
                 textures: HashMap::new(),
+                cpu_textures: HashMap::new(),
                 scratch_vertices: Vec::new(),
                 scratch_indices: Vec::new(),
                 scratch_draws: Vec::new(),
@@ -263,6 +271,82 @@ impl EguiD3D11Painter {
     pub fn free_textures(&mut self, delta: &egui::TexturesDelta) {
         for id in &delta.free {
             self.textures.remove(id);
+            self.cpu_textures.remove(id);
+        }
+    }
+
+    /// Rebuilds all GPU resources on a new D3D11 device after device-lost and re-uploads cached textures.
+    pub fn recreate_for_device(
+        &mut self,
+        device: &ID3D11Device,
+        _context: &ID3D11DeviceContext,
+    ) -> Result<()> {
+        let mut fresh = Self::new(device)?;
+        let saved = std::mem::take(&mut self.cpu_textures);
+        for (id, cpu) in saved {
+            fresh.create_gpu_texture_from_rgba(device, id, cpu.width, cpu.height, &cpu.rgba)?;
+            fresh.cpu_textures.insert(id, cpu);
+        }
+        *self = fresh;
+        Ok(())
+    }
+
+    fn create_gpu_texture_from_rgba(
+        &mut self,
+        device: &ID3D11Device,
+        id: egui::TextureId,
+        w: u32,
+        h: u32,
+        rgba_bytes: &[u8],
+    ) -> Result<()> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let sub = D3D11_SUBRESOURCE_DATA {
+                pSysMem: rgba_bytes.as_ptr().cast(),
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: w * h * 4,
+            };
+            let mut tex = None;
+            device.CreateTexture2D(&desc, Some(&sub), Some(&mut tex))?;
+            let tex = tex.context("egui CreateTexture2D")?;
+
+            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            let mut srv = None;
+            device.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))?;
+            let srv = srv.context("egui SRV")?;
+
+            self.textures.insert(
+                id,
+                GpuTexture {
+                    _tex: tex,
+                    srv,
+                    width: w,
+                    height: h,
+                },
+            );
+            Ok(())
         }
     }
 
@@ -300,53 +384,26 @@ impl EguiD3D11Painter {
                     (w * 4) as u32,
                     0,
                 );
+                if let Some(cpu) = self.cpu_textures.get_mut(&id) {
+                    let dst_stride = cpu.width as usize * 4;
+                    let src_stride = w * 4;
+                    for row in 0..h {
+                        let dst_off = (oy + row) * dst_stride + ox * 4;
+                        let src_off = row * src_stride;
+                        cpu.rgba[dst_off..dst_off + src_stride]
+                            .copy_from_slice(&rgba_bytes[src_off..src_off + src_stride]);
+                    }
+                }
                 return Ok(());
             }
 
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w as u32,
-                Height: h as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            };
-            let sub = D3D11_SUBRESOURCE_DATA {
-                pSysMem: rgba_bytes.as_ptr().cast(),
-                SysMemPitch: (w * 4) as u32,
-                SysMemSlicePitch: (w * h * 4) as u32,
-            };
-            let mut tex = None;
-            device.CreateTexture2D(&desc, Some(&sub), Some(&mut tex))?;
-            let tex = tex.context("egui CreateTexture2D")?;
-
-            let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_SRV {
-                        MostDetailedMip: 0,
-                        MipLevels: 1,
-                    },
-                },
-            };
-            let mut srv = None;
-            device.CreateShaderResourceView(&tex, Some(&srv_desc), Some(&mut srv))?;
-            let srv = srv.context("egui SRV")?;
-
-            self.textures.insert(
+            self.create_gpu_texture_from_rgba(device, id, w as u32, h as u32, rgba_bytes)?;
+            self.cpu_textures.insert(
                 id,
-                GpuTexture {
-                    _tex: tex,
-                    srv,
+                CpuTexture {
                     width: w as u32,
                     height: h as u32,
+                    rgba: rgba_bytes.to_vec(),
                 },
             );
             Ok(())
@@ -664,6 +721,112 @@ mod tests {
                 && bgra[2].abs_diff(240) <= 2
                 && bgra[3].abs_diff(255) <= 2,
             "expected BGRA ~(60, 120, 240, 255), got {bgra:?}"
+        );
+    }
+
+    #[test]
+    fn recreate_for_device_reuploads_cached_textures_and_renders() {
+        let d3d1 = zerocast_media::D3D11Context::default_hardware().expect("init D3D11 #1");
+        let mut painter = EguiD3D11Painter::new(&d3d1.device).expect("init painter #1");
+
+        let tex_id = egui::TextureId::Managed(42);
+        let base_img = egui::ColorImage::filled([2, 2], egui::Color32::from_rgba_unmultiplied(10, 20, 30, 255));
+        let patch_img = egui::ColorImage::filled([1, 1], egui::Color32::from_rgba_unmultiplied(240, 120, 60, 255));
+        let mut delta = egui::TexturesDelta::default();
+        delta.set.insert(
+            tex_id,
+            vec![
+                egui::epaint::ImageDelta::full(base_img, egui::TextureOptions::NEAREST),
+                egui::epaint::ImageDelta::partial([1, 1], patch_img, egui::TextureOptions::NEAREST),
+            ]
+            .into(),
+        );
+        painter
+            .upload_textures(&d3d1.device, &d3d1.context, &delta)
+            .expect("upload textures on device #1");
+        delta.clear();
+
+        let d3d2 = zerocast_media::D3D11Context::default_hardware().expect("init D3D11 #2");
+        painter
+            .recreate_for_device(&d3d2.device, &d3d2.context)
+            .expect("recreate painter on device #2");
+
+        let cpu = painter.cpu_textures.get(&tex_id).expect("cached cpu texture preserved");
+        assert_eq!((cpu.width, cpu.height), (2, 2));
+        // Patched pixel at (1, 1) must reflect the partial update.
+        assert_eq!(&cpu.rgba[12..16], &[240, 120, 60, 255]);
+        assert!(painter.textures.contains_key(&tex_id));
+
+        let w = 8u32;
+        let h = 8u32;
+        let bgra = unsafe {
+            let rt_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            };
+            let mut rt_tex = None;
+            d3d2.device.CreateTexture2D(&rt_desc, None, Some(&mut rt_tex)).unwrap();
+            let rt_tex = rt_tex.unwrap();
+            let mut rtv = None;
+            d3d2.device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv)).unwrap();
+            let rtv = rtv.unwrap();
+            d3d2.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            d3d2.context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            d3d2.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+
+            let mut mesh = egui::Mesh::with_texture(tex_id);
+            mesh.add_rect_with_uv(
+                egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(w as f32, h as f32)),
+                egui::Rect::from_min_max(egui::pos2(0.75, 0.75), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            let prims = vec![egui::ClippedPrimitive {
+                clip_rect: egui::Rect::EVERYTHING,
+                primitive: egui::epaint::Primitive::Mesh(mesh),
+            }];
+            painter
+                .paint(&d3d2.device, &d3d2.context, (w, h), 1.0, &prims)
+                .expect("paint using recreated texture");
+            d3d2.context.OMSetRenderTargets(None, None);
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..rt_desc
+            };
+            let mut staging = None;
+            d3d2.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)).unwrap();
+            let staging = staging.unwrap();
+            d3d2.context.CopyResource(&staging, &rt_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            d3d2.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let ptr = mapped.pData.cast::<u8>();
+            let px = [*ptr.add(0), *ptr.add(1), *ptr.add(2), *ptr.add(3)];
+            d3d2.context.Unmap(&staging, 0);
+            px
+        };
+
+        assert!(
+            bgra[0].abs_diff(60) <= 2
+                && bgra[1].abs_diff(120) <= 2
+                && bgra[2].abs_diff(240) <= 2
+                && bgra[3].abs_diff(255) <= 2,
+            "expected patched BGRA ~(60, 120, 240, 255) after recreate, got {bgra:?}"
         );
     }
 }

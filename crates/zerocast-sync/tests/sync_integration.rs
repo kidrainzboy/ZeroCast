@@ -194,30 +194,46 @@ async fn simultaneous_edit_creates_sync_conflict_copy() {
 
     // Divergent edits on both peers.
     std::fs::write(dir_a.path().join("notes.txt"), b"local-edit-from-A").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
     std::fs::write(dir_b.path().join("notes.txt"), b"remote-edit-from-B").unwrap();
 
     let stats =
         run_one_sync_round(&engine_a, engine_b.clone(), &hconn.connection, &cconn.connection, &gov).await;
     assert_eq!(stats.conflicts, 1);
-    assert_eq!(
-        std::fs::read(dir_a.path().join("notes.txt")).unwrap(),
-        b"local-edit-from-A"
-    );
 
-    let conflict_files: Vec<_> = std::fs::read_dir(dir_a.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("notes.sync-conflict-")
-        })
-        .collect();
-    assert_eq!(conflict_files.len(), 1);
-    assert_eq!(
-        std::fs::read(conflict_files[0].path()).unwrap(),
-        b"remote-edit-from-B"
-    );
+    let a_content = std::fs::read(dir_a.path().join("notes.txt")).unwrap();
+    let b_content = std::fs::read(dir_b.path().join("notes.txt")).unwrap();
+    assert_eq!(a_content, b_content, "both peers must converge to deterministic winner");
+
+    let collect_conflicts = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("notes.sync-conflict-"))
+            })
+            .collect()
+    };
+    let mut all_conflicts = collect_conflicts(dir_a.path());
+    all_conflicts.extend(collect_conflicts(dir_b.path()));
+    assert_eq!(all_conflicts.len(), 1);
+    let loser_content = std::fs::read(&all_conflicts[0]).unwrap();
+    let mut seen = [a_content, loser_content];
+    seen.sort();
+    let mut expected = [b"local-edit-from-A".to_vec(), b"remote-edit-from-B".to_vec()];
+    expected.sort();
+    assert_eq!(seen, expected);
+
+    // Round 2 must be completely clean: no conflicts, no transfers, no IntegrityMismatch.
+    let round2 =
+        run_one_sync_round(&engine_a, engine_b.clone(), &hconn.connection, &cconn.connection, &gov).await;
+    assert_eq!(round2.conflicts, 0);
+    assert_eq!(round2.downloaded_files, 0);
+    assert_eq!(round2.uploaded_files, 0);
+    assert_eq!(round2.chunks_transferred, 0);
 
     cconn.connection.close(0u32.into(), b"done");
     host.close();
@@ -461,12 +477,22 @@ async fn multi_folder_and_multi_peer_per_peer_baselines_and_conflict() {
     round_peer(&eng_a1, eng_b.clone(), "peer-b", &b_conn.connection, &a_to_b.connection, &gov).await;
     assert_eq!(std::fs::read(dir_b.path().join("shared.txt")).unwrap(), b"v2-from-A");
 
-    // Meanwhile C independently edits shared.txt -> syncing A <-> C must detect conflict!
+    // Meanwhile C independently edits shared.txt -> syncing A <-> C must detect conflict and converge!
     std::fs::write(dir_c.path().join("shared.txt"), b"v2-from-C").unwrap();
     let st_c =
         round_peer(&eng_a1, eng_c.clone(), "peer-c", &c_conn.connection, &a_to_c.connection, &gov).await;
     assert_eq!(st_c.conflicts, 1, "per-peer baseline must catch concurrent edit on C");
-    assert_eq!(std::fs::read(dir_a1.path().join("shared.txt")).unwrap(), b"v2-from-A");
+    let a_val = std::fs::read(dir_a1.path().join("shared.txt")).unwrap();
+    let c_val = std::fs::read(dir_c.path().join("shared.txt")).unwrap();
+    assert_eq!(a_val, c_val, "A and C must converge to the same winner");
+
+    // Round 2 between A and C must remain clean.
+    let st_c2 =
+        round_peer(&eng_a1, eng_c.clone(), "peer-c", &c_conn.connection, &a_to_c.connection, &gov).await;
+    assert_eq!(st_c2.conflicts, 0);
+    assert_eq!(st_c2.downloaded_files, 0);
+    assert_eq!(st_c2.uploaded_files, 0);
+    assert_eq!(st_c2.chunks_transferred, 0);
 
     a_to_b.connection.close(0u32.into(), b"done");
     a_to_c.connection.close(0u32.into(), b"done");
@@ -604,6 +630,381 @@ async fn open_locked_pptx_defers_without_conflict_or_aborting_other_files() {
     assert_eq!(st2.conflicts, 0);
     assert!(st2.deferred_files.is_empty());
     assert_eq!(std::fs::read(dir_a.path().join("deck.pptx")).unwrap(), b"pptx-v2-from-B");
+
+    cconn.connection.close(0u32.into(), b"done");
+    host.close();
+}
+
+#[tokio::test]
+async fn responder_receive_only_does_not_leak_snapshot_or_chunks() {
+    let dir_b = TempDir::new().unwrap();
+    std::fs::write(dir_b.path().join("private.txt"), b"top-secret").unwrap();
+    let idx_b = Arc::new(SyncIndex::open_in_memory().unwrap());
+    let engine_b = Arc::new(
+        FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "ro".into(),
+                root_dir: dir_b.path().to_path_buf(),
+                mode: SyncMode::ReceiveOnly,
+                peer_name: "peer-b".into(),
+            },
+            idx_b,
+        )
+        .unwrap(),
+    );
+    // Pre-populate index to prove ReceiveOnly blocks chunk serving even for indexed entries.
+    assert_eq!(engine_b.scan_local().unwrap().len(), 1);
+
+    let (host, hconn, cconn) = setup_quic_pair(ClientRole::FileSync).await;
+    let gov = Arc::new(BandwidthGovernor::default());
+
+    let hq = hconn.connection.clone();
+    let gov_r = gov.clone();
+    let eng_r = engine_b.clone();
+    let resp_task = tokio::spawn(async move {
+        let (mut s, mut r) = hq.accept_bi().await.unwrap();
+        let mut magic = [0u8; 1];
+        r.read_exact(&mut magic).await.unwrap();
+        let SyncMessage::Hello {
+            peer_name, mode, ..
+        } = recv_sync_frame::<SyncMessage>(&mut r).await.unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        eng_r
+            .handle_sync_responder(&mut s, &mut r, &peer_name, mode, &gov_r)
+            .await
+            .unwrap()
+    });
+
+    let (mut send, mut recv) = cconn.connection.open_bi().await.unwrap();
+    send.write_all(&[SYNC_STREAM_MAGIC]).await.unwrap();
+    zerocast_sync::wire::send_sync_frame(
+        &mut send,
+        &SyncMessage::Hello {
+            folder_id: "ro".into(),
+            peer_name: "peer-a".into(),
+            mode: SyncMode::TwoWay,
+        },
+        &gov,
+    )
+    .await
+    .unwrap();
+
+    let mut scratch = Vec::new();
+    let snap = zerocast_sync::wire::recv_index_snapshot(&mut recv, &mut scratch)
+        .await
+        .unwrap();
+    assert!(snap.is_empty(), "ReceiveOnly responder must send empty snapshot");
+
+    // Send empty initiator snapshot and try requesting private.txt chunks anyway.
+    zerocast_sync::wire::send_index_snapshot(&mut send, "ro", &[], &gov, &mut scratch)
+        .await
+        .unwrap();
+    zerocast_sync::wire::send_sync_frame(
+        &mut send,
+        &SyncMessage::RequestChunks {
+            folder_id: "ro".into(),
+            rel_path: "private.txt".into(),
+            chunk_indices: vec![0],
+        },
+        &gov,
+    )
+    .await
+    .unwrap();
+    let resp = recv_sync_frame::<SyncMessage>(&mut recv).await.unwrap();
+    assert!(
+        matches!(resp, SyncMessage::ChunkUnavailable { .. }),
+        "expected ChunkUnavailable from ReceiveOnly responder, got {resp:?}"
+    );
+    zerocast_sync::wire::send_sync_frame(
+        &mut send,
+        &SyncMessage::ApplyComplete { converged: vec![] },
+        &gov,
+    )
+    .await
+    .unwrap();
+    let _ = resp_task.await.unwrap();
+    cconn.connection.close(0u32.into(), b"done");
+    host.close();
+}
+
+#[tokio::test]
+async fn incoming_ignored_and_invalid_paths_rejected_and_serve_checks_index() {
+    let dir_a = TempDir::new().unwrap();
+    std::fs::write(dir_a.path().join(".zerocastignore"), "secret.txt\n").unwrap();
+    std::fs::write(dir_a.path().join("unindexed.txt"), b"do-not-serve").unwrap();
+    let idx_a = Arc::new(SyncIndex::open_in_memory().unwrap());
+    let engine_a = Arc::new(
+        FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "sec".into(),
+                root_dir: dir_a.path().to_path_buf(),
+                mode: SyncMode::TwoWay,
+                peer_name: "peer-a".into(),
+            },
+            idx_a,
+        )
+        .unwrap(),
+    );
+
+    let (host, hconn, cconn) = setup_quic_pair(ClientRole::FileSync).await;
+    let gov = Arc::new(BandwidthGovernor::default());
+
+    // 1. Incoming ignored files & .zerocastignore overwrite must be silently skipped;
+    //    requesting an unindexed file on disk must return ChunkUnavailable.
+    let hq = hconn.connection.clone();
+    let gov_r = gov.clone();
+    let eng_r = engine_a.clone();
+    let resp1 = tokio::spawn(async move {
+        let (mut s, mut r) = hq.accept_bi().await.unwrap();
+        let mut magic = [0u8; 1];
+        r.read_exact(&mut magic).await.unwrap();
+        let SyncMessage::Hello {
+            peer_name, mode, ..
+        } = recv_sync_frame::<SyncMessage>(&mut r).await.unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        eng_r
+            .handle_sync_responder(&mut s, &mut r, &peer_name, mode, &gov_r)
+            .await
+    });
+
+    let (mut send, mut recv) = cconn.connection.open_bi().await.unwrap();
+    send.write_all(&[SYNC_STREAM_MAGIC]).await.unwrap();
+    zerocast_sync::wire::send_sync_frame(
+        &mut send,
+        &SyncMessage::Hello {
+            folder_id: "sec".into(),
+            peer_name: "attacker".into(),
+            mode: SyncMode::TwoWay,
+        },
+        &gov,
+    )
+    .await
+    .unwrap();
+    let mut scratch = Vec::new();
+    let _ = zerocast_sync::wire::recv_index_snapshot(&mut recv, &mut scratch)
+        .await
+        .unwrap();
+
+    let h = *blake3::hash(b"evil").as_bytes();
+    let root = *blake3::hash(&h).as_bytes();
+    let mk = |rel: &str| zerocast_sync::FileManifest {
+        rel_path: rel.into(),
+        size: 4,
+        mtime_unix_ms: 9999,
+        blake3_root: root,
+        chunks: vec![zerocast_sync::ChunkInfo {
+            index: 0,
+            offset: 0,
+            len: 4,
+            blake3_hash: h,
+        }],
+        revision: 1,
+        deleted: false,
+    };
+    zerocast_sync::wire::send_index_snapshot(
+        &mut send,
+        "sec",
+        &[mk("secret.txt"), mk(".zerocastignore")],
+        &gov,
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+
+    // Ask for unindexed.txt (present on disk but removed from index below / not yet synced).
+    engine_a.index.delete_folder("sec").unwrap();
+    zerocast_sync::wire::send_sync_frame(
+        &mut send,
+        &SyncMessage::RequestChunks {
+            folder_id: "sec".into(),
+            rel_path: "unindexed.txt".into(),
+            chunk_indices: vec![0],
+        },
+        &gov,
+    )
+    .await
+    .unwrap();
+    let unidx_resp = recv_sync_frame::<SyncMessage>(&mut recv).await.unwrap();
+    assert!(
+        matches!(unidx_resp, SyncMessage::ChunkUnavailable { .. }),
+        "expected ChunkUnavailable for unindexed file, got {unidx_resp:?}"
+    );
+    zerocast_sync::wire::send_sync_frame(
+        &mut send,
+        &SyncMessage::ApplyComplete { converged: vec![] },
+        &gov,
+    )
+    .await
+    .unwrap();
+    assert!(resp1.await.unwrap().is_ok());
+    assert!(!dir_a.path().join("secret.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir_a.path().join(".zerocastignore")).unwrap(),
+        "secret.txt\n"
+    );
+
+    // 2. Traversal path in remote snapshot must fail with InvalidPath.
+    let hq2 = hconn.connection.clone();
+    let gov_r2 = gov.clone();
+    let eng_r2 = engine_a.clone();
+    let resp2 = tokio::spawn(async move {
+        let (mut s, mut r) = hq2.accept_bi().await.unwrap();
+        let mut magic = [0u8; 1];
+        r.read_exact(&mut magic).await.unwrap();
+        let SyncMessage::Hello {
+            peer_name, mode, ..
+        } = recv_sync_frame::<SyncMessage>(&mut r).await.unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        eng_r2
+            .handle_sync_responder(&mut s, &mut r, &peer_name, mode, &gov_r2)
+            .await
+    });
+
+    let (mut send2, mut recv2) = cconn.connection.open_bi().await.unwrap();
+    send2.write_all(&[SYNC_STREAM_MAGIC]).await.unwrap();
+    zerocast_sync::wire::send_sync_frame(
+        &mut send2,
+        &SyncMessage::Hello {
+            folder_id: "sec".into(),
+            peer_name: "attacker".into(),
+            mode: SyncMode::TwoWay,
+        },
+        &gov,
+    )
+    .await
+    .unwrap();
+    let _ = zerocast_sync::wire::recv_index_snapshot(&mut recv2, &mut scratch)
+        .await
+        .unwrap();
+    zerocast_sync::wire::send_index_snapshot(
+        &mut send2,
+        "sec",
+        &[mk("../escape.txt")],
+        &gov,
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    zerocast_sync::wire::send_sync_frame(
+        &mut send2,
+        &SyncMessage::ApplyComplete { converged: vec![] },
+        &gov,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        resp2.await.unwrap(),
+        Err(zerocast_sync::SyncError::InvalidPath(_))
+    ));
+
+    cconn.connection.close(0u32.into(), b"done");
+    host.close();
+}
+
+#[tokio::test]
+async fn paginated_index_snapshot_roundtrip() {
+    let (host, hconn, cconn) = setup_quic_pair(ClientRole::FileSync).await;
+    let gov = Arc::new(BandwidthGovernor::default());
+
+    let entries: Vec<_> = (0..5)
+        .map(|i| zerocast_sync::FileManifest {
+            rel_path: format!("dir/file_{i}_with_longer_name.txt"),
+            size: 100 + i as u64,
+            mtime_unix_ms: 1000 + i as i64,
+            blake3_root: [i as u8; 32],
+            chunks: vec![],
+            revision: 1,
+            deleted: false,
+        })
+        .collect();
+    let expected = entries.clone();
+
+    let hq = hconn.connection.clone();
+    let rx_task = tokio::spawn(async move {
+        let (_s, mut r) = hq.accept_bi().await.unwrap();
+        let mut scratch = Vec::new();
+        zerocast_sync::wire::recv_index_snapshot(&mut r, &mut scratch)
+            .await
+            .unwrap()
+    });
+
+    let (mut send, _recv) = cconn.connection.open_bi().await.unwrap();
+    let mut scratch = Vec::new();
+    zerocast_sync::wire::send_index_snapshot_with_limit(
+        &mut send,
+        "paged",
+        &entries,
+        150,
+        &gov,
+        &mut scratch,
+    )
+    .await
+    .unwrap();
+    let _ = send.finish();
+
+    let received = rx_task.await.unwrap();
+    assert_eq!(received, expected);
+
+    cconn.connection.close(0u32.into(), b"done");
+    host.close();
+}
+
+#[tokio::test]
+async fn malicious_huge_chunk_len_rejected_without_oom() {
+    let dst_dir = TempDir::new().unwrap();
+    let (host, hconn, cconn) = setup_quic_pair(ClientRole::FileSync).await;
+    let gov = Arc::new(BandwidthGovernor::default());
+
+    let hq = hconn.connection.clone();
+    let dst_c = dst_dir.path().to_path_buf();
+    let gov_r = gov.clone();
+    let rx_task = tokio::spawn(async move {
+        let (mut s, mut r) = hq.accept_bi().await.unwrap();
+        let mut magic = [0u8; 1];
+        r.read_exact(&mut magic).await.unwrap();
+        receive_file_resumable(&mut s, &mut r, &dst_c, &gov_r).await
+    });
+
+    let (mut send, mut recv) = cconn.connection.open_bi().await.unwrap();
+    send.write_all(&[TRANSFER_STREAM_MAGIC]).await.unwrap();
+    let h = [0xEE; 32];
+    let bad_offer = zerocast_sync::TransferMessage::Offer {
+        transfer_id: "oom-test".into(),
+        file_name: "bomb.bin".into(),
+        manifest: zerocast_sync::FileManifest {
+            rel_path: "bomb.bin".into(),
+            size: u32::MAX as u64,
+            mtime_unix_ms: 1,
+            blake3_root: *blake3::hash(&h).as_bytes(),
+            chunks: vec![zerocast_sync::ChunkInfo {
+                index: 0,
+                offset: 0,
+                len: u32::MAX,
+                blake3_hash: h,
+            }],
+            revision: 1,
+            deleted: false,
+        },
+    };
+    zerocast_sync::wire::send_sync_frame(&mut send, &bad_offer, &gov)
+        .await
+        .unwrap();
+
+    let reply = recv_sync_frame::<zerocast_sync::TransferMessage>(&mut recv)
+        .await
+        .unwrap();
+    assert!(matches!(reply, zerocast_sync::TransferMessage::Error { .. }));
+    assert!(matches!(
+        rx_task.await.unwrap(),
+        Err(zerocast_sync::SyncError::IntegrityMismatch(_))
+    ));
+    assert!(!dst_dir.path().join("bomb.bin.zerocast.part").exists());
 
     cconn.connection.close(0u32.into(), b"done");
     host.close();

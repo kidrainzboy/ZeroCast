@@ -199,11 +199,7 @@ fn process_mdns_event(
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true);
 
-            let mut addresses: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
-            addresses.sort_by_key(|ip| match ip {
-                IpAddr::V4(_) => 0,
-                IpAddr::V6(_) => 1,
-            });
+            let addresses = sort_and_filter_mdns_addresses(info.get_addresses().iter().copied());
 
             let entry = DiscoveredServer {
                 service_fullname: fullname.clone(),
@@ -320,6 +316,48 @@ impl Drop for MdnsBrowser {
     }
 }
 
+fn mdns_ip_priority(ip: IpAddr) -> u8 {
+    if ip.is_loopback() {
+        return 7;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o[0] == 192 && o[1] == 168 {
+                0
+            } else if o[0] == 10 {
+                1
+            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                2
+            } else if o[0] == 169 && o[1] == 254 {
+                4
+            } else {
+                3
+            }
+        }
+        IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                6
+            } else {
+                5
+            }
+        }
+    }
+}
+
+fn sort_and_filter_mdns_addresses(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut filtered: Vec<IpAddr> = addrs
+        .into_iter()
+        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
+        .collect();
+    if filtered.iter().any(|ip| !ip.is_loopback()) {
+        filtered.retain(|ip| !ip.is_loopback());
+    }
+    filtered.sort_by_key(|&ip| (mdns_ip_priority(ip), ip));
+    filtered.dedup();
+    filtered
+}
+
 fn sanitize_server_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -336,5 +374,36 @@ fn sanitize_server_name(raw: &str) -> String {
         "zerocast-server".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn mdns_addresses_rank_deterministically_and_filter_loopback() {
+        let lan_192 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25));
+        let lan_10 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+        let lan_172 = IpAddr::V4(Ipv4Addr::new(172, 20, 1, 9));
+        let cgnat = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 12));
+        let apipa = IpAddr::V4(Ipv4Addr::new(169, 254, 8, 9));
+        let v6_ula = IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1));
+        let v6_ll = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let unspec = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+        let expected = vec![lan_192, lan_10, lan_172, cgnat, apipa, v6_ula, v6_ll];
+        let perm1 = sort_and_filter_mdns_addresses([
+            v6_ll, lo, apipa, unspec, cgnat, lan_172, v6_ula, lan_10, lan_192, lan_192,
+        ]);
+        let perm2 = sort_and_filter_mdns_addresses([
+            lan_192, lan_10, cgnat, lan_172, v6_ula, apipa, v6_ll, lo,
+        ]);
+        assert_eq!(perm1, expected);
+        assert_eq!(perm2, expected);
+
+        assert_eq!(sort_and_filter_mdns_addresses([lo]), vec![lo]);
     }
 }

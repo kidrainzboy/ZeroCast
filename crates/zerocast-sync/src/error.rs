@@ -1,5 +1,4 @@
 use zerocast_net::NetError;
-use zerocast_protocol::ProtocolError;
 use thiserror::Error;
 
 /// Errors returned by chunking, SQLite indexing, file transfer, and folder sync.
@@ -16,9 +15,6 @@ pub enum SyncError {
 
     #[error("network error: {0}")]
     Net(#[from] NetError),
-
-    #[error("protocol error: {0}")]
-    Protocol(#[from] ProtocolError),
 
     #[error("integrity verification failed for {0}")]
     IntegrityMismatch(String),

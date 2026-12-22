@@ -4,8 +4,6 @@ use crate::{MAX_CONTROL_FRAME_SIZE, ProtocolError};
 
 /// Windows Named Pipe endpoint for GUI <-> background daemon IPC.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\zerocast-ipc";
-/// Windows Named Pipe endpoint for Session-0 Service <-> Session-1 Desktop Agent IPC.
-pub const AGENT_PIPE_NAME: &str = r"\\.\pipe\zerocast-agent";
 
 /// Configured remote peer for a registered sync folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +89,7 @@ pub enum IpcRequest {
         folder_id: Option<String>,
     },
     ListTransfers,
+    ClearTransfers,
     TriggerAdHocSend {
         peer_addr: String,
         password: String,
@@ -176,5 +175,12 @@ mod tests {
         };
         let decoded_partial = decode_ipc_request(&encode_ipc_request(&partial).unwrap()).unwrap();
         assert_eq!(decoded_partial, partial);
+    }
+
+    #[test]
+    fn clear_transfers_ipc_roundtrip() {
+        let req = IpcRequest::ClearTransfers;
+        let decoded = decode_ipc_request(&encode_ipc_request(&req).unwrap()).unwrap();
+        assert_eq!(decoded, req);
     }
 }

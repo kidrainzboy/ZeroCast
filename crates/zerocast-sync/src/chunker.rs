@@ -205,26 +205,30 @@ pub fn read_chunk_into(
     len: u32,
     buf: &mut Vec<u8>,
 ) -> Result<(), SyncError> {
+    if len == 0 || len as usize > DEFAULT_CHUNK_SIZE {
+        return Err(SyncError::TransferFailed(format!(
+            "invalid chunk length {len} (expected 1..={DEFAULT_CHUNK_SIZE})"
+        )));
+    }
     buf.resize(len as usize, 0);
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)?;
     Ok(())
 }
 
-/// Reads a single chunk slice from `path` at `offset` and `len`.
-pub fn read_chunk_slice(path: &Path, offset: u64, len: u32) -> Result<Vec<u8>, SyncError> {
-    let mut file = File::open(path)?;
-    let mut buf = Vec::new();
-    read_chunk_into(&mut file, offset, len, &mut buf)?;
-    Ok(buf)
-}
-
 /// Verifies that `manifest.chunks` covers `[0..manifest.size)` contiguously and matches `manifest.blake3_root`.
 pub(crate) fn verify_manifest_chunks_contiguous(manifest: &FileManifest) -> bool {
+    if manifest.deleted {
+        return false;
+    }
     let mut expected_offset = 0u64;
     let mut root_hasher = blake3::Hasher::new();
     for (idx, chunk) in manifest.chunks.iter().enumerate() {
-        if chunk.index as usize != idx || chunk.offset != expected_offset {
+        if chunk.len == 0
+            || chunk.len as usize > DEFAULT_CHUNK_SIZE
+            || chunk.index as usize != idx
+            || chunk.offset != expected_offset
+        {
             return false;
         }
         expected_offset = match expected_offset.checked_add(chunk.len as u64) {
@@ -234,6 +238,101 @@ pub(crate) fn verify_manifest_chunks_contiguous(manifest: &FileManifest) -> bool
         root_hasher.update(&chunk.blake3_hash);
     }
     expected_offset == manifest.size && *root_hasher.finalize().as_bytes() == manifest.blake3_root
+}
+
+/// Returns `true` when `meta` represents a symlink or (on Windows) any reparse point such as a junction.
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Validates a single relative filename or directory component for cross-platform and Windows safety.
+pub(crate) fn validate_path_component(comp: &str) -> bool {
+    if comp.is_empty() || comp == "." || comp == ".." {
+        return false;
+    }
+    if comp.ends_with(' ') || comp.ends_with('.') {
+        return false;
+    }
+    if comp.chars().any(|c| {
+        (c as u32) < 0x20
+            || matches!(
+                c,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            )
+    }) {
+        return false;
+    }
+    let stem = comp.split('.').next().unwrap_or(comp);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+    ) {
+        return false;
+    }
+    if let Some(rest) = upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT"))
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return false;
+    }
+    true
+}
+
+/// Validates the syntax of a `/`-delimited relative sync path without touching the filesystem.
+pub(crate) fn validate_rel_path_syntax(rel_path: &str) -> Result<(), SyncError> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\\')
+    {
+        return Err(SyncError::InvalidPath(rel_path.to_string()));
+    }
+    for comp in rel_path.split('/') {
+        if !validate_path_component(comp) {
+            return Err(SyncError::InvalidPath(rel_path.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Validates `rel_path` syntax and rejects any existing symlink or reparse-point ancestor/target under `root`.
+pub(crate) fn validate_and_resolve_rel_path(
+    root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, SyncError> {
+    validate_rel_path_syntax(rel_path)?;
+    let mut cur = root.to_path_buf();
+    let mut check_fs = true;
+    for comp in rel_path.split('/') {
+        cur.push(comp);
+        if check_fs {
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(SyncError::InvalidPath(rel_path.to_string()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    check_fs = false;
+                }
+                Err(e) => return Err(SyncError::Io(e)),
+            }
+        }
+    }
+    Ok(cur)
 }
 
 /// Returns indices of `remote` chunks that differ from or are missing in `local`.
@@ -362,6 +461,30 @@ pub fn conflict_copy_path(dest: &Path, peer_name: &str) -> PathBuf {
     dest.with_file_name(new_name)
 }
 
+/// Builds a unique conflict copy path, appending `-1`, `-2`, ... if the base timestamped name already exists.
+pub(crate) fn unique_conflict_copy_path(dest: &Path, peer_name: &str) -> PathBuf {
+    let base = conflict_copy_path(dest, peer_name);
+    if !base.exists() {
+        return base;
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = base.extension().and_then(|e| e.to_str());
+    for n in 1u32..=10_000 {
+        let name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem}-{n}.{ext}"),
+            _ => format!("{stem}-{n}"),
+        };
+        let candidate = base.with_file_name(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,9 +543,124 @@ mod tests {
         gapped.chunks[1].offset = 4;
         assert!(!verify_manifest_chunks_contiguous(&gapped));
 
-        let mut bad_root = valid;
+        let mut bad_root = valid.clone();
         bad_root.blake3_root[0] ^= 0xFF;
         assert!(!verify_manifest_chunks_contiguous(&bad_root));
+
+        let mut deleted = valid.clone();
+        deleted.deleted = true;
+        assert!(!verify_manifest_chunks_contiguous(&deleted));
+
+        let zero_len_hash = [1u8; 32];
+        let zero_chunk = FileManifest {
+            rel_path: "z.bin".into(),
+            size: 0,
+            mtime_unix_ms: 0,
+            blake3_root: *blake3::hash(&zero_len_hash).as_bytes(),
+            chunks: vec![ChunkInfo {
+                index: 0,
+                offset: 0,
+                len: 0,
+                blake3_hash: zero_len_hash,
+            }],
+            revision: 1,
+            deleted: false,
+        };
+        assert!(!verify_manifest_chunks_contiguous(&zero_chunk));
+
+        for bad_len in [DEFAULT_CHUNK_SIZE as u32 + 1, u32::MAX] {
+            let h = [2u8; 32];
+            let huge = FileManifest {
+                rel_path: "huge.bin".into(),
+                size: bad_len as u64,
+                mtime_unix_ms: 0,
+                blake3_root: *blake3::hash(&h).as_bytes(),
+                chunks: vec![ChunkInfo {
+                    index: 0,
+                    offset: 0,
+                    len: bad_len,
+                    blake3_hash: h,
+                }],
+                revision: 1,
+                deleted: false,
+            };
+            assert!(!verify_manifest_chunks_contiguous(&huge));
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let f = dir.path().join("tiny.bin");
+        std::fs::write(&f, b"hi").unwrap();
+        let mut file = File::open(&f).unwrap();
+        let mut buf = Vec::new();
+        assert!(matches!(
+            read_chunk_into(&mut file, 0, 0, &mut buf),
+            Err(SyncError::TransferFailed(_))
+        ));
+        assert!(matches!(
+            read_chunk_into(&mut file, 0, DEFAULT_CHUNK_SIZE as u32 + 1, &mut buf),
+            Err(SyncError::TransferFailed(_))
+        ));
+        assert!(matches!(
+            read_chunk_into(&mut file, 0, u32::MAX, &mut buf),
+            Err(SyncError::TransferFailed(_))
+        ));
+    }
+
+    #[test]
+    fn validate_and_resolve_rel_path_blocks_traversal_ads_devices_and_junctions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+
+        for bad in [
+            "",
+            ".",
+            "./a",
+            "a/../b",
+            "a\\b",
+            "/abs.txt",
+            "dir/",
+            "foo:ads",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "LPT9.log",
+            "foo.",
+            "foo ",
+            "a\0b",
+            "bad*name.txt",
+        ] {
+            assert!(
+                matches!(
+                    validate_and_resolve_rel_path(root, bad),
+                    Err(SyncError::InvalidPath(_))
+                ),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        let ok = validate_and_resolve_rel_path(root, "docs/sub/report.pptx").unwrap();
+        assert_eq!(ok, root.join("docs").join("sub").join("report.pptx"));
+
+        #[cfg(windows)]
+        {
+            let target_dir = tempfile::TempDir::new().unwrap();
+            let link_path = root.join("junc");
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &target_dir.path().to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+            assert!(matches!(
+                validate_and_resolve_rel_path(root, "junc/secret.txt"),
+                Err(SyncError::InvalidPath(_))
+            ));
+        }
     }
 
     #[test]

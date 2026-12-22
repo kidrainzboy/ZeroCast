@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-app"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4317,6 +4317,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shadcn-egui",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4334,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-daemon"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4359,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-input"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "postcard",
@@ -4370,12 +4371,11 @@ dependencies = [
 
 [[package]]
 name = "zerocast-media"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "opus-pure",
  "parking_lot",
- "rand 0.8.8",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-net"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "directories",
  "hex",
@@ -4401,6 +4401,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2 0.5.10",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -4412,10 +4413,9 @@ dependencies = [
 
 [[package]]
 name = "zerocast-obs"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "parking_lot",
- "rand 0.8.8",
  "tokio",
  "tokio-util",
  "tracing",
@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-protocol"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4445,7 +4445,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-sync"
-version = "0.4.1"
+version = "0.6.0"
 dependencies = [
  "blake3",
  "ignore",

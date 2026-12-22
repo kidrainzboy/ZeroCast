@@ -22,8 +22,9 @@ pub use ignore_rules::FolderIgnoreMatcher;
 pub use index::{IndexBatchOp, IndexedFile, SyncIndex};
 pub use transfer::{
     TransferProgress, receive_file_resumable, receive_file_resumable_with_progress,
-    send_file_resumable,
+    receive_file_resumable_with_resolver, send_file_resumable, send_file_resumable_at,
 };
 pub use wire::{
-    SYNC_STREAM_MAGIC, SyncMessage, SyncMode, TRANSFER_STREAM_MAGIC, TransferMessage,
+    RemoteDropTarget, SYNC_STREAM_MAGIC, SyncMessage, SyncMode, TRANSFER_STREAM_MAGIC,
+    TransferMessage,
 };

@@ -1,3 +1,5 @@
+mod cli_commands;
+mod drop_target;
 mod service;
 
 use std::{
@@ -8,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -19,12 +21,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-use zerocast_input::{ClipboardWatcher, InputInjector, Win32InputInjector, decode_input_event};
+use zerocast_input::{ClipboardWatcher, MonitorRect, Win32InputInjector, decode_input_event};
 use zerocast_media::{MediaFanoutBroker, enumerate_monitors};
 use zerocast_net::{
-    BandwidthGovernor, ClientConnection, IpcPipeServer, MdnsAdvertiser, MdnsBrowser, QuicClient,
-    QuicServer, ServerIdentity, TofuStore, UdpSessionState, UdpTransport, recv_control_frame,
-    send_control_frame, send_ipc_request,
+    BandwidthGovernor, ClientConnection, IpcPipeServer, MdnsAdvertiser, QuicClient, QuicServer,
+    ServerIdentity, TofuStore, UdpSessionState, UdpTransport, atomic_write_file,
+    load_daemon_secrets, protect_secret_machine, protect_secret_user, recv_control_frame,
+    save_daemon_secrets, send_control_frame, service_secrets_path, unprotect_secret,
 };
 use zerocast_protocol::{
     AudioOpusHeader, ClientRole, ControlMessage, DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT,
@@ -34,8 +37,11 @@ use zerocast_protocol::{
 };
 use zerocast_sync::{
     FolderSyncEngine, SYNC_STREAM_MAGIC, SyncError, SyncFolderConfig, SyncIndex, SyncMessage,
-    SyncMode, TRANSFER_STREAM_MAGIC, receive_file_resumable_with_progress, send_file_resumable,
+    SyncMode, TRANSFER_STREAM_MAGIC, TransferMessage, receive_file_resumable_with_resolver,
     wire::{recv_sync_frame, send_sync_frame},
+};
+use crate::cli_commands::{
+    run_discover, run_ping, run_send_file, run_status, run_sync_once, send_file_resumable_tracked,
 };
 
 #[derive(Parser)]
@@ -56,10 +62,6 @@ struct Cli {
     #[arg(long, global = true, hide = true)]
     service_worker: bool,
 
-    /// Run as interactive Session-1 Desktop Agent spawned by the Session-0 Service.
-    #[arg(long, global = true)]
-    desktop_agent: bool,
-
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -73,10 +75,12 @@ enum Commands {
         bind: SocketAddr,
         #[arg(long, default_value_t = DEFAULT_UDP_PORT)]
         udp_port: u16,
-        #[arg(long, default_value = "zerocast")]
-        password: String,
+        #[arg(long)]
+        password: Option<String>,
         #[arg(long)]
         sync_password: Option<String>,
+        #[arg(long)]
+        secrets_file: Option<PathBuf>,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -210,14 +214,18 @@ impl SyncPeerPool {
         addr: SocketAddr,
         password: &str,
         server_name: &str,
-    ) -> Result<(quinn::Connection, bool), String> {
+    ) -> Result<(quinn::Connection, String, bool), String> {
         {
             let mut conns = self.conns.lock().await;
             if let Some(existing) = conns.get(&addr) {
                 if existing.password == password
                     && existing.client.connection.close_reason().is_none()
                 {
-                    return Ok((existing.client.connection.clone(), true));
+                    return Ok((
+                        existing.client.connection.clone(),
+                        existing.client.session.peer_name.clone(),
+                        true,
+                    ));
                 }
                 if let Some(removed) = conns.remove(&addr) {
                     removed.client.connection.close(0u32.into(), b"reconnect");
@@ -249,10 +257,15 @@ impl SyncPeerPool {
             && existing.client.connection.close_reason().is_none()
         {
             client.connection.close(0u32.into(), b"duplicate");
-            return Ok((existing.client.connection.clone(), true));
+            return Ok((
+                existing.client.connection.clone(),
+                existing.client.session.peer_name.clone(),
+                true,
+            ));
         }
 
         let conn = client.connection.clone();
+        let peer_name = client.session.peer_name.clone();
         if let Some(old) = conns.insert(
             addr,
             CachedPeerConn {
@@ -262,7 +275,7 @@ impl SyncPeerPool {
         ) {
             old.client.connection.close(0u32.into(), b"replaced");
         }
-        Ok((conn, false))
+        Ok((conn, peer_name, false))
     }
 
     async fn connect_adhoc(
@@ -346,7 +359,17 @@ impl RegisteredSyncFolder {
 
     fn to_summary(&self, file_count: usize) -> SyncFolderSummary {
         let folder_id = self.engine.config.folder_id.clone();
-        let peer_configs = self.peers.read().clone();
+        let peer_configs: Vec<SyncPeerConfig> = self
+            .peers
+            .read()
+            .iter()
+            .cloned()
+            .map(|mut p| {
+                // Never expose stored peer sync passwords over IPC.
+                p.password.clear();
+                p
+            })
+            .collect();
         let states_map = self.peer_states.read();
         let peers = peer_configs
             .iter()
@@ -413,11 +436,70 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct UserDaemonUiSettings {
+    server_password: String,
+    sync_server_password: String,
+    server_quic_port: u16,
+    server_udp_port: u16,
+    server_recv_dir: String,
+    sync_auto_start: bool,
+}
+
+impl Default for UserDaemonUiSettings {
+    fn default() -> Self {
+        Self {
+            server_password: "zerocast".to_string(),
+            sync_server_password: "zerocast".to_string(),
+            server_quic_port: DEFAULT_QUIC_PORT,
+            server_udp_port: DEFAULT_UDP_PORT,
+            server_recv_dir: String::new(),
+            sync_auto_start: false,
+        }
+    }
+}
+
+fn load_user_daemon_ui_settings() -> UserDaemonUiSettings {
+    if let Ok(dir) = ServerIdentity::default_config_dir()
+        && let Ok(bytes) = std::fs::read(dir.join("ui_settings.json"))
+        && let Ok(mut parsed) = serde_json::from_slice::<UserDaemonUiSettings>(&bytes)
+    {
+        parsed.server_password = unprotect_secret(&parsed.server_password).unwrap_or_else(|e| {
+            warn!(?e, "failed to decrypt server_password from ui_settings.json");
+            "zerocast".to_string()
+        });
+        parsed.sync_server_password =
+            unprotect_secret(&parsed.sync_server_password).unwrap_or_else(|e| {
+                warn!(?e, "failed to decrypt sync_server_password from ui_settings.json");
+                "zerocast".to_string()
+            });
+        return parsed;
+    }
+    UserDaemonUiSettings::default()
+}
+
 fn load_daemon_state(config_dir: &Path) -> PersistedDaemonState {
     let path = config_dir.join("sync_state.json");
-    if let Ok(bytes) = std::fs::read(path)
-        && let Ok(parsed) = serde_json::from_slice::<PersistedDaemonState>(&bytes)
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(mut parsed) = serde_json::from_slice::<PersistedDaemonState>(&bytes)
     {
+        for folder in &mut parsed.folders {
+            for peer in &mut folder.peers {
+                match unprotect_secret(&peer.password) {
+                    Ok(pw) => peer.password = pw,
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            folder_id = %folder.folder_id,
+                            peer = %peer.addr,
+                            "failed to decrypt persisted sync peer password"
+                        );
+                        peer.password.clear();
+                    }
+                }
+            }
+        }
         return parsed;
     }
     PersistedDaemonState::default()
@@ -435,19 +517,96 @@ fn collect_persisted_folders(
 async fn save_daemon_state_async(
     config_dir: PathBuf,
     recv_dir: PathBuf,
-    persisted_folders: Vec<PersistedSyncFolder>,
+    mut persisted_folders: Vec<PersistedSyncFolder>,
+    machine_scope: bool,
 ) {
     let _ = tokio::task::spawn_blocking(move || {
+        for folder in &mut persisted_folders {
+            for peer in &mut folder.peers {
+                let encrypted = if machine_scope {
+                    protect_secret_machine(&peer.password)
+                } else {
+                    protect_secret_user(&peer.password)
+                };
+                match encrypted {
+                    Ok(enc) => peer.password = enc,
+                    Err(err) => {
+                        warn!(
+                            ?err,
+                            folder_id = %folder.folder_id,
+                            peer = %peer.addr,
+                            "failed to encrypt sync peer password; refusing to persist plaintext"
+                        );
+                        peer.password.clear();
+                    }
+                }
+            }
+        }
         let state = PersistedDaemonState {
             recv_dir: Some(recv_dir.display().to_string()),
             folders: persisted_folders,
         };
         let path = config_dir.join("sync_state.json");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
-            let _ = std::fs::write(path, bytes);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&state)
+            && let Err(err) = atomic_write_file(&path, &bytes)
+        {
+            warn!(?err, path = %path.display(), "failed to atomically save sync_state.json");
         }
     })
     .await;
+}
+
+fn merge_redacted_peer_passwords(
+    mut incoming: Vec<SyncPeerConfig>,
+    prev: &[SyncPeerConfig],
+) -> Vec<SyncPeerConfig> {
+    for peer in &mut incoming {
+        if peer.password.is_empty()
+            && let Some(old) = prev.iter().find(|p| p.addr == peer.addr)
+            && !old.password.is_empty()
+        {
+            peer.password = old.password.clone();
+        }
+    }
+    incoming
+}
+
+fn resolve_server_passwords(
+    cli_password: Option<String>,
+    cli_sync_password: Option<String>,
+    secrets_path: &Path,
+) -> (String, String) {
+    let file_secrets = if secrets_path.exists() {
+        match load_daemon_secrets(secrets_path) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                warn!(
+                    ?err,
+                    path = %secrets_path.display(),
+                    "failed to load daemon secrets file; falling back"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let cli_pw_set = cli_password.is_some();
+    let screen_pw = cli_password
+        .clone()
+        .or_else(|| file_secrets.as_ref().map(|s| s.screen_password.clone()))
+        .unwrap_or_else(|| "zerocast".to_string());
+    let sync_pw = cli_sync_password
+        .or_else(|| {
+            if cli_pw_set {
+                cli_password
+            } else {
+                file_secrets.as_ref().map(|s| s.sync_password.clone())
+            }
+        })
+        .unwrap_or_else(|| screen_pw.clone());
+    (screen_pw, sync_pw)
 }
 
 fn upsert_daemon_transfer(
@@ -526,21 +685,48 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    if cli.desktop_agent {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("build desktop-agent tokio runtime")?;
-        return rt.block_on(service::run_desktop_agent());
-    }
 
     let cmd = match cli.command {
         Some(c) => c,
-        None if cli.user_daemon || cli.service => Commands::Server {
+        None if cli.user_daemon => {
+            let ui_cfg = load_user_daemon_ui_settings();
+            let quic_port = if ui_cfg.server_quic_port > 0 {
+                ui_cfg.server_quic_port
+            } else {
+                DEFAULT_QUIC_PORT
+            };
+            let udp_port = if ui_cfg.server_udp_port > 0 {
+                ui_cfg.server_udp_port
+            } else {
+                DEFAULT_UDP_PORT
+            };
+            let recv_dir = {
+                let trimmed = ui_cfg.server_recv_dir.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            };
+            Commands::Server {
+                bind: SocketAddr::from(([0, 0, 0, 0], quic_port)),
+                udp_port,
+                password: Some(ui_cfg.server_password),
+                sync_password: Some(ui_cfg.sync_server_password),
+                secrets_file: None,
+                name: None,
+                no_mdns: false,
+                recv_dir,
+                screen_sharing: true,
+                file_sync: ui_cfg.sync_auto_start,
+            }
+        }
+        None if cli.service => Commands::Server {
             bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
             udp_port: DEFAULT_UDP_PORT,
-            password: "zerocast".to_string(),
+            password: None,
             sync_password: None,
+            secrets_file: None,
             name: None,
             no_mdns: false,
             recv_dir: None,
@@ -550,8 +736,9 @@ fn main() -> Result<()> {
         None => Commands::Server {
             bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
             udp_port: DEFAULT_UDP_PORT,
-            password: "zerocast".to_string(),
+            password: None,
             sync_password: None,
+            secrets_file: None,
             name: None,
             no_mdns: false,
             recv_dir: None,
@@ -561,24 +748,17 @@ fn main() -> Result<()> {
     };
 
     if cli.service {
-        let (bind, udp_port, password, sync_password, name, no_mdns) = match cmd {
+        let (bind, udp_port, name, no_mdns) = match cmd {
             Commands::Server {
                 bind,
                 udp_port,
-                password,
-                sync_password,
                 name,
                 no_mdns,
                 ..
-            } => {
-                let sp = sync_password.unwrap_or_else(|| password.clone());
-                (bind, udp_port, password, sp, name, no_mdns)
-            }
+            } => (bind, udp_port, name, no_mdns),
             _ => (
                 SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
                 DEFAULT_UDP_PORT,
-                "zerocast".to_string(),
-                "zerocast".to_string(),
                 None,
                 false,
             ),
@@ -586,8 +766,6 @@ fn main() -> Result<()> {
         return service::run_windows_service(service::ServiceLaunchConfig {
             bind,
             udp_port,
-            password,
-            sync_password,
             name,
             no_mdns,
         });
@@ -599,13 +777,13 @@ fn main() -> Result<()> {
             udp_port,
             password,
             sync_password,
+            secrets_file,
             name,
             no_mdns,
             recv_dir,
             screen_sharing,
             file_sync,
         } => {
-            let sync_pw = sync_password.unwrap_or_else(|| password.clone());
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(3)
                 .enable_all()
@@ -615,7 +793,8 @@ fn main() -> Result<()> {
                 bind,
                 udp_port,
                 password,
-                sync_pw,
+                sync_password,
+                secrets_file,
                 name,
                 no_mdns,
                 recv_dir,
@@ -687,8 +866,9 @@ fn main() -> Result<()> {
 async fn run_server(
     bind: SocketAddr,
     udp_port: u16,
-    screen_password: String,
-    sync_password: String,
+    screen_password: Option<String>,
+    sync_password: Option<String>,
+    secrets_file: Option<PathBuf>,
     name: Option<String>,
     no_mdns: bool,
     recv_dir: Option<PathBuf>,
@@ -701,6 +881,7 @@ async fn run_server(
         udp_port,
         screen_password,
         sync_password,
+        secrets_file,
         name,
         no_mdns,
         recv_dir,
@@ -712,8 +893,26 @@ async fn run_server(
     .await
 }
 
+fn same_dir_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let norm = |p: &std::path::Path| {
+        let mut s = p.to_string_lossy().replace('\\', "/");
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        #[cfg(windows)]
+        {
+            s.make_ascii_lowercase();
+        }
+        s
+    };
+    norm(a) == norm(b)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn register_or_update_sync_folder(
+async fn register_or_update_sync_folder(
     folders: &Arc<RwLock<HashMap<String, Arc<RegisteredSyncFolder>>>>,
     index: &Arc<SyncIndex>,
     server_name: &str,
@@ -735,19 +934,37 @@ fn register_or_update_sync_folder(
         return Err("Local directory cannot be empty".into());
     }
 
+    let new_root_dir = PathBuf::from(clean_dir);
     let cfg = SyncFolderConfig {
         folder_id: clean_id.clone(),
-        root_dir: PathBuf::from(clean_dir),
+        root_dir: new_root_dir.clone(),
         mode: SyncMode::parse(&mode),
         peer_name: server_name.to_string(),
     };
     let engine = Arc::new(FolderSyncEngine::new(cfg, index.clone()).map_err(|e| e.to_string())?);
 
-    let prev_states = folders
-        .read()
-        .get(&clean_id)
-        .map(|old| old.peer_states.read().clone())
+    let old_folder = folders.read().get(&clean_id).cloned();
+    let (prev_states, prev_peers) = old_folder
+        .as_ref()
+        .map(|old| (old.peer_states.read().clone(), old.peers.read().clone()))
         .unwrap_or_default();
+    let peers = merge_redacted_peer_passwords(peers, &prev_peers);
+
+    let _old_sync_guard = if let Some(ref old) = old_folder {
+        old.cancel.cancel();
+        let guard = old.sync_lock.lock().await;
+        if !same_dir_path(&old.engine.config.root_dir, &new_root_dir) {
+            let idx_del = index.clone();
+            let fid_del = clean_id.clone();
+            tokio::task::spawn_blocking(move || idx_del.delete_folder(&fid_del))
+                .await
+                .map_err(|e| format!("reset index task failed: {e}"))?
+                .map_err(|e| e.to_string())?;
+        }
+        Some(guard)
+    } else {
+        None
+    };
 
     let mut initial_states = HashMap::new();
     for peer in &peers {
@@ -801,6 +1018,7 @@ fn register_or_update_sync_folder(
     if let Some(old) = folders.write().insert(clean_id.clone(), reg.clone()) {
         old.cancel.cancel();
     }
+    drop(_old_sync_guard);
 
     tokio::spawn(run_folder_sync_worker(
         reg.clone(),
@@ -967,15 +1185,20 @@ async fn sync_single_peer(
             .parse()
             .map_err(|e| format!("Invalid address '{}': {e}", peer.addr))?;
 
-        let (conn, reused) = peer_pool
+        let (conn, remote_peer_name, reused) = peer_pool
             .get_or_connect(addr, &peer.password, &server_name)
             .await?;
+        let peer_key = if remote_peer_name.trim().is_empty() {
+            peer.addr.clone()
+        } else {
+            remote_peer_name
+        };
 
         let sync_res = {
             let _guard = folder.sync_lock.lock().await;
             folder
                 .engine
-                .sync_as_initiator_for_peer(&conn, &peer.addr, &governor)
+                .sync_as_initiator_for_peer(&conn, &peer_key, &governor)
                 .await
         };
 
@@ -986,13 +1209,18 @@ async fn sync_single_peer(
                     && (conn.close_reason().is_some() || matches!(err, SyncError::Net(_)));
                 if should_retry {
                     peer_pool.evict(addr, conn.stable_id()).await;
-                    let (fresh_conn, _) = peer_pool
+                    let (fresh_conn, fresh_peer_name, _) = peer_pool
                         .get_or_connect(addr, &peer.password, &server_name)
                         .await?;
+                    let fresh_peer_key = if fresh_peer_name.trim().is_empty() {
+                        peer.addr.clone()
+                    } else {
+                        fresh_peer_name
+                    };
                     let _guard = folder.sync_lock.lock().await;
                     match folder
                         .engine
-                        .sync_as_initiator_for_peer(&fresh_conn, &peer.addr, &governor)
+                        .sync_as_initiator_for_peer(&fresh_conn, &fresh_peer_key, &governor)
                         .await
                     {
                         Ok(stats) => stats,
@@ -1066,8 +1294,9 @@ async fn sync_single_peer(
 pub(crate) async fn run_server_with_cancel(
     bind: SocketAddr,
     udp_port: u16,
-    screen_password: String,
-    sync_password: String,
+    cli_screen_password: Option<String>,
+    cli_sync_password: Option<String>,
+    secrets_file: Option<PathBuf>,
     name: Option<String>,
     no_mdns: bool,
     recv_dir: Option<PathBuf>,
@@ -1081,6 +1310,18 @@ pub(crate) async fn run_server_with_cancel(
     let identity = ServerIdentity::load_or_create(&config_dir, &server_name)?;
     let fp_prefix = cert_fingerprint_prefix_hex(&identity.cert_der);
     let is_elevated = service::is_process_elevated();
+    // Only the Session-0/SYSTEM service is admin-only; a UAC-elevated user daemon shares the
+    // owning user SID with the non-elevated GUI whose filtered token marks BA deny-only.
+    let admin_only = running_as_service;
+    let secrets_path = secrets_file.unwrap_or_else(|| {
+        if running_as_service {
+            service_secrets_path()
+        } else {
+            config_dir.join("daemon_secrets.json")
+        }
+    });
+    let (screen_password, sync_password) =
+        resolve_server_passwords(cli_screen_password, cli_sync_password, &secrets_path);
 
     let persisted = load_daemon_state(&config_dir);
     let initial_recv_dir = recv_dir
@@ -1126,6 +1367,7 @@ pub(crate) async fn run_server_with_cancel(
         }],
     };
     let monitor_count = monitors.len() as u32;
+    let fallback_monitors = Arc::new(monitors.clone());
 
     let distinct_sync_password = screen_password != sync_password;
     let quic_server = Arc::new(QuicServer::bind_with_passwords(
@@ -1155,7 +1397,7 @@ pub(crate) async fn run_server_with_cancel(
 
     let fanout = MediaFanoutBroker::new();
     let governor = Arc::new(BandwidthGovernor::default());
-    let injector = Arc::new(Win32InputInjector);
+    let injector = Arc::new(Win32InputInjector::new());
     let session_meta: Arc<RwLock<HashMap<u32, SessionMeta>>> =
         Arc::new(RwLock::new(HashMap::new()));
 
@@ -1173,7 +1415,9 @@ pub(crate) async fn run_server_with_cancel(
             pf.mode,
             pf.paused,
             pf.peers,
-        ) {
+        )
+        .await
+        {
             warn!(%err, folder_id = %pf.folder_id, "failed to restore persisted sync folder");
         }
     }
@@ -1194,6 +1438,7 @@ pub(crate) async fn run_server_with_cancel(
     let ipc_adv = advertiser.clone();
     let ipc_recv_dir = recv_dir_state.clone();
     let ipc_cfg_dir = config_dir.clone();
+    let ipc_secrets_path = secrets_path.clone();
     let ipc_transfers = daemon_transfers.clone();
 
     let ipc_handler = Arc::new(move |req: IpcRequest| {
@@ -1210,6 +1455,7 @@ pub(crate) async fn run_server_with_cancel(
         let adv_lock = ipc_adv.clone();
         let recv_dir_lock = ipc_recv_dir.clone();
         let cfg_dir = ipc_cfg_dir.clone();
+        let secrets_path = ipc_secrets_path.clone();
         let transfers_lock = ipc_transfers.clone();
 
         async move {
@@ -1272,6 +1518,20 @@ pub(crate) async fn run_server_with_cancel(
                     if let Some(pw) = sync_password {
                         quic.set_sync_password(pw);
                     }
+                    let (cur_screen, cur_sync) = quic.passwords_snapshot();
+                    let sp = secrets_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(err) =
+                            save_daemon_secrets(&sp, &cur_screen, &cur_sync, admin_only)
+                        {
+                            warn!(
+                                ?err,
+                                path = %sp.display(),
+                                "failed to persist updated passwords to secrets file"
+                            );
+                        }
+                    })
+                    .await;
                     info!(
                         updated_screen,
                         updated_sync, "updated daemon access passwords via IPC"
@@ -1304,7 +1564,8 @@ pub(crate) async fn run_server_with_cancel(
                     }
                     *recv_dir_lock.write() = next.clone();
                     let persisted_folders = collect_persisted_folders(&folders.read());
-                    save_daemon_state_async(cfg_dir, next.clone(), persisted_folders).await;
+                    save_daemon_state_async(cfg_dir, next.clone(), persisted_folders, admin_only)
+                        .await;
                     IpcResponse::Ok {
                         message: format!("Receive folder set to {}", next.display()),
                     }
@@ -1353,11 +1614,14 @@ pub(crate) async fn run_server_with_cancel(
                         mode,
                         paused,
                         peers,
-                    ) {
+                    )
+                    .await
+                    {
                         Ok(()) => {
                             let cur_recv = recv_dir_lock.read().clone();
                             let persisted_folders = collect_persisted_folders(&folders.read());
-                            save_daemon_state_async(cfg_dir, cur_recv, persisted_folders).await;
+                            save_daemon_state_async(cfg_dir, cur_recv, persisted_folders, admin_only)
+                                .await;
                             IpcResponse::Ok {
                                 message: format!("Saved sync folder '{}'", folder_id.trim()),
                             }
@@ -1366,18 +1630,28 @@ pub(crate) async fn run_server_with_cancel(
                     }
                 }
                 IpcRequest::RemoveSyncFolder { folder_id } => {
-                    if let Some(removed) = folders.write().remove(&folder_id) {
+                    let removed = folders.write().remove(&folder_id);
+                    if let Some(removed) = removed {
                         removed.cancel.cancel();
+                        let _guard = removed.sync_lock.lock().await;
+                        let idx_del = index.clone();
+                        let fid_del = folder_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = idx_del.delete_folder(&fid_del);
+                        })
+                        .await;
+                    } else {
+                        let idx_del = index.clone();
+                        let fid_del = folder_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = idx_del.delete_folder(&fid_del);
+                        })
+                        .await;
                     }
-                    let idx_del = index.clone();
-                    let fid_del = folder_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = idx_del.delete_folder(&fid_del);
-                    })
-                    .await;
                     let cur_recv = recv_dir_lock.read().clone();
                     let persisted_folders = collect_persisted_folders(&folders.read());
-                    save_daemon_state_async(cfg_dir, cur_recv, persisted_folders).await;
+                    save_daemon_state_async(cfg_dir, cur_recv, persisted_folders, admin_only)
+                        .await;
                     IpcResponse::Ok {
                         message: format!("Removed sync folder '{folder_id}'"),
                     }
@@ -1391,7 +1665,8 @@ pub(crate) async fn run_server_with_cancel(
                         }
                         let cur_recv = recv_dir_lock.read().clone();
                         let persisted_folders = collect_persisted_folders(&folders.read());
-                        save_daemon_state_async(cfg_dir, cur_recv, persisted_folders).await;
+                        save_daemon_state_async(cfg_dir, cur_recv, persisted_folders, admin_only)
+                            .await;
                         IpcResponse::Ok {
                             message: format!("Folder '{folder_id}' paused={paused}"),
                         }
@@ -1415,6 +1690,14 @@ pub(crate) async fn run_server_with_cancel(
                 }
                 IpcRequest::ListTransfers => {
                     IpcResponse::Transfers(transfers_lock.read().clone())
+                }
+                IpcRequest::ClearTransfers => {
+                    transfers_lock
+                        .write()
+                        .retain(|t| !t.done && t.error.is_none());
+                    IpcResponse::Ok {
+                        message: "Cleared completed and failed transfers".into(),
+                    }
                 }
                 IpcRequest::TriggerAdHocSend {
                     peer_addr,
@@ -1506,8 +1789,9 @@ pub(crate) async fn run_server_with_cancel(
         }
     });
 
-    let ipc_task = tokio::spawn(IpcPipeServer::run(
+    let ipc_task = tokio::spawn(IpcPipeServer::run_restricted(
         IPC_PIPE_NAME.to_string(),
+        admin_only,
         ipc_handler,
         shutdown_cancel.clone(),
     ));
@@ -1533,6 +1817,7 @@ pub(crate) async fn run_server_with_cancel(
     let fanout_udp = fanout.clone();
     let injector_udp = injector.clone();
     let meta_udp = session_meta.clone();
+    let monitors_udp = fallback_monitors.clone();
     let udp_task = tokio::spawn(async move {
         let mut seen_peers: HashMap<u32, SocketAddr> = HashMap::new();
         let mut udp_rx_buf = [0u8; 2048];
@@ -1553,12 +1838,28 @@ pub(crate) async fn run_server_with_cancel(
                     }
                     match header.packet_type {
                         UdpPacketType::InputEvent => {
-                            let allowed = meta_udp
+                            let session_info = meta_udp
                                 .read()
                                 .get(&header.session_token)
-                                .is_some_and(|m| m.role == ClientRole::Control);
-                            if allowed && let Ok(evt) = decode_input_event(&payload) {
-                                if let Err(err) = injector_udp.inject(&evt) {
+                                .filter(|m| m.role == ClientRole::Control)
+                                .map(|m| m.active_monitor);
+                            if let Some(active_mon) = session_info
+                                && let Ok(evt) = decode_input_event(&payload)
+                            {
+                                let mon_rect = monitors_udp
+                                    .iter()
+                                    .find(|m| m.index == active_mon)
+                                    .map(|m| MonitorRect {
+                                        origin_x: m.origin_x,
+                                        origin_y: m.origin_y,
+                                        width: m.width,
+                                        height: m.height,
+                                    });
+                                if let Err(err) = injector_udp.inject_for_session(
+                                    header.session_token,
+                                    &evt,
+                                    mon_rect,
+                                ) {
                                     let should_log = last_input_err_log.is_none_or(|t| {
                                         t.elapsed() >= Duration::from_secs(5)
                                     });
@@ -1630,10 +1931,25 @@ pub(crate) async fn run_server_with_cancel(
     let sync_en_accept = sync_enabled.clone();
     let screen_cancel_accept = screen_sessions_cancel.clone();
     let transfers_accept = daemon_transfers.clone();
+    let injector_accept = injector.clone();
     let accept_task = tokio::spawn(async move {
-        loop {
-            match quic_accept.accept_authenticated().await {
-                Ok(mut conn) => {
+        while let Some(incoming) = quic_accept.accept_incoming().await {
+            let quic_auth = quic_accept.clone();
+            let udp_sessions = udp_sessions.clone();
+            let fanout_accept = fanout_accept.clone();
+            let gov_accept = gov_accept.clone();
+            let meta_accept = meta_accept.clone();
+            let folders_accept = folders_accept.clone();
+            let recv_dir_accept = recv_dir_accept.clone();
+            let sync_en_accept = sync_en_accept.clone();
+            let screen_cancel_accept = screen_cancel_accept.clone();
+            let transfers_accept = transfers_accept.clone();
+            let injector_accept = injector_accept.clone();
+            let fallback_monitors = fallback_monitors.clone();
+
+            tokio::spawn(async move {
+                match quic_auth.authenticate_incoming(incoming).await {
+                    Ok(mut conn) => {
                     let token = conn.session.session_token;
                     let role = conn.session.role;
                     let peer_remote = conn.connection.remote_address().to_string();
@@ -1666,6 +1982,8 @@ pub(crate) async fn run_server_with_cancel(
                         let sync_en_bi = sync_en_accept.clone();
                         let transfers_bi = transfers_accept.clone();
                         let peer_remote_bi = peer_remote.clone();
+                        let peer_session_name_bi = conn.session.peer_name.clone();
+                        let monitors_bi = fallback_monitors.clone();
                         tokio::spawn(async move {
                             while let Ok((mut s, mut r)) = qconn.accept_bi().await {
                                 let gov_st = gov_bi.clone();
@@ -1674,6 +1992,8 @@ pub(crate) async fn run_server_with_cancel(
                                 let sync_en_st = sync_en_bi.clone();
                                 let transfers_st = transfers_bi.clone();
                                 let peer_remote_st = peer_remote_bi.clone();
+                                let peer_session_name_st = peer_session_name_bi.clone();
+                                let monitors_st = monitors_bi.clone();
                                 tokio::spawn(async move {
                                     let mut magic = [0u8; 1];
                                     if r.read_exact(&mut magic).await.is_err() {
@@ -1681,8 +2001,38 @@ pub(crate) async fn run_server_with_cancel(
                                     }
                                     match magic[0] {
                                         TRANSFER_STREAM_MAGIC => {
-                                            if !sync_en_st.load(Ordering::Acquire) {
+                                            if role != ClientRole::Control
+                                                && !sync_en_st.load(Ordering::Acquire)
+                                            {
                                                 warn!("rejected incoming file transfer while sync is disabled");
+                                                let transfer_id = tokio::time::timeout(
+                                                    Duration::from_secs(2),
+                                                    recv_sync_frame::<TransferMessage>(&mut r),
+                                                )
+                                                .await
+                                                .ok()
+                                                .and_then(Result::ok)
+                                                .map(|m| match m {
+                                                    TransferMessage::Offer {
+                                                        transfer_id, ..
+                                                    }
+                                                    | TransferMessage::OfferAtDrop {
+                                                        transfer_id, ..
+                                                    } => transfer_id,
+                                                    _ => String::new(),
+                                                })
+                                                .unwrap_or_default();
+                                                let _ = send_sync_frame(
+                                                    &mut s,
+                                                    &TransferMessage::Error {
+                                                        transfer_id,
+                                                        reason: "Đồng bộ tệp đang tắt trên máy Server."
+                                                            .to_string(),
+                                                    },
+                                                    &gov_st,
+                                                )
+                                                .await;
+                                                let _ = s.finish();
                                                 return;
                                             }
                                             let tr_cb = transfers_st.clone();
@@ -1691,10 +2041,23 @@ pub(crate) async fn run_server_with_cancel(
                                             let mut last_name = String::new();
                                             let mut last_total = 0u64;
                                             let mut last_bytes = 0u64;
-                                            let res = receive_file_resumable_with_progress(
+                                            let res = receive_file_resumable_with_resolver(
                                                 &mut s,
                                                 &mut r,
-                                                &recv_st,
+                                                |drop_target| match drop_target {
+                                                    Some(dt) => {
+                                                        if role != ClientRole::Control {
+                                                            return Err("Remote drop transfer requires Control authentication".to_string());
+                                                        }
+                                                        tokio::task::block_in_place(|| {
+                                                            drop_target::resolve_remote_drop_folder(
+                                                                dt,
+                                                                &monitors_st,
+                                                            )
+                                                        })
+                                                    }
+                                                    None => Ok(recv_st.clone()),
+                                                },
                                                 &gov_st,
                                                 |p| {
                                                     last_id = p.transfer_id.clone();
@@ -1824,13 +2187,18 @@ pub(crate) async fn run_server_with_cancel(
                                                     return;
                                                 }
                                                 let _guard = folder.sync_lock.lock().await;
+                                                let peer_key = if peer_session_name_st.trim().is_empty() {
+                                                    peer_name.as_str()
+                                                } else {
+                                                    peer_session_name_st.as_str()
+                                                };
                                                 match folder
                                                     .engine
                                                     .handle_sync_responder_for_peer(
                                                         &mut s,
                                                         &mut r,
                                                         &peer_name,
-                                                        &peer_name,
+                                                        peer_key,
                                                         mode,
                                                         &gov_st,
                                                     )
@@ -1869,6 +2237,7 @@ pub(crate) async fn run_server_with_cancel(
                     let fanout_s = fanout_accept.clone();
                     let gov_s = gov_accept.clone();
                     let meta_s = meta_accept.clone();
+                    let injector_s = injector_accept.clone();
                     let sess_screen_cancel = if matches!(role, ClientRole::Control | ClientRole::ObsViewOnly) {
                         Some(screen_cancel_accept.read().clone())
                     } else {
@@ -1906,7 +2275,7 @@ pub(crate) async fn run_server_with_cancel(
                                                 );
                                                 continue;
                                             }
-                                            stop_stream_task(&mut stream_task, &gov_s);
+                                            stop_stream_task(&mut stream_task);
                                             if let Some(m) = meta_s.write().get_mut(&token) {
                                                 m.active_monitor = cfg.monitor_index;
                                             }
@@ -1929,7 +2298,7 @@ pub(crate) async fn run_server_with_cancel(
                                                 continue;
                                             }
                                             if let Some(mut cfg) = current_cfg.clone() {
-                                                stop_stream_task(&mut stream_task, &gov_s);
+                                                stop_stream_task(&mut stream_task);
                                                 cfg.monitor_index = monitor_index;
                                                 if let Some(m) = meta_s.write().get_mut(&token) {
                                                     m.active_monitor = monitor_index;
@@ -1945,7 +2314,8 @@ pub(crate) async fn run_server_with_cancel(
                                             }
                                         }
                                         ControlMessage::StopStream => {
-                                            stop_stream_task(&mut stream_task, &gov_s);
+                                            stop_stream_task(&mut stream_task);
+                                            injector_s.release_session(token);
                                             current_cfg = None;
                                         }
                                         ControlMessage::RequestIdr { .. } => {
@@ -1989,16 +2359,18 @@ pub(crate) async fn run_server_with_cancel(
                             }
                         }
 
-                        stop_stream_task(&mut stream_task, &gov_s);
+                        stop_stream_task(&mut stream_task);
+                        injector_s.release_session(token);
                         meta_s.write().remove(&token);
                         udp_s.unregister_session(token);
                         info!(session_token = token, "client session disconnected");
                     });
+                    }
+                    Err(err) => {
+                        warn!(?err, "QUIC incoming authentication failed");
+                    }
                 }
-                Err(err) => {
-                    warn!(?err, "QUIC accept error");
-                }
-            }
+            });
         }
     });
 
@@ -2023,13 +2395,9 @@ pub(crate) async fn run_server_with_cancel(
     Ok(())
 }
 
-fn stop_stream_task(
-    task: &mut Option<tokio::task::JoinHandle<()>>,
-    governor: &Arc<BandwidthGovernor>,
-) {
+fn stop_stream_task(task: &mut Option<tokio::task::JoinHandle<()>>) {
     if let Some(h) = task.take() {
         h.abort();
-        governor.remove_active_stream();
     }
 }
 
@@ -2054,7 +2422,7 @@ fn start_stream_task(
         }
     };
 
-    governor.add_active_stream();
+    let active_stream_guard = governor.track_active_stream();
     let udp_tx = udp.clone();
     let fec = cfg.fec_parity_packets.min(2);
     let stream_id = cfg.monitor_index as u8;
@@ -2069,6 +2437,7 @@ fn start_stream_task(
     );
 
     Some(tokio::spawn(async move {
+        let _active_stream_guard = active_stream_guard;
         let mut sub = sub;
         let mut sent_first_frame = false;
         let mut logged_no_remote = false;
@@ -2159,233 +2528,205 @@ fn start_stream_task(
     }))
 }
 
-async fn run_discover(timeout_secs: u64) -> Result<()> {
-    let browser = MdnsBrowser::start()?;
-    tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
-    let servers = browser.snapshot();
-    if servers.is_empty() {
-        println!("No ZeroCast servers discovered within {timeout_secs}s.");
-    } else {
-        for srv in servers {
-            println!(
-                "{} | addrs={:?} | port={} | fp={} | monitors={} | screen={} | sync={} | ver={}",
-                srv.server_name,
-                srv.addresses,
-                srv.port,
-                srv.cert_fp_prefix,
-                srv.monitors,
-                srv.screen_sharing,
-                srv.file_sync,
-                srv.protocol_ver
-            );
-        }
-    }
-    browser.shutdown();
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-async fn run_ping(addr: SocketAddr, password: String, count: u32) -> Result<()> {
-    let config_dir = ServerIdentity::default_config_dir()?;
-    let store = TofuStore::open(config_dir.join("known_servers.json"))?;
-    let server_key = addr.to_string();
-
-    let client = QuicClient::connect_and_authenticate(
-        addr,
-        &server_key,
-        &password,
-        ClientRole::Control,
-        "zerocast-cli",
-        store,
-        true,
-    )
-    .await
-    .context("QUIC PSK authentication failed")?;
-
-    let udp_remote = SocketAddr::new(addr.ip(), client.session.server_udp_port);
-    let bind_addr: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse()?
-    } else {
-        "0.0.0.0:0".parse()?
-    };
-    let udp = UdpTransport::bind(bind_addr).await?;
-    let session_state = Arc::new(UdpSessionState::new_client(
-        client.session.session_token,
-        &client.session.udp_keys,
-        udp_remote,
-    ));
-    udp.register_session(session_state);
-
-    udp.send_feedback(
-        client.session.session_token,
-        &FeedbackPayload::ClientHelloHolePunch,
-    )
-    .await?;
-
-    let epoch = Instant::now();
-    for seq in 0..count {
-        let sent_us = epoch.elapsed().as_micros() as u64;
-        udp.send_feedback(
-            client.session.session_token,
-            &FeedbackPayload::Ping { sent_us },
-        )
-        .await?;
-
-        let deadline = tokio::time::sleep(Duration::from_secs(2));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                _ = &mut deadline => {
-                    println!("seq={seq}: timeout");
-                    break;
-                }
-                pkt = udp.recv_packet() => {
-                    let (header, payload, _) = pkt?;
-                    if header.packet_type == UdpPacketType::Feedback
-                        && let Ok(FeedbackPayload::Pong { echoed_sent_us, .. }) =
-                            postcard::from_bytes::<FeedbackPayload>(&payload)
-                        && echoed_sent_us == sent_us
-                    {
-                        let rtt_ms = (epoch.elapsed().as_micros() as u64 - sent_us) as f64 / 1000.0;
-                        println!("seq={seq} from={udp_remote} rtt={rtt_ms:.3} ms");
-                        break;
-                    }
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    client.connection.close(0u32.into(), b"done");
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_file_resumable_tracked(
-    peer_pool: Arc<SyncPeerPool>,
-    addr: SocketAddr,
-    password: String,
-    file: PathBuf,
-    transfer_id: String,
-    peer_addr: String,
-    governor: Arc<BandwidthGovernor>,
-    transfers: Arc<RwLock<Vec<DaemonTransferSummary>>>,
-) -> Result<()> {
-    let client = peer_pool
-        .connect_adhoc(addr, &password, &default_server_name())
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?;
-
-    let prog = send_file_resumable(&client.connection, &file, &transfer_id, &governor, |p| {
-        upsert_daemon_transfer(
-            &transfers,
-            DaemonTransferSummary {
-                transfer_id: p.transfer_id.clone(),
-                peer_addr: peer_addr.clone(),
-                file_name: p.file_name.clone(),
-                direction: "send".to_string(),
-                transferred_bytes: p.transferred_bytes,
-                total_bytes: p.total_bytes,
-                done: false,
-                error: None,
+    #[test]
+    fn preserve_existing_peer_passwords_when_upsert_omits_password() {
+        let prev = vec![
+            SyncPeerConfig {
+                addr: "192.168.1.10:27800".to_string(),
+                password: "secret-a".to_string(),
+                display_name: "PC-A".to_string(),
             },
+            SyncPeerConfig {
+                addr: "192.168.1.20:27800".to_string(),
+                password: "secret-b".to_string(),
+                display_name: "PC-B".to_string(),
+            },
+        ];
+        let incoming = vec![
+            SyncPeerConfig {
+                addr: "192.168.1.10:27800".to_string(),
+                password: String::new(), // redacted round-trip from IPC ListSyncFolders
+                display_name: "PC-A-Renamed".to_string(),
+            },
+            SyncPeerConfig {
+                addr: "192.168.1.20:27800".to_string(),
+                password: "new-secret-b".to_string(), // explicit update wins
+                display_name: "PC-B".to_string(),
+            },
+        ];
+        let merged = merge_redacted_peer_passwords(incoming, &prev);
+        assert_eq!(merged[0].password, "secret-a");
+        assert_eq!(merged[0].display_name, "PC-A-Renamed");
+        assert_eq!(merged[1].password, "new-secret-b");
+    }
+
+    #[test]
+    fn to_summary_redacts_peer_passwords() {
+        let tmp = std::env::temp_dir().join(format!("zc-daemon-summary-test-{}", now_micros()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let index = Arc::new(SyncIndex::open(&tmp.join("idx.db")).unwrap());
+        let engine = Arc::new(
+            FolderSyncEngine::new(
+                SyncFolderConfig {
+                    folder_id: "docs".to_string(),
+                    root_dir: tmp.clone(),
+                    mode: SyncMode::TwoWay,
+                    peer_name: "host".to_string(),
+                },
+                index,
+            )
+            .unwrap(),
         );
-    })
-    .await?;
+        let reg = RegisteredSyncFolder {
+            engine,
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            paused: Arc::new(AtomicBool::new(false)),
+            peers: Arc::new(RwLock::new(vec![SyncPeerConfig {
+                addr: "10.0.0.5:27800".to_string(),
+                password: "super-secret-peer-pw".to_string(),
+                display_name: "Peer".to_string(),
+            }])),
+            peer_states: Arc::new(RwLock::new(HashMap::new())),
+            syncing: Arc::new(AtomicBool::new(false)),
+            last_sync_unix: Arc::new(AtomicU64::new(0)),
+            last_error: Arc::new(RwLock::new(None)),
+            trigger_notify: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+            has_watcher: false,
+            _watcher: None,
+        };
+        let summary = reg.to_summary(0);
+        assert_eq!(summary.peer_configs.len(), 1);
+        assert!(summary.peer_configs[0].password.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
-    upsert_daemon_transfer(
-        &transfers,
-        DaemonTransferSummary {
-            transfer_id,
-            peer_addr,
-            file_name: prog.file_name,
-            direction: "send".to_string(),
-            transferred_bytes: prog.total_bytes,
-            total_bytes: prog.total_bytes,
-            done: true,
-            error: None,
-        },
-    );
-    client.connection.close(0u32.into(), b"done");
-    Ok(())
-}
+    #[test]
+    fn resolve_server_passwords_prefers_cli_then_secrets_file() {
+        let tmp = std::env::temp_dir().join(format!("zc-daemon-secrets-test-{}", now_micros()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let secrets = tmp.join("secrets.json");
+        save_daemon_secrets(&secrets, "file-screen", "file-sync", false).unwrap();
 
-async fn run_send_file(addr: SocketAddr, password: String, file: PathBuf) -> Result<()> {
-    let config_dir = ServerIdentity::default_config_dir()?;
-    let store = TofuStore::open(config_dir.join("known_servers.json"))?;
-    let client = QuicClient::connect_and_authenticate(
-        addr,
-        &addr.to_string(),
-        &password,
-        ClientRole::FileSync,
-        "zerocast-cli-send",
-        store,
-        true,
-    )
-    .await?;
-
-    let tid = format!("tx-{}", now_micros());
-    let gov = Arc::new(BandwidthGovernor::default());
-    let progress = send_file_resumable(&client.connection, &file, &tid, &gov, |p| {
-        println!(
-            "Sending {} ({}/{}) bytes={}/{}",
-            p.file_name, p.chunks_sent, p.total_chunks, p.transferred_bytes, p.total_bytes
+        assert_eq!(
+            resolve_server_passwords(None, None, &secrets),
+            ("file-screen".to_string(), "file-sync".to_string())
         );
-    })
-    .await?;
-    println!(
-        "Transfer complete: {} ({} bytes)",
-        progress.file_name, progress.total_bytes
-    );
-    client.connection.close(0u32.into(), b"done");
-    Ok(())
-}
+        assert_eq!(
+            resolve_server_passwords(Some("cli-screen".into()), None, &secrets),
+            ("cli-screen".to_string(), "cli-screen".to_string())
+        );
+        assert_eq!(
+            resolve_server_passwords(
+                Some("cli-screen".into()),
+                Some("cli-sync".into()),
+                &secrets
+            ),
+            ("cli-screen".to_string(), "cli-sync".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
-async fn run_sync_once(
-    addr: SocketAddr,
-    password: String,
-    folder_id: String,
-    dir: PathBuf,
-    mode: String,
-) -> Result<()> {
-    let config_dir = ServerIdentity::default_config_dir()?;
-    let store = TofuStore::open(config_dir.join("known_servers.json"))?;
-    let index = Arc::new(SyncIndex::open(&config_dir.join("cli_sync_index.db"))?);
-    let client = QuicClient::connect_and_authenticate(
-        addr,
-        &addr.to_string(),
-        &password,
-        ClientRole::FileSync,
-        "zerocast-cli-sync",
-        store,
-        true,
-    )
-    .await?;
+    #[tokio::test]
+    async fn register_or_update_sync_folder_clears_index_when_root_dir_changes() {
+        let base = std::env::temp_dir().join(format!("zc-daemon-root-change-{}", now_micros()));
+        let dir_old = base.join("old");
+        let dir_new = base.join("new");
+        std::fs::create_dir_all(&dir_old).unwrap();
+        std::fs::create_dir_all(&dir_new).unwrap();
+        std::fs::write(dir_old.join("stale.txt"), b"old-data").unwrap();
 
-    let engine = FolderSyncEngine::new(
-        SyncFolderConfig {
-            folder_id,
-            root_dir: dir,
-            mode: SyncMode::parse(&mode),
-            peer_name: default_server_name(),
-        },
-        index,
-    )?;
-    let gov = Arc::new(BandwidthGovernor::default());
-    let stats = engine.sync_as_initiator(&client.connection, &gov).await?;
-    println!(
-        "Sync complete: downloaded={}, uploaded={}, deleted={}, conflicts={}, chunks={}",
-        stats.downloaded_files,
-        stats.uploaded_files,
-        stats.deleted_files,
-        stats.conflicts,
-        stats.chunks_transferred
-    );
-    client.connection.close(0u32.into(), b"done");
-    Ok(())
-}
+        let folders = Arc::new(RwLock::new(HashMap::new()));
+        let index = Arc::new(SyncIndex::open_in_memory().unwrap());
+        let peer_pool = Arc::new(SyncPeerPool::new(TofuStore::in_memory()));
+        let gov = Arc::new(BandwidthGovernor::default());
+        let sync_enabled = Arc::new(AtomicBool::new(false));
 
-async fn run_status() -> Result<()> {
-    let resp = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus).await?;
-    println!("{resp:?}");
-    Ok(())
+        register_or_update_sync_folder(
+            &folders,
+            &index,
+            "host",
+            &peer_pool,
+            &gov,
+            &sync_enabled,
+            "proj".into(),
+            dir_old.display().to_string(),
+            "two-way".into(),
+            true,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let old_eng = folders.read().get("proj").unwrap().engine.clone();
+        assert_eq!(old_eng.scan_local().unwrap().len(), 1);
+        assert_eq!(index.list_files("proj").unwrap().len(), 1);
+
+        // Switching root_dir to an empty folder must wipe old rows so zero tombstones are emitted.
+        register_or_update_sync_folder(
+            &folders,
+            &index,
+            "host",
+            &peer_pool,
+            &gov,
+            &sync_enabled,
+            "proj".into(),
+            dir_new.display().to_string(),
+            "two-way".into(),
+            true,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let new_eng = folders.read().get("proj").unwrap().engine.clone();
+        let entries = new_eng.scan_local().unwrap();
+        assert!(
+            entries.is_empty(),
+            "expected empty index after root_dir change, got {entries:?}"
+        );
+        if let Some(removed) = folders.write().remove("proj") {
+            removed.cancel.cancel();
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stop_stream_task_aborts_and_releases_active_stream_guard() {
+        let gov = Arc::new(BandwidthGovernor::default());
+        let guard = gov.track_active_stream();
+        assert_eq!(gov.active_streams(), 1);
+
+        let mut task = Some(tokio::spawn(async move {
+            let _active_stream_guard = guard;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }));
+        tokio::task::yield_now().await;
+
+        stop_stream_task(&mut task);
+        assert!(task.is_none());
+        for _ in 0..20 {
+            if gov.active_streams() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(gov.active_streams(), 0);
+    }
+
+    #[test]
+    fn same_dir_path_matches_case_and_trailing_separators() {
+        assert!(same_dir_path(
+            Path::new(r"D:\Projects\ZeroCast\"),
+            Path::new(r"d:/projects/zerocast")
+        ));
+        assert!(!same_dir_path(
+            Path::new(r"D:\Projects\Alpha"),
+            Path::new(r"D:\Projects\Beta")
+        ));
+    }
 }

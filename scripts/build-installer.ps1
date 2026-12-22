@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot "dist"
 $PortableDir = Join-Path $DistDir "portable"
-$Version = "0.4.1"
+$Version = "0.6.0"
 
 Push-Location $RepoRoot
 try {

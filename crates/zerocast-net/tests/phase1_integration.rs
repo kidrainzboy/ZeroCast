@@ -130,6 +130,200 @@ async fn quic_psk_auth_accept_and_reject_and_tofu() {
 }
 
 #[tokio::test]
+async fn tofu_does_not_pin_on_failed_auth() {
+    let id = ServerIdentity::generate("tofu-defer-server").unwrap();
+    let server = Arc::new(
+        QuicServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &id,
+            "tofu-defer-server",
+            "good-pw",
+            27801,
+            test_monitors(),
+        )
+        .unwrap(),
+    );
+    let addr = server.local_addr().unwrap();
+
+    let accept_s = server.clone();
+    let accept_task = tokio::spawn(async move {
+        let r1 = accept_s.accept_authenticated().await;
+        let r2 = accept_s.accept_authenticated().await;
+        (r1, r2)
+    });
+
+    let tofu = TofuStore::in_memory();
+    let bad = QuicClient::connect_and_authenticate(
+        addr,
+        "defer-key",
+        "wrong-pw",
+        ClientRole::Control,
+        "client",
+        tofu.clone(),
+        true,
+    )
+    .await;
+    assert!(matches!(bad, Err(NetError::AuthRejected(_))));
+    assert!(
+        tofu.get("defer-key").is_none(),
+        "server cert must not be pinned before mutual auth succeeds"
+    );
+
+    let ok = QuicClient::connect_and_authenticate(
+        addr,
+        "defer-key",
+        "good-pw",
+        ClientRole::Control,
+        "client",
+        tofu.clone(),
+        true,
+    )
+    .await
+    .expect("valid auth should succeed and pin cert");
+    assert!(tofu.get("defer-key").is_some());
+
+    let (r1, r2) = accept_task.await.unwrap();
+    assert!(r1.is_err() && r2.is_ok());
+    ok.connection.close(0u32.into(), b"done");
+    server.close();
+}
+
+#[tokio::test]
+async fn hung_peer_does_not_block_concurrent_authentication() {
+    let id = ServerIdentity::generate("dos-server").unwrap();
+    let server = Arc::new(
+        QuicServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &id,
+            "dos-server",
+            "pw-dos",
+            27801,
+            test_monitors(),
+        )
+        .unwrap(),
+    );
+    let addr = server.local_addr().unwrap();
+
+    let accept_s = server.clone();
+    let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
+    let ok_tx = Arc::new(parking_lot::Mutex::new(Some(ok_tx)));
+    let accept_loop = tokio::spawn(async move {
+        while let Some(incoming) = accept_s.accept_incoming().await {
+            let s = accept_s.clone();
+            let tx_slot = ok_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = s.authenticate_incoming(incoming).await
+                    && let Some(tx) = tx_slot.lock().take()
+                {
+                    // Send the connection itself so it stays alive until the client finishes reading AuthOk.
+                    let _ = tx.send(conn);
+                }
+            });
+        }
+    });
+
+    // Spawn a raw client that completes TLS and stalls without opening control stream / AuthHello.
+    let verifier = Arc::new(zerocast_net::TofuCertVerifier::new(
+        "dos-key",
+        TofuStore::in_memory(),
+        true,
+    ));
+    let client_cfg = zerocast_net::build_client_config(verifier).unwrap();
+    let stalled_ep = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+    let _stalled_conn = stalled_ep
+        .connect_with(client_cfg, addr, "zerocast.local")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Legitimate client must still authenticate quickly without waiting for the stalled peer.
+    let legit = tokio::time::timeout(
+        Duration::from_secs(3),
+        QuicClient::connect_and_authenticate(
+            addr,
+            "dos-key",
+            "pw-dos",
+            ClientRole::Control,
+            "legit",
+            TofuStore::in_memory(),
+            true,
+        ),
+    )
+    .await
+    .expect("legit client must not be blocked by hung peer")
+    .expect("legit client auth should succeed");
+
+    // Keep server-side connection alive until legit client completes AuthOk.
+    let server_conn = ok_rx.await.expect("server should accept legit client");
+    assert_eq!(server_conn.session.session_token, legit.session.session_token);
+    legit.connection.close(0u32.into(), b"done");
+    server.close();
+    let _ = tokio::time::timeout(Duration::from_secs(1), accept_loop).await;
+}
+
+#[tokio::test]
+async fn brute_force_triggers_ip_backoff() {
+    let id = ServerIdentity::generate("bf-server").unwrap();
+    let server = Arc::new(
+        QuicServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &id,
+            "bf-server",
+            "real-pw",
+            27801,
+            test_monitors(),
+        )
+        .unwrap(),
+    );
+    let addr = server.local_addr().unwrap();
+
+    let accept_s = server.clone();
+    let accept_loop = tokio::spawn(async move {
+        let mut results = Vec::new();
+        for _ in 0..4 {
+            results.push(accept_s.accept_authenticated().await.err().map(|e| e.to_string()));
+        }
+        results
+    });
+
+    for _ in 0..3 {
+        let res = QuicClient::connect_and_authenticate(
+            addr,
+            "bf-key",
+            "bad-pw",
+            ClientRole::Control,
+            "attacker",
+            TofuStore::in_memory(),
+            true,
+        )
+        .await;
+        assert!(matches!(res, Err(NetError::AuthRejected(_))));
+    }
+
+    // 4th attempt should be refused immediately by IP backoff even with the real password.
+    let blocked = QuicClient::connect_and_authenticate(
+        addr,
+        "bf-key",
+        "real-pw",
+        ClientRole::Control,
+        "attacker",
+        TofuStore::in_memory(),
+        true,
+    )
+    .await;
+    assert!(blocked.is_err());
+
+    let errs = accept_loop.await.unwrap();
+    assert!(
+        errs[3]
+            .as_deref()
+            .is_some_and(|m| m.contains("too many failed authentication attempts")),
+        "expected rate-limit error on 4th attempt, got {errs:?}"
+    );
+    server.close();
+}
+
+#[tokio::test]
 async fn quic_capability_flags_decouple_screen_sharing_and_sync() {
     let id = ServerIdentity::generate("sync-only-server").unwrap();
     let server = Arc::new(
@@ -404,7 +598,7 @@ async fn mdns_advertise_and_discover() {
     assert_eq!(found.port, 27899);
     assert_eq!(found.cert_fp_prefix, "0123456789abcdef");
     assert_eq!(found.monitors, 2);
-    assert_eq!(found.protocol_ver, 1);
+    assert_eq!(found.protocol_ver, zerocast_protocol::PROTOCOL_VERSION);
     assert!(!found.screen_sharing);
     assert!(found.file_sync);
 
@@ -414,7 +608,7 @@ async fn mdns_advertise_and_discover() {
 
 #[tokio::test]
 async fn qos_bandwidth_governor_idle_active_and_backoff() {
-    let gov = BandwidthGovernor::new(1_000_000, 250_000); // 1 Mbps active, 250 kbps floor
+    let gov = Arc::new(BandwidthGovernor::new(1_000_000, 250_000)); // 1 Mbps active, 250 kbps floor
     assert_eq!(gov.effective_limit_bps(), None);
 
     // Idle must be uncapped (< 50ms for 5MB).
@@ -422,8 +616,9 @@ async fn qos_bandwidth_governor_idle_active_and_backoff() {
     gov.acquire(5_000_000).await;
     assert!(t_idle.elapsed() < Duration::from_millis(50));
 
-    // Active stream throttles rate.
-    assert_eq!(gov.add_active_stream(), 1);
+    // Active stream throttles rate and RAII guard cleans up automatically.
+    let guard = gov.track_active_stream();
+    assert_eq!(gov.active_streams(), 1);
     assert_eq!(gov.effective_limit_bps(), Some(1_000_000));
 
     // Drain initial burst and measure throttled refill (~125 KB/s -> 40 KB takes ~320ms).
@@ -436,13 +631,8 @@ async fn qos_bandwidth_governor_idle_active_and_backoff() {
         t_active.elapsed()
     );
 
-    // Media degradation backs off effective limit toward floor.
-    gov.report_media_metrics(5_000, 2_000);
-    assert_eq!(gov.effective_limit_bps(), Some(500_000));
-    gov.report_media_metrics(5_000, 2_000);
-    assert_eq!(gov.effective_limit_bps(), Some(250_000));
-
-    assert_eq!(gov.remove_active_stream(), 0);
+    drop(guard);
+    assert_eq!(gov.active_streams(), 0);
     assert_eq!(gov.effective_limit_bps(), None);
 }
 

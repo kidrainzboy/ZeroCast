@@ -30,8 +30,8 @@ pub enum IndexBatchOp {
     },
 }
 
-const UPSERT_FILE_SQL: &str = "INSERT INTO files (folder_id, rel_path, size, mtime_ms, blake3_root, revision, deleted, chunks_json, synced_base_root)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+const UPSERT_FILE_SQL: &str = "INSERT INTO files (folder_id, rel_path, size, mtime_ms, blake3_root, revision, deleted, chunks_json, chunks_blob, synced_base_root)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(folder_id, rel_path) DO UPDATE SET
                size = excluded.size,
                mtime_ms = excluded.mtime_ms,
@@ -39,6 +39,7 @@ const UPSERT_FILE_SQL: &str = "INSERT INTO files (folder_id, rel_path, size, mti
                revision = excluded.revision,
                deleted = excluded.deleted,
                chunks_json = excluded.chunks_json,
+               chunks_blob = excluded.chunks_blob,
                synced_base_root = excluded.synced_base_root";
 
 const UPSERT_PEER_BASELINE_SQL: &str = "INSERT INTO peer_baselines (folder_id, peer_key, rel_path, synced_base_root)
@@ -93,6 +94,7 @@ impl SyncIndex {
                 revision INTEGER NOT NULL,
                 deleted INTEGER NOT NULL,
                 chunks_json TEXT NOT NULL,
+                chunks_blob BLOB,
                 synced_base_root BLOB,
                 PRIMARY KEY (folder_id, rel_path)
             );
@@ -105,6 +107,21 @@ impl SyncIndex {
             );
             ",
         )?;
+        let has_chunks_blob = {
+            let mut stmt = conn.prepare("PRAGMA table_info(files)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "chunks_blob" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_chunks_blob {
+            conn.execute("ALTER TABLE files ADD COLUMN chunks_blob BLOB", [])?;
+        }
         Ok(())
     }
 
@@ -134,31 +151,6 @@ impl SyncIndex {
         Ok(out)
     }
 
-    pub fn set_peer_baseline(
-        &self,
-        folder_id: &str,
-        peer_key: &str,
-        rel_path: &str,
-        root: [u8; 32],
-    ) -> Result<(), SyncError> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(UPSERT_PEER_BASELINE_SQL)?;
-        stmt.execute(params![folder_id, peer_key, rel_path, root.as_slice()])?;
-        Ok(())
-    }
-
-    pub fn clear_peer_baseline(
-        &self,
-        folder_id: &str,
-        peer_key: &str,
-        rel_path: &str,
-    ) -> Result<(), SyncError> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare_cached(DELETE_PEER_BASELINE_SQL)?;
-        stmt.execute(params![folder_id, peer_key, rel_path])?;
-        Ok(())
-    }
-
     pub fn delete_folder(&self, folder_id: &str) -> Result<(), SyncError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -171,6 +163,33 @@ impl SyncIndex {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Removes tombstone rows (and their peer baselines) older than `older_than_ms`.
+    pub fn prune_old_tombstones(
+        &self,
+        folder_id: &str,
+        older_than_ms: i64,
+    ) -> Result<usize, SyncError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let removed = {
+            let mut del_baselines = tx.prepare_cached(
+                "DELETE FROM peer_baselines
+                 WHERE folder_id = ?1 AND rel_path IN (
+                     SELECT rel_path FROM files
+                     WHERE folder_id = ?1 AND deleted = 1 AND mtime_ms > 0 AND mtime_ms < ?2
+                 )",
+            )?;
+            del_baselines.execute(params![folder_id, older_than_ms])?;
+            let mut del_files = tx.prepare_cached(
+                "DELETE FROM files
+                 WHERE folder_id = ?1 AND deleted = 1 AND mtime_ms > 0 AND mtime_ms < ?2",
+            )?;
+            del_files.execute(params![folder_id, older_than_ms])?
+        };
+        tx.commit()?;
+        Ok(removed)
     }
 
     pub fn count_active_files(&self, folder_id: &str) -> Result<usize, SyncError> {
@@ -188,7 +207,7 @@ impl SyncIndex {
     ) -> Result<Option<IndexedFile>, SyncError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT size, mtime_ms, blake3_root, revision, deleted, chunks_json, synced_base_root
+            "SELECT size, mtime_ms, blake3_root, revision, deleted, chunks_json, chunks_blob, synced_base_root
              FROM files WHERE folder_id = ?1 AND rel_path = ?2",
         )?;
 
@@ -200,7 +219,8 @@ impl SyncIndex {
                 let revision: i64 = r.get(3)?;
                 let deleted: i64 = r.get(4)?;
                 let chunks_json: String = r.get(5)?;
-                let base_vec: Option<Vec<u8>> = r.get(6)?;
+                let chunks_blob: Option<Vec<u8>> = r.get(6)?;
+                let base_vec: Option<Vec<u8>> = r.get(7)?;
                 Ok((
                     size as u64,
                     mtime_ms,
@@ -208,12 +228,22 @@ impl SyncIndex {
                     revision as u64,
                     deleted != 0,
                     chunks_json,
+                    chunks_blob,
                     base_vec,
                 ))
             })
             .optional()?;
 
-        let Some((size, mtime_unix_ms, root_vec, revision, deleted, chunks_json, base_vec)) = row
+        let Some((
+            size,
+            mtime_unix_ms,
+            root_vec,
+            revision,
+            deleted,
+            chunks_json,
+            chunks_blob,
+            base_vec,
+        )) = row
         else {
             return Ok(None);
         };
@@ -226,6 +256,7 @@ impl SyncIndex {
             revision,
             deleted,
             &chunks_json,
+            chunks_blob.as_deref(),
             base_vec.as_deref(),
         )
         .map(Some)
@@ -237,8 +268,7 @@ impl SyncIndex {
         manifest: &FileManifest,
         synced_base_root: Option<[u8; 32]>,
     ) -> Result<(), SyncError> {
-        let chunks_json = serde_json::to_string(&manifest.chunks)
-            .map_err(|e| SyncError::Serialization(e.to_string()))?;
+        let chunks_blob = encode_chunks_blob(&manifest.chunks)?;
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(UPSERT_FILE_SQL)?;
         stmt.execute(params![
@@ -249,7 +279,8 @@ impl SyncIndex {
             manifest.blake3_root.as_slice(),
             manifest.revision as i64,
             if manifest.deleted { 1i64 } else { 0i64 },
-            chunks_json,
+            "",
+            chunks_blob.as_slice(),
             synced_base_root.as_ref().map(|b| b.as_slice()),
         ])?;
         Ok(())
@@ -266,16 +297,15 @@ impl SyncIndex {
         }
         let mut serialized = Vec::with_capacity(items.len());
         for (manifest, base_root) in items {
-            let chunks_json = serde_json::to_string(&manifest.chunks)
-                .map_err(|e| SyncError::Serialization(e.to_string()))?;
-            serialized.push((manifest, *base_root, chunks_json));
+            let chunks_blob = encode_chunks_blob(&manifest.chunks)?;
+            serialized.push((manifest, *base_root, chunks_blob));
         }
 
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(UPSERT_FILE_SQL)?;
-            for (manifest, base_root, chunks_json) in &serialized {
+            for (manifest, base_root, chunks_blob) in &serialized {
                 stmt.execute(params![
                     folder_id,
                     manifest.rel_path,
@@ -284,7 +314,8 @@ impl SyncIndex {
                     manifest.blake3_root.as_slice(),
                     manifest.revision as i64,
                     if manifest.deleted { 1i64 } else { 0i64 },
-                    chunks_json,
+                    "",
+                    chunks_blob.as_slice(),
                     base_root.as_ref().map(|b| b.as_slice()),
                 ])?;
             }
@@ -299,7 +330,7 @@ impl SyncIndex {
             return Ok(());
         }
         enum PreparedOp<'a> {
-            Upsert(&'a FileManifest, Option<[u8; 32]>, String),
+            Upsert(&'a FileManifest, Option<[u8; 32]>, Vec<u8>),
             SetBaseline(&'a str, &'a str, &'a [u8; 32]),
             ClearBaseline(&'a str, &'a str),
         }
@@ -311,9 +342,8 @@ impl SyncIndex {
                     manifest,
                     synced_base_root,
                 } => {
-                    let chunks_json = serde_json::to_string(&manifest.chunks)
-                        .map_err(|e| SyncError::Serialization(e.to_string()))?;
-                    prepared.push(PreparedOp::Upsert(manifest, *synced_base_root, chunks_json));
+                    let chunks_blob = encode_chunks_blob(&manifest.chunks)?;
+                    prepared.push(PreparedOp::Upsert(manifest, *synced_base_root, chunks_blob));
                 }
                 IndexBatchOp::SetPeerBaseline {
                     peer_key,
@@ -337,7 +367,7 @@ impl SyncIndex {
 
             for op in &prepared {
                 match op {
-                    PreparedOp::Upsert(manifest, base_root, chunks_json) => {
+                    PreparedOp::Upsert(manifest, base_root, chunks_blob) => {
                         upsert_stmt.execute(params![
                             folder_id,
                             manifest.rel_path,
@@ -346,7 +376,8 @@ impl SyncIndex {
                             manifest.blake3_root.as_slice(),
                             manifest.revision as i64,
                             if manifest.deleted { 1i64 } else { 0i64 },
-                            chunks_json,
+                            "",
+                            chunks_blob.as_slice(),
                             base_root.as_ref().map(|b| b.as_slice()),
                         ])?;
                     }
@@ -423,7 +454,7 @@ impl SyncIndex {
     pub fn list_files(&self, folder_id: &str) -> Result<Vec<IndexedFile>, SyncError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare_cached(
-            "SELECT rel_path, size, mtime_ms, blake3_root, revision, deleted, chunks_json, synced_base_root
+            "SELECT rel_path, size, mtime_ms, blake3_root, revision, deleted, chunks_json, chunks_blob, synced_base_root
              FROM files WHERE folder_id = ?1 ORDER BY rel_path",
         )?;
         let rows = stmt.query_map(params![folder_id], |r| {
@@ -434,7 +465,8 @@ impl SyncIndex {
             let revision: i64 = r.get(4)?;
             let deleted: i64 = r.get(5)?;
             let chunks_json: String = r.get(6)?;
-            let base_vec: Option<Vec<u8>> = r.get(7)?;
+            let chunks_blob: Option<Vec<u8>> = r.get(7)?;
+            let base_vec: Option<Vec<u8>> = r.get(8)?;
             Ok((
                 rel_path,
                 size as u64,
@@ -443,14 +475,24 @@ impl SyncIndex {
                 revision as u64,
                 deleted != 0,
                 chunks_json,
+                chunks_blob,
                 base_vec,
             ))
         })?;
 
         let mut out = Vec::new();
         for item in rows {
-            let (rel_path, size, mtime_unix_ms, root_vec, revision, deleted, chunks_json, base_vec) =
-                item?;
+            let (
+                rel_path,
+                size,
+                mtime_unix_ms,
+                root_vec,
+                revision,
+                deleted,
+                chunks_json,
+                chunks_blob,
+                base_vec,
+            ) = item?;
             out.push(decode_indexed_file(
                 rel_path,
                 size,
@@ -459,11 +501,19 @@ impl SyncIndex {
                 revision,
                 deleted,
                 &chunks_json,
+                chunks_blob.as_deref(),
                 base_vec.as_deref(),
             )?);
         }
         Ok(out)
     }
+}
+
+fn encode_chunks_blob(chunks: &[ChunkInfo]) -> Result<Vec<u8>, SyncError> {
+    if chunks.is_empty() {
+        return Ok(Vec::new());
+    }
+    postcard::to_allocvec(chunks).map_err(|e| SyncError::Serialization(e.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,6 +525,7 @@ fn decode_indexed_file(
     revision: u64,
     deleted: bool,
     chunks_json: &str,
+    chunks_blob: Option<&[u8]>,
     base_vec: Option<&[u8]>,
 ) -> Result<IndexedFile, SyncError> {
     let mut blake3_root = [0u8; 32];
@@ -490,8 +541,15 @@ fn decode_indexed_file(
             None
         }
     });
-    let chunks: Vec<ChunkInfo> =
-        serde_json::from_str(chunks_json).map_err(|e| SyncError::Serialization(e.to_string()))?;
+    let chunks: Vec<ChunkInfo> = if let Some(blob) = chunks_blob
+        && !blob.is_empty()
+    {
+        postcard::from_bytes(blob).map_err(|e| SyncError::Serialization(e.to_string()))?
+    } else if !chunks_json.is_empty() {
+        serde_json::from_str(chunks_json).map_err(|e| SyncError::Serialization(e.to_string()))?
+    } else {
+        Vec::new()
+    };
     Ok(IndexedFile {
         manifest: FileManifest {
             rel_path,
@@ -596,5 +654,95 @@ mod tests {
             idx.get_file("f1", "a.txt").unwrap().unwrap().synced_base_root,
             Some([1u8; 32])
         );
+    }
+
+    #[test]
+    fn chunks_blob_roundtrip_legacy_json_fallback_and_tombstone_pruning() {
+        let idx = SyncIndex::open_in_memory().unwrap();
+        let chunk = ChunkInfo {
+            index: 0,
+            offset: 0,
+            len: 42,
+            blake3_hash: [0xAB; 32],
+        };
+        let mut m = sample_manifest("bin.dat", 7, 1, false);
+        m.size = 42;
+        m.chunks = vec![chunk.clone()];
+        idx.upsert_file("f1", &m, Some([7u8; 32])).unwrap();
+
+        let loaded = idx.get_file("f1", "bin.dat").unwrap().unwrap();
+        assert_eq!(loaded.manifest.chunks, vec![chunk.clone()]);
+
+        // Verify postcard blob is stored and chunks_json is empty for new rows.
+        {
+            let conn = idx.conn.lock();
+            let (json_val, blob_val): (String, Vec<u8>) = conn
+                .query_row(
+                    "SELECT chunks_json, chunks_blob FROM files WHERE folder_id = 'f1' AND rel_path = 'bin.dat'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(json_val.is_empty());
+            assert!(!blob_val.is_empty());
+
+            // Simulate a legacy row with chunks_json only and NULL chunks_blob.
+            let legacy_json = serde_json::to_string(&vec![chunk.clone()]).unwrap();
+            conn.execute(
+                "INSERT INTO files (folder_id, rel_path, size, mtime_ms, blake3_root, revision, deleted, chunks_json, chunks_blob, synced_base_root)
+                 VALUES ('f1', 'legacy.dat', 42, 1000, ?1, 1, 0, ?2, NULL, NULL)",
+                params![[8u8; 32].as_slice(), legacy_json],
+            )
+            .unwrap();
+        }
+        let legacy = idx.get_file("f1", "legacy.dat").unwrap().unwrap();
+        assert_eq!(legacy.manifest.chunks, vec![chunk]);
+
+        // Tombstone pruning removes expired tombstones and their baselines only.
+        let mut old_tomb = sample_manifest("old-del.txt", 0, 2, true);
+        old_tomb.mtime_unix_ms = 1_000;
+        let mut new_tomb = sample_manifest("new-del.txt", 0, 2, true);
+        new_tomb.mtime_unix_ms = 9_000;
+        let mut zero_tomb = sample_manifest("zero-del.txt", 0, 2, true);
+        zero_tomb.mtime_unix_ms = 0;
+
+        idx.apply_batch(
+            "f1",
+            &[
+                IndexBatchOp::UpsertFile {
+                    manifest: old_tomb,
+                    synced_base_root: None,
+                },
+                IndexBatchOp::UpsertFile {
+                    manifest: new_tomb,
+                    synced_base_root: None,
+                },
+                IndexBatchOp::UpsertFile {
+                    manifest: zero_tomb,
+                    synced_base_root: None,
+                },
+                IndexBatchOp::SetPeerBaseline {
+                    peer_key: "p1".into(),
+                    rel_path: "old-del.txt".into(),
+                    root: [1u8; 32],
+                },
+                IndexBatchOp::SetPeerBaseline {
+                    peer_key: "p1".into(),
+                    rel_path: "new-del.txt".into(),
+                    root: [2u8; 32],
+                },
+            ],
+        )
+        .unwrap();
+
+        let pruned = idx.prune_old_tombstones("f1", 5_000).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(idx.get_file("f1", "old-del.txt").unwrap().is_none());
+        assert!(idx.get_file("f1", "new-del.txt").unwrap().is_some());
+        assert!(idx.get_file("f1", "zero-del.txt").unwrap().is_some());
+        assert!(idx.get_file("f1", "bin.dat").unwrap().is_some());
+        let p1 = idx.list_peer_baselines("f1", "p1").unwrap();
+        assert!(!p1.contains_key("old-del.txt"));
+        assert!(p1.contains_key("new-del.txt"));
     }
 }

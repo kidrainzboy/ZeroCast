@@ -1,12 +1,15 @@
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
-use zerocast_net::ServerIdentity;
+use tracing::warn;
+use zerocast_net::{
+    ServerIdentity, atomic_write_file, protect_secret_user, unprotect_secret,
+};
 use zerocast_protocol::{DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT, StreamConfig, VideoCodec};
 
 use crate::i18n::Language;
@@ -135,6 +138,8 @@ pub struct UiSettings {
     pub server_udp_port: u16,
     pub server_recv_dir: String,
     pub sync_auto_start: bool,
+    pub start_server_with_windows: bool,
+    pub run_server_as_admin: bool,
     pub codec: VideoCodec,
     pub target_fps: u32,
     pub target_bitrate_mbps: u32,
@@ -160,6 +165,8 @@ impl Default for UiSettings {
             server_udp_port: DEFAULT_UDP_PORT,
             server_recv_dir: String::new(),
             sync_auto_start: false,
+            start_server_with_windows: false,
+            run_server_as_admin: false,
             codec: VideoCodec::H264,
             target_fps: 60,
             target_bitrate_mbps: 25,
@@ -362,28 +369,108 @@ impl UiSettings {
             .map(|dir| dir.join("ui_settings.json"))
     }
 
+    fn protect_field(field: &mut String, name: &str) {
+        if field.is_empty() {
+            return;
+        }
+        match protect_secret_user(field) {
+            Ok(enc) => *field = enc,
+            Err(err) => {
+                warn!(?err, field = name, "failed to DPAPI-protect setting; clearing on disk");
+                field.clear();
+            }
+        }
+    }
+
+    fn unprotect_field(field: &mut String, name: &str) {
+        if field.is_empty() {
+            return;
+        }
+        match unprotect_secret(field) {
+            Ok(dec) => *field = dec,
+            Err(err) => {
+                warn!(?err, field = name, "failed to decrypt DPAPI setting; clearing field");
+                field.clear();
+            }
+        }
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        if !path.exists() {
+            return Self::default();
+        }
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!(?err, path = %path.display(), "failed to read ui_settings.json");
+                return Self::default();
+            }
+        };
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(mut parsed) => {
+                Self::unprotect_field(&mut parsed.server_password, "server_password");
+                Self::unprotect_field(&mut parsed.sync_server_password, "sync_server_password");
+                Self::unprotect_field(&mut parsed.sync_client_password, "sync_client_password");
+                for (k, v) in &mut parsed.saved_sync_passwords {
+                    Self::unprotect_field(v, k);
+                }
+                for srv in &mut parsed.saved_servers {
+                    if let Some(pw) = srv.saved_password.as_mut() {
+                        Self::unprotect_field(pw, "saved_password");
+                    }
+                }
+                parsed
+            }
+            Err(err) => {
+                let bak_path = {
+                    let mut os = path.as_os_str().to_os_string();
+                    os.push(".bak");
+                    PathBuf::from(os)
+                };
+                warn!(
+                    ?err,
+                    path = %path.display(),
+                    backup = %bak_path.display(),
+                    "corrupted ui_settings.json; preserving backup and falling back to defaults"
+                );
+                let _ = atomic_write_file(&bak_path, &bytes);
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save_to_path(&self, path: &Path) {
+        let mut disk_copy = self.clone();
+        Self::protect_field(&mut disk_copy.server_password, "server_password");
+        Self::protect_field(&mut disk_copy.sync_server_password, "sync_server_password");
+        Self::protect_field(&mut disk_copy.sync_client_password, "sync_client_password");
+        for (k, v) in &mut disk_copy.saved_sync_passwords {
+            Self::protect_field(v, k);
+        }
+        for srv in &mut disk_copy.saved_servers {
+            if let Some(pw) = srv.saved_password.as_mut() {
+                Self::protect_field(pw, "saved_password");
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&disk_copy)
+            && let Err(err) = atomic_write_file(path, &bytes)
+        {
+            warn!(?err, path = %path.display(), "failed to atomically save ui_settings.json");
+        }
+    }
+
     pub fn load() -> Self {
         let Some(path) = Self::settings_path() else {
             return Self::default();
         };
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(parsed) = serde_json::from_slice::<Self>(&bytes)
-        {
-            return parsed;
-        }
-        Self::default()
+        Self::load_from_path(&path)
     }
 
     pub fn save(&self) {
         let Some(path) = Self::settings_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let _ = fs::write(path, bytes);
-        }
+        self.save_to_path(&path);
     }
 }
 
@@ -403,6 +490,8 @@ mod tests {
         assert_eq!(parsed.server_password, "screen-host-pw");
         assert_eq!(parsed.sync_server_password, "zerocast");
         assert_eq!(parsed.sync_client_password, "zerocast");
+        assert!(!parsed.start_server_with_windows);
+        assert!(!parsed.run_server_as_admin);
         assert!(parsed.saved_sync_passwords.is_empty());
 
         let reserialized = serde_json::to_string(&parsed).unwrap();
@@ -542,5 +631,88 @@ mod tests {
             s.saved_servers[0].saved_password.as_deref(),
             Some("screen-peer-pw")
         );
+    }
+
+    #[test]
+    fn save_and_load_encrypts_all_passwords_with_dpapi_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ui_settings.json");
+
+        let mut s = UiSettings {
+            server_password: "scr-secret-1".to_string(),
+            sync_server_password: "sync-srv-secret-2".to_string(),
+            sync_client_password: "sync-cli-secret-3".to_string(),
+            ..Default::default()
+        };
+        s.saved_sync_passwords
+            .insert("10.0.0.1:27800".to_string(), "sync-peer-secret-4".to_string());
+        s.upsert_saved_server_in_memory(
+            "Box".to_string(),
+            "10.0.0.2:27800".to_string(),
+            true,
+            Some("saved-srv-secret-5".to_string()),
+            1,
+        );
+        s.save_to_path(&path);
+
+        let disk = fs::read_to_string(&path).unwrap();
+        for secret in [
+            "scr-secret-1",
+            "sync-srv-secret-2",
+            "sync-cli-secret-3",
+            "sync-peer-secret-4",
+            "saved-srv-secret-5",
+        ] {
+            assert!(!disk.contains(secret), "plaintext secret leaked on disk: {secret}");
+        }
+        assert!(disk.contains("dpapi:u1:"));
+
+        let loaded = UiSettings::load_from_path(&path);
+        assert_eq!(loaded.server_password, "scr-secret-1");
+        assert_eq!(loaded.sync_server_password, "sync-srv-secret-2");
+        assert_eq!(loaded.sync_client_password, "sync-cli-secret-3");
+        assert_eq!(
+            loaded.saved_sync_passwords.get("10.0.0.1:27800").map(String::as_str),
+            Some("sync-peer-secret-4")
+        );
+        assert_eq!(
+            loaded.saved_servers[0].saved_password.as_deref(),
+            Some("saved-srv-secret-5")
+        );
+    }
+
+    #[test]
+    fn corrupt_settings_json_preserves_bak_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ui_settings.json");
+        let bak_path = tmp.path().join("ui_settings.json.bak");
+        let bad = br#"{"server_password": broken json"#;
+        fs::write(&path, bad).unwrap();
+
+        let loaded = UiSettings::load_from_path(&path);
+        assert_eq!(loaded.server_password, "zerocast");
+        assert_eq!(fs::read(&bak_path).unwrap(), bad);
+        assert_eq!(fs::read(&path).unwrap(), bad);
+    }
+
+    #[test]
+    fn legacy_plaintext_settings_loads_and_upgrades_to_dpapi() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ui_settings.json");
+        let legacy = r#"{
+            "server_password": "plain-old-screen-pw",
+            "sync_server_password": "plain-old-sync-pw"
+        }"#;
+        fs::write(&path, legacy).unwrap();
+
+        let loaded = UiSettings::load_from_path(&path);
+        assert_eq!(loaded.server_password, "plain-old-screen-pw");
+        assert_eq!(loaded.sync_server_password, "plain-old-sync-pw");
+
+        loaded.save_to_path(&path);
+        let disk = fs::read_to_string(&path).unwrap();
+        assert!(!disk.contains("plain-old-screen-pw"));
+        assert!(!disk.contains("plain-old-sync-pw"));
+        assert!(disk.contains("dpapi:u1:"));
     }
 }

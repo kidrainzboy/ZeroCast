@@ -8,8 +8,9 @@ pub mod ipc;
 pub mod udp;
 
 pub use auth::{
-    AUTH_DOMAIN_SEP, EXPORTER_LABEL, UdpSessionKeys, cert_fingerprint_prefix_hex,
-    cert_fingerprint_sha256, compute_auth_hmac, derive_psk_key, verify_auth_hmac,
+    AUTH_BINDING_EXPORTER_LABEL, AUTH_DOMAIN_SEP, AUTH_SERVER_DOMAIN_SEP, EXPORTER_LABEL,
+    UdpSessionKeys, cert_fingerprint_prefix_hex, cert_fingerprint_sha256, compute_auth_hmac,
+    compute_server_auth_hmac, derive_psk_key, verify_auth_hmac, verify_server_auth_hmac,
 };
 pub use control::{
     ClientRole, ControlMessage, MonitorInfo, StreamConfig, VideoCodec, decode_control_message,
@@ -17,13 +18,13 @@ pub use control::{
 };
 pub use error::ProtocolError;
 pub use fec::{
-    PacketizedChunk, ReassembledFrame, ReassemblyOutput, VIDEO_CHUNK_HEADER_SIZE,
-    VIDEO_MAX_FRAG_PAYLOAD, VideoFramePacketizer, VideoReassembler, packetize_video_frame,
+    ReassembledFrame, ReassemblyOutput, VIDEO_CHUNK_HEADER_SIZE, VIDEO_MAX_FRAG_PAYLOAD,
+    VideoFramePacketizer, VideoReassembler,
 };
 pub use ipc::{
-    AGENT_PIPE_NAME, DaemonTransferSummary, IPC_PIPE_NAME, IpcRequest, IpcResponse,
-    SyncFolderSummary, SyncPeerConfig, SyncPeerState, decode_ipc_request, decode_ipc_response,
-    encode_ipc_request, encode_ipc_response,
+    DaemonTransferSummary, IPC_PIPE_NAME, IpcRequest, IpcResponse, SyncFolderSummary,
+    SyncPeerConfig, SyncPeerState, decode_ipc_request, decode_ipc_response, encode_ipc_request,
+    encode_ipc_response,
 };
 pub use udp::{
     AudioOpusHeader, FeedbackPayload, InputEventPayload, ReplayWindow, UdpCipher, UdpHeader,
@@ -31,7 +32,7 @@ pub use udp::{
 };
 
 /// Wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Default QUIC control/file-transfer port.
 pub const DEFAULT_QUIC_PORT: u16 = 27800;
 /// Default raw UDP media/input port.

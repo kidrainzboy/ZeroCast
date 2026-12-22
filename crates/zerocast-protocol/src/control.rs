@@ -19,7 +19,7 @@ impl ClientRole {
 }
 
 /// Supported video codecs for remote desktop and OBS streaming.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VideoCodec {
     H264,
     Hevc,
@@ -73,6 +73,7 @@ pub enum ControlMessage {
         session_id: [u8; 16],
         active_monitors: Vec<MonitorInfo>,
         codecs: Vec<VideoCodec>,
+        server_hmac: [u8; 32],
     },
     AuthError {
         reason: String,
@@ -150,6 +151,7 @@ mod tests {
                 session_id: [0x55; 16],
                 active_monitors: vec![],
                 codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
+                server_hmac: [0x66; 32],
             },
             ControlMessage::StartStream(StreamConfig {
                 monitor_index: 0,

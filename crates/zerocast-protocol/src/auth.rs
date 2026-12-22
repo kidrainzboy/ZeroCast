@@ -7,8 +7,12 @@ use crate::{ClientRole, ProtocolError};
 
 /// TLS 1.3 `export_keying_material` label for deriving UDP AEAD keys.
 pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-zerocast-udp-v1";
-/// Domain separator for PSK challenge-response HMACs.
+/// TLS 1.3 `export_keying_material` label for binding PSK authentication to the TLS session.
+pub const AUTH_BINDING_EXPORTER_LABEL: &[u8] = b"EXPORTER-zerocast-auth-binding-v1";
+/// Domain separator for client PSK challenge-response HMACs.
 pub const AUTH_DOMAIN_SEP: &[u8] = b"zerocast-auth-v1";
+/// Domain separator for server mutual-authentication HMACs.
+pub const AUTH_SERVER_DOMAIN_SEP: &[u8] = b"zerocast-auth-server-v1";
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -54,30 +58,78 @@ pub fn derive_psk_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], Proto
     Ok(out)
 }
 
-/// Computes the HMAC-SHA256 authentication proof bound to both nonces and the requested role.
+/// Computes the client HMAC-SHA256 authentication proof bound to nonces, role, and TLS channel binding.
 pub fn compute_auth_hmac(
     psk_key: &[u8; 32],
     client_nonce: &[u8; 32],
     server_nonce: &[u8; 32],
     role: ClientRole,
+    channel_binding: &[u8; 32],
 ) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(psk_key).expect("HMAC accepts 32-byte key");
     mac.update(AUTH_DOMAIN_SEP);
     mac.update(client_nonce);
     mac.update(server_nonce);
     mac.update(&[role.as_u8()]);
+    mac.update(channel_binding);
     mac.finalize().into_bytes().into()
 }
 
-/// Verifies a peer's HMAC proof in constant time.
+/// Verifies a client's HMAC proof in constant time.
 pub fn verify_auth_hmac(
     psk_key: &[u8; 32],
     client_nonce: &[u8; 32],
     server_nonce: &[u8; 32],
     role: ClientRole,
+    channel_binding: &[u8; 32],
     proof: &[u8; 32],
 ) -> bool {
-    let expected = compute_auth_hmac(psk_key, client_nonce, server_nonce, role);
+    let expected = compute_auth_hmac(psk_key, client_nonce, server_nonce, role, channel_binding);
+    bool::from(expected.ct_eq(proof))
+}
+
+/// Computes the server HMAC-SHA256 mutual-authentication proof bound to nonces, role, TLS channel binding, and session IDs.
+pub fn compute_server_auth_hmac(
+    psk_key: &[u8; 32],
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+    role: ClientRole,
+    channel_binding: &[u8; 32],
+    session_id: &[u8; 16],
+    session_token: u32,
+) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(psk_key).expect("HMAC accepts 32-byte key");
+    mac.update(AUTH_SERVER_DOMAIN_SEP);
+    mac.update(client_nonce);
+    mac.update(server_nonce);
+    mac.update(&[role.as_u8()]);
+    mac.update(channel_binding);
+    mac.update(session_id);
+    mac.update(&session_token.to_be_bytes());
+    mac.finalize().into_bytes().into()
+}
+
+/// Verifies a server's mutual-authentication HMAC proof in constant time.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_server_auth_hmac(
+    psk_key: &[u8; 32],
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+    role: ClientRole,
+    channel_binding: &[u8; 32],
+    session_id: &[u8; 16],
+    session_token: u32,
+    proof: &[u8; 32],
+) -> bool {
+    let expected = compute_server_auth_hmac(
+        psk_key,
+        client_nonce,
+        server_nonce,
+        role,
+        channel_binding,
+        session_id,
+        session_token,
+    );
     bool::from(expected.ct_eq(proof))
 }
 
@@ -101,15 +153,20 @@ mod tests {
         let salt = [7u8; 16];
         let c_nonce = [1u8; 32];
         let s_nonce = [2u8; 32];
+        let cb = [3u8; 32];
+        let cb_wrong = [4u8; 32];
+        let session_id = [5u8; 16];
+        let session_token = 0x1234_5678u32;
         let key_ok = derive_psk_key("super-secret", &salt).unwrap();
         let key_bad = derive_psk_key("wrong-secret", &salt).unwrap();
 
-        let proof = compute_auth_hmac(&key_ok, &c_nonce, &s_nonce, ClientRole::Control);
+        let proof = compute_auth_hmac(&key_ok, &c_nonce, &s_nonce, ClientRole::Control, &cb);
         assert!(verify_auth_hmac(
             &key_ok,
             &c_nonce,
             &s_nonce,
             ClientRole::Control,
+            &cb,
             &proof
         ));
         assert!(!verify_auth_hmac(
@@ -117,6 +174,7 @@ mod tests {
             &c_nonce,
             &s_nonce,
             ClientRole::Control,
+            &cb,
             &proof
         ));
         assert!(!verify_auth_hmac(
@@ -124,7 +182,77 @@ mod tests {
             &c_nonce,
             &s_nonce,
             ClientRole::ObsViewOnly,
+            &cb,
             &proof
+        ));
+        assert!(!verify_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &cb_wrong,
+            &proof
+        ));
+
+        let server_proof = compute_server_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &cb,
+            &session_id,
+            session_token,
+        );
+        assert!(verify_server_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &cb,
+            &session_id,
+            session_token,
+            &server_proof
+        ));
+        // Domain separation: client HMAC must not verify as server HMAC.
+        assert!(!verify_server_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &cb,
+            &session_id,
+            session_token,
+            &proof
+        ));
+        assert!(!verify_server_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &cb_wrong,
+            &session_id,
+            session_token,
+            &server_proof
+        ));
+        assert!(!verify_server_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &cb,
+            &[9u8; 16],
+            session_token,
+            &server_proof
+        ));
+        assert!(!verify_server_auth_hmac(
+            &key_ok,
+            &c_nonce,
+            &s_nonce,
+            ClientRole::Control,
+            &cb,
+            &session_id,
+            session_token + 1,
+            &server_proof
         ));
     }
 }

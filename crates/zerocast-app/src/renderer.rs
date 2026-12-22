@@ -405,7 +405,7 @@ impl D3D11ViewportRenderer {
             }
 
             let Some(rtv) = self.rtv.clone() else {
-                return Ok(());
+                anyhow::bail!("SwapChain RTV missing (device lost or resize failed)");
             };
             let clear_color = [0.06f32, 0.07f32, 0.09f32, 1.0f32];
             self.ctx.context.ClearRenderTargetView(&rtv, &clear_color);

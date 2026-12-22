@@ -44,7 +44,7 @@ use zerocast_protocol::{
 use crate::brand;
 use crate::i18n::{Language, Strings, tr};
 use crate::session::{
-    ConnectRequest, ConnectionState, RemoteSessionHandle, SessionBridge, SessionId,
+    ConnectRequest, ConnectionState, RemoteSessionHandle, SessionBridge, SessionId, TransferStatus,
     detect_local_lan_ip, install_obs_plugin_from_app, obs_plugin_installed_path, open_in_explorer,
 };
 use crate::settings::{ServerStreamSettings, StreamPreset, ThemeMode, UiSettings};
@@ -195,6 +195,18 @@ impl Default for SyncFolderDialogState {
     }
 }
 
+enum FileDialogKind {
+    SyncFolderRoot,
+    AdHocFiles,
+    RecvDir,
+}
+
+enum FileDialogResult {
+    SyncFolderRoot(PathBuf),
+    AdHocFiles(Vec<PathBuf>),
+    RecvDir(PathBuf),
+}
+
 pub struct AppUiState {
     pub active_tab: DashboardTab,
     pub settings: UiSettings,
@@ -211,7 +223,7 @@ pub struct AppUiState {
     pub show_adhoc_password: bool,
     pub server_quic_port_str: String,
     pub server_udp_port_str: String,
-    pub server_recv_dir_str: String,
+    pub autostart_feedback: Option<String>,
     pub copied_feedback: Option<(CopyTarget, Instant)>,
     pub copied_folder_id: Option<(String, Instant)>,
     pub obs_install_feedback: Option<(bool, String)>,
@@ -220,6 +232,7 @@ pub struct AppUiState {
     pub config_dir_cached: String,
     pub lan_ip_cached: String,
     pub settings_dirty_at: Option<Instant>,
+    pending_dialog_rx: Option<std::sync::mpsc::Receiver<Option<FileDialogResult>>>,
 }
 
 impl Default for AppUiState {
@@ -229,11 +242,6 @@ impl Default for AppUiState {
         let adhoc_target_password = settings.sync_client_password.clone();
         let server_quic_port_str = settings.server_quic_port.to_string();
         let server_udp_port_str = settings.server_udp_port.to_string();
-        let server_recv_dir_str = if settings.server_recv_dir.trim().is_empty() {
-            UiSettings::default_recv_dir_path().display().to_string()
-        } else {
-            settings.server_recv_dir.clone()
-        };
         let obs_plugin_path = obs_plugin_installed_path();
         let obs_installed = obs_plugin_path.exists();
         let config_dir_cached = ServerIdentity::default_config_dir()
@@ -255,7 +263,7 @@ impl Default for AppUiState {
             show_adhoc_password: false,
             server_quic_port_str,
             server_udp_port_str,
-            server_recv_dir_str,
+            autostart_feedback: None,
             copied_feedback: None,
             copied_folder_id: None,
             obs_install_feedback: None,
@@ -264,6 +272,7 @@ impl Default for AppUiState {
             config_dir_cached,
             lan_ip_cached: detect_local_lan_ip(),
             settings_dirty_at: None,
+            pending_dialog_rx: None,
         }
     }
 }
@@ -288,6 +297,69 @@ impl AppUiState {
     pub fn flush_settings_now(&mut self) {
         if self.settings_dirty_at.take().is_some() {
             self.settings.save();
+        }
+    }
+
+    fn spawn_file_dialog(&mut self, bridge: &SessionBridge, kind: FileDialogKind) {
+        if self.pending_dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<FileDialogResult>>(1);
+        let proxy = bridge.proxy_clone();
+        self.pending_dialog_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("zerocast-file-dialog".into())
+            .spawn(move || {
+                let res = match kind {
+                    FileDialogKind::SyncFolderRoot => rfd::FileDialog::new()
+                        .pick_folder()
+                        .map(FileDialogResult::SyncFolderRoot),
+                    FileDialogKind::AdHocFiles => rfd::FileDialog::new()
+                        .pick_files()
+                        .map(FileDialogResult::AdHocFiles),
+                    FileDialogKind::RecvDir => rfd::FileDialog::new()
+                        .pick_folder()
+                        .map(FileDialogResult::RecvDir),
+                };
+                let _ = tx.send(res);
+                if let Some(p) = proxy {
+                    let _ = p.send_event(crate::session::AppWakeup::HubRepaint);
+                }
+            });
+    }
+
+    fn poll_file_dialog(&mut self, bridge: &SessionBridge) {
+        let Some(rx) = &self.pending_dialog_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Some(FileDialogResult::SyncFolderRoot(dir))) => {
+                self.pending_dialog_rx = None;
+                self.sync_dialog.root_dir = dir.display().to_string();
+                if !self.sync_dialog.is_edit
+                    && (self.sync_dialog.folder_id_auto
+                        || self.sync_dialog.folder_id.trim().is_empty())
+                {
+                    self.sync_dialog.folder_id = sanitize_folder_id_slug(&dir);
+                    self.sync_dialog.folder_id_auto = true;
+                }
+            }
+            Ok(Some(FileDialogResult::AdHocFiles(picked))) => {
+                self.pending_dialog_rx = None;
+                for path in picked {
+                    if !self.adhoc_files.contains(&path) {
+                        self.adhoc_files.push(path);
+                    }
+                }
+            }
+            Ok(Some(FileDialogResult::RecvDir(dir))) => {
+                self.pending_dialog_rx = None;
+                self.apply_recv_dir_change(dir.display().to_string(), bridge);
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_dialog_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
 }
@@ -452,10 +524,8 @@ impl AppUiState {
         let trimmed = new_dir.trim().to_string();
         if trimmed.is_empty() {
             self.settings.server_recv_dir.clear();
-            self.server_recv_dir_str = UiSettings::default_recv_dir_path().display().to_string();
         } else {
-            self.settings.server_recv_dir = trimmed.clone();
-            self.server_recv_dir_str = trimmed.clone();
+            self.settings.server_recv_dir = trimmed;
         }
         self.mark_settings_dirty();
         if bridge.daemon_info.read().online {
@@ -626,6 +696,7 @@ impl AppUiState {
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) -> UiFrameActions {
+        self.poll_file_dialog(bridge);
         let mut actions = UiFrameActions::default();
         self.draw_dashboard_shell(ui, bridge, &mut actions);
         self.draw_auth_dialog(ui.ctx(), &mut actions);
@@ -908,16 +979,8 @@ impl AppUiState {
                                             .variant(ButtonVariant::Outline),
                                     )
                                     .clicked()
-                                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
                                 {
-                                    self.sync_dialog.root_dir = dir.display().to_string();
-                                    if !self.sync_dialog.is_edit
-                                        && (self.sync_dialog.folder_id_auto
-                                            || self.sync_dialog.folder_id.trim().is_empty())
-                                    {
-                                        self.sync_dialog.folder_id = sanitize_folder_id_slug(&dir);
-                                        self.sync_dialog.folder_id_auto = true;
-                                    }
+                                    self.spawn_file_dialog(bridge, FileDialogKind::SyncFolderRoot);
                                 }
                             });
                         });
@@ -1182,6 +1245,14 @@ impl AppUiState {
             if let Some(orig) = &self.sync_dialog.original_folder_id
                 && orig != &folder_id
             {
+                // When renaming a folder, restore saved peer passwords since ListSyncFolders redacts them.
+                for peer in &mut self.sync_dialog.peers {
+                    if peer.password.is_empty()
+                        && let Some(saved_pw) = self.settings.saved_sync_passwords.get(&peer.addr)
+                    {
+                        peer.password = saved_pw.clone();
+                    }
+                }
                 bridge.send_ipc(IpcRequest::RemoveSyncFolder {
                     folder_id: orig.clone(),
                 });
@@ -1207,6 +1278,7 @@ impl AppUiState {
                 self.settings.server_quic_port,
                 self.settings.server_udp_port,
                 self.settings.server_recv_dir.clone(),
+                self.settings.run_server_as_admin,
             );
             self.sync_dialog.open = false;
             self.sync_dialog.error = None;
@@ -1384,8 +1456,6 @@ impl AppUiState {
                             apply_theme_mode(ui.ctx(), next_mode);
                             actions.new_theme_mode = Some(next_mode);
                         }
-
-                        muted_or_destructive_text(ui, s.app_subtitle, false);
                     });
                 });
             });
@@ -1431,7 +1501,7 @@ impl AppUiState {
                                                 self.draw_obs_tab(ui);
                                             }
                                             DashboardTab::Settings => {
-                                                self.draw_settings_tab(ui, actions);
+                                                self.draw_settings_tab(ui, bridge, actions);
                                             }
                                         },
                                     );
@@ -1490,7 +1560,6 @@ impl AppUiState {
                                 }
                             },
                         );
-                        muted_or_destructive_text(ui, s.multi_window_tip, false);
                     });
                 });
             });
@@ -1930,7 +1999,6 @@ impl AppUiState {
         let mut do_start_server = false;
         let mut do_stop_server = false;
         let mut do_restart_admin = false;
-        let mut pending_recv_dir: Option<String> = None;
 
         layout::vstack(ui, SECTION_GAP, |ui| {
             page_header(ui, s.server_title, s.server_desc);
@@ -2104,6 +2172,20 @@ impl AppUiState {
                     });
                 });
 
+            if let Some(err) = d
+                .last_ipc_error
+                .as_deref()
+                .or_else(|| d.online.then_some(d.last_error.as_deref()).flatten())
+            {
+                ui.add(
+                    Alert::new()
+                        .variant(AlertVariant::Destructive)
+                        .icon(lucide::CIRCLE_ALERT)
+                        .title(s.err_prefix)
+                        .description(err),
+                );
+            }
+
             Card::new().show(ui, |ui| {
                 card_header(ui, s.server_config_title, s.server_config_desc);
                 separator(ui);
@@ -2171,63 +2253,6 @@ impl AppUiState {
                                     .max_width(PORT_FIELD_W),
                             );
                         });
-
-                        ui.add(FieldSeparator::new());
-
-                        Field::new()
-                            .horizontal()
-                            .label(s.recv_dir_label)
-                            .description(s.recv_dir_desc)
-                            .show(ui, |ui| {
-                                layout::vstack(ui, ITEM_GAP, |ui| {
-                                    let resp = ui.add(
-                                        Input::new(&mut self.server_recv_dir_str)
-                                            .monospace(true)
-                                            .max_width(CONTROL_W + PORT_FIELD_W)
-                                            .hint(s.recv_dir_hint),
-                                    );
-                                    if resp.lost_focus() {
-                                        pending_recv_dir = Some(self.server_recv_dir_str.clone());
-                                    }
-                                    layout::wrap_row(ui, ITEM_GAP, |ui| {
-                                        if ui
-                                            .add(
-                                                Button::new(s.browse_btn)
-                                                    .icon(lucide::FOLDER_OPEN)
-                                                    .variant(ButtonVariant::Outline)
-                                                    .size(ButtonSize::Sm),
-                                            )
-                                            .clicked()
-                                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                                        {
-                                            pending_recv_dir = Some(dir.display().to_string());
-                                        }
-                                        if ui
-                                            .add(
-                                                Button::new(s.open_folder_btn)
-                                                    .icon(lucide::EXTERNAL_LINK)
-                                                    .variant(ButtonVariant::Outline)
-                                                    .size(ButtonSize::Sm),
-                                            )
-                                            .clicked()
-                                        {
-                                            let path = self.settings.effective_recv_dir();
-                                            open_in_explorer(&path);
-                                        }
-                                        if ui
-                                            .add(
-                                                Button::new(s.reset_default_btn)
-                                                    .icon(lucide::ROTATE_CCW)
-                                                    .variant(ButtonVariant::Ghost)
-                                                    .size(ButtonSize::Sm),
-                                            )
-                                            .clicked()
-                                        {
-                                            pending_recv_dir = Some(String::new());
-                                        }
-                                    });
-                                });
-                            });
                     });
                 });
             });
@@ -2268,15 +2293,12 @@ impl AppUiState {
             }
         });
 
-        if let Some(new_dir) = pending_recv_dir {
-            self.apply_recv_dir_change(new_dir, bridge);
-        }
         if do_refresh {
             self.lan_ip_cached = detect_local_lan_ip();
             bridge.refresh_ipc();
         }
         if do_restart_admin {
-            bridge.restart_daemon_elevated(
+            bridge.restart_daemon_with_elevation(
                 screen_on,
                 sync_on,
                 self.settings.server_password.clone(),
@@ -2284,6 +2306,7 @@ impl AppUiState {
                 quic_port.unwrap_or(self.settings.server_quic_port),
                 udp_port.unwrap_or(self.settings.server_udp_port),
                 self.settings.server_recv_dir.clone(),
+                true,
             );
         }
         if do_stop_server {
@@ -2295,6 +2318,7 @@ impl AppUiState {
                 self.settings.server_quic_port,
                 self.settings.server_udp_port,
                 self.settings.server_recv_dir.clone(),
+                self.settings.run_server_as_admin,
             );
         }
         if do_start_server
@@ -2311,6 +2335,7 @@ impl AppUiState {
                 qp,
                 up,
                 self.settings.server_recv_dir.clone(),
+                self.settings.run_server_as_admin,
             );
         }
     }
@@ -2489,11 +2514,14 @@ impl AppUiState {
                     self.settings.server_quic_port,
                     self.settings.server_udp_port,
                     self.settings.server_recv_dir.clone(),
+                    self.settings.run_server_as_admin,
                 );
             }
 
-            if let Some(err) = &d.last_error
-                && d.online
+            if let Some(err) = d
+                .last_ipc_error
+                .as_deref()
+                .or_else(|| d.online.then_some(d.last_error.as_deref()).flatten())
             {
                 ui.add(
                     Alert::new()
@@ -2893,7 +2921,7 @@ impl AppUiState {
                     );
                 })
                 .show(ui, |ui| {
-                    card_header(ui, s.adhoc_title, s.adhoc_desc);
+                    card_header_opt(ui, s.adhoc_title, s.adhoc_desc);
                     separator(ui);
                     card_content(ui, |ui| {
                         layout::vstack(ui, CARD_GAP, |ui| {
@@ -2982,14 +3010,8 @@ impl AppUiState {
                                                     .variant(ButtonVariant::Outline),
                                             )
                                             .clicked()
-                                            && let Some(picked) =
-                                                rfd::FileDialog::new().pick_files()
                                         {
-                                            for path in picked {
-                                                if !self.adhoc_files.contains(&path) {
-                                                    self.adhoc_files.push(path);
-                                                }
-                                            }
+                                            self.spawn_file_dialog(bridge, FileDialogKind::AdHocFiles);
                                         }
                                     });
                             });
@@ -3061,6 +3083,7 @@ impl AppUiState {
                         self.settings.server_quic_port,
                         self.settings.server_udp_port,
                         self.settings.server_recv_dir.clone(),
+                        self.settings.run_server_as_admin,
                     );
                 }
             }
@@ -3098,9 +3121,19 @@ impl AppUiState {
                                     .size(ButtonSize::Sm),
                             )
                             .clicked()
-                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
                         {
-                            pending_recv_dir = Some(dir.display().to_string());
+                            self.spawn_file_dialog(bridge, FileDialogKind::RecvDir);
+                        }
+                        if ui
+                            .add(
+                                Button::new(s.reset_default_btn)
+                                    .icon(lucide::ROTATE_CCW)
+                                    .variant(ButtonVariant::Ghost)
+                                    .size(ButtonSize::Sm),
+                            )
+                            .clicked()
+                        {
+                            pending_recv_dir = Some(String::new());
                         }
                     },
                 );
@@ -3116,9 +3149,31 @@ impl AppUiState {
                 .into_iter()
                 .flat_map(|sess| sess.transfers.read().clone())
                 .collect();
+            let has_clearable_tx = daemon_tx.iter().any(|t| t.done || t.error.is_some())
+                || remote_tx.iter().any(|t| t.done || t.error.is_some());
+            let mut do_clear_history = false;
 
             Card::new().size(CardSize::Sm).show(ui, |ui| {
-                card_header(ui, s.transfers_history_title, s.recv_dir_desc);
+                responsive_card_header(
+                    ui,
+                    s.transfers_history_title,
+                    "",
+                    HEADER_ACTION_INLINE_MIN_W,
+                    |ui| {
+                        if ui
+                            .add_enabled(
+                                has_clearable_tx,
+                                Button::new(s.clear_transfers_btn)
+                                    .icon(lucide::TRASH_2)
+                                    .variant(ButtonVariant::Outline)
+                                    .size(ButtonSize::Sm),
+                            )
+                            .clicked()
+                        {
+                            do_clear_history = true;
+                        }
+                    },
+                );
                 separator(ui);
                 card_content(ui, |ui| {
                     if daemon_tx.is_empty() && remote_tx.is_empty() {
@@ -3235,6 +3290,9 @@ impl AppUiState {
                     }
                 });
             });
+            if do_clear_history {
+                bridge.clear_transfer_history();
+            }
         });
     }
 
@@ -3277,7 +3335,7 @@ impl AppUiState {
                     );
                 })
                 .show(ui, |ui| {
-                    card_header_with_action(ui, s.obs_status_title, s.obs_status_desc, |ui| {
+                    card_header_with_action_opt(ui, s.obs_status_title, s.obs_status_desc, |ui| {
                         if installed {
                             ui.add(
                                 Badge::new(s.obs_installed_badge)
@@ -3330,7 +3388,7 @@ impl AppUiState {
                 });
 
             Card::new().show(ui, |ui| {
-                card_header(ui, s.obs_guide_title, s.obs_guide_desc);
+                card_header_opt(ui, s.obs_guide_title, s.obs_guide_desc);
                 separator(ui);
                 card_content(ui, |ui| {
                     layout::vstack(ui, ITEM_GAP, |ui| {
@@ -3372,8 +3430,14 @@ impl AppUiState {
         }
     }
 
-    fn draw_settings_tab(&mut self, ui: &mut egui::Ui, actions: &mut UiFrameActions) {
+    fn draw_settings_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        bridge: &SessionBridge,
+        actions: &mut UiFrameActions,
+    ) {
         let s = tr(self.settings.language);
+        let d = bridge.daemon_info.read().clone();
         let cfg_dir = self.config_dir_cached.clone();
         let cfg_copied = self.is_copied(ui.ctx(), CopyTarget::ConfigDir);
         let mut do_copy_cfg = false;
@@ -3382,7 +3446,89 @@ impl AppUiState {
             page_header(ui, s.settings_title, s.settings_desc);
 
             Card::new().show(ui, |ui| {
-                card_header(ui, s.appearance_title, s.appearance_desc);
+                card_header_opt(ui, s.system_settings_title, "");
+                separator(ui);
+                card_content(ui, |ui| {
+                    layout::vstack(ui, CARD_GAP, |ui| {
+                        FieldGroup::new().show(ui, |ui| {
+                            let mut autostart = self.settings.start_server_with_windows;
+                            Field::new()
+                                .horizontal()
+                                .label(s.autostart_server_label)
+                                .description(s.autostart_server_desc)
+                                .show(ui, |ui| {
+                                    if ui.add(Switch::new(&mut autostart)).changed() {
+                                        match crate::autostart::apply_server_autostart(
+                                            autostart,
+                                            self.settings.run_server_as_admin,
+                                        ) {
+                                            Ok(()) => {
+                                                self.settings.start_server_with_windows = autostart;
+                                                self.autostart_feedback = None;
+                                                self.mark_settings_dirty();
+                                            }
+                                            Err(err) => {
+                                                self.autostart_feedback = Some(err);
+                                            }
+                                        }
+                                    }
+                                });
+
+                            let mut run_admin = self.settings.run_server_as_admin;
+                            Field::new()
+                                .horizontal()
+                                .label(s.run_as_admin_label)
+                                .description(s.run_as_admin_desc)
+                                .show(ui, |ui| {
+                                    if ui.add(Switch::new(&mut run_admin)).changed() {
+                                        let task_res = if self.settings.start_server_with_windows {
+                                            crate::autostart::apply_server_autostart(
+                                                true, run_admin,
+                                            )
+                                        } else {
+                                            Ok(())
+                                        };
+                                        match task_res {
+                                            Ok(()) => {
+                                                self.settings.run_server_as_admin = run_admin;
+                                                self.autostart_feedback = None;
+                                                self.mark_settings_dirty();
+                                                if d.online && !d.running_as_service {
+                                                    bridge.restart_daemon_with_elevation(
+                                                        d.screen_sharing_enabled,
+                                                        d.file_sync_enabled,
+                                                        self.settings.server_password.clone(),
+                                                        self.settings.sync_server_password.clone(),
+                                                        self.settings.server_quic_port,
+                                                        self.settings.server_udp_port,
+                                                        self.settings.server_recv_dir.clone(),
+                                                        run_admin,
+                                                    );
+                                                }
+                                            }
+                                            Err(err) => {
+                                                self.autostart_feedback = Some(err);
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+
+                        if let Some(err) = &self.autostart_feedback {
+                            ui.add(
+                                Alert::new()
+                                    .variant(AlertVariant::Destructive)
+                                    .icon(lucide::CIRCLE_ALERT)
+                                    .title(s.err_prefix)
+                                    .description(err),
+                            );
+                        }
+                    });
+                });
+            });
+
+            Card::new().show(ui, |ui| {
+                card_header_opt(ui, s.appearance_title, s.appearance_desc);
                 separator(ui);
                 card_content(ui, |ui| {
                     FieldGroup::new().show(ui, |ui| {
@@ -3449,7 +3595,7 @@ impl AppUiState {
             });
 
             Card::new().show(ui, |ui| {
-                card_header(ui, s.shortcuts_title, s.shortcuts_desc);
+                card_header_opt(ui, s.shortcuts_title, s.shortcuts_desc);
                 separator(ui);
                 card_content(ui, |ui| {
                     layout::vstack(ui, CARD_GAP, |ui| {
@@ -3461,7 +3607,7 @@ impl AppUiState {
             });
 
             Card::new().show(ui, |ui| {
-                card_header(ui, s.about_title, s.about_desc);
+                card_header_opt(ui, s.about_title, s.about_desc);
                 separator(ui);
                 card_content(ui, |ui| {
                     layout::vstack(ui, CARD_GAP, |ui| {
@@ -3472,11 +3618,6 @@ impl AppUiState {
                                 Badge::new(concat!("v", env!("CARGO_PKG_VERSION")))
                                     .variant(BadgeVariant::Secondary),
                             );
-                        });
-                        layout::wrap_row(ui, ITEM_GAP, |ui| {
-                            for tag in ["Pure Rust", "D3D11", "QUIC + UDP AEAD"] {
-                                ui.add(Badge::new(tag).variant(BadgeVariant::Secondary));
-                            }
                         });
                         Field::new()
                             .horizontal()
@@ -3685,6 +3826,8 @@ pub struct RemoteWindowUiState {
     pub stream_dialog_draft: ServerStreamSettings,
     pub retry_password: String,
     pub show_retry_password: bool,
+    pub toast_hovered: bool,
+    pub toast_last_tick: Option<Instant>,
 }
 
 impl RemoteWindowUiState {
@@ -3707,6 +3850,8 @@ impl RemoteWindowUiState {
             stream_dialog_draft: stream_settings,
             retry_password: initial_password,
             show_retry_password: false,
+            toast_hovered: false,
+            toast_last_tick: None,
         }
     }
 }
@@ -3994,7 +4139,7 @@ pub fn draw_remote_window_ui(
                         .size(ItemSize::Sm)
                         .icon(lucide::MONITOR)
                         .title(&server_name)
-                        .description(format!("{} (QUIC / UDP)", session.addr))
+                        .description(session.addr.to_string())
                         .show(ui, |ui| {
                             if remote_ui.has_custom_stream_settings {
                                 ui.add(
@@ -4068,23 +4213,70 @@ pub fn draw_remote_window_ui(
     }
 
     // Floating transfer toast when files are dropped onto this remote viewport.
-    let active_tx: Vec<_> = session
-        .transfers
-        .read()
-        .iter()
-        .filter(|t| !t.done || t.error.is_some())
-        .cloned()
-        .collect();
+    let now = Instant::now();
+    let elapsed = remote_ui
+        .toast_last_tick
+        .map(|prev| now.saturating_duration_since(prev))
+        .unwrap_or(Duration::ZERO);
+    remote_ui.toast_last_tick = Some(now);
+
+    let mut min_repaint: Option<Duration> = None;
+    let active_tx: Vec<_> = {
+        let mut guard = session.transfers.write();
+        for tx in guard.iter_mut() {
+            if tx.dismissed {
+                continue;
+            }
+            if tx.done || tx.error.is_some() {
+                let remaining = tx.auto_dismiss_remaining.get_or_insert_with(|| {
+                    if tx.error.is_some() {
+                        TransferStatus::ERROR_AUTO_DISMISS
+                    } else {
+                        TransferStatus::DONE_AUTO_DISMISS
+                    }
+                });
+                if !remote_ui.toast_hovered {
+                    *remaining = remaining.saturating_sub(elapsed);
+                    if remaining.is_zero() {
+                        tx.dismissed = true;
+                        continue;
+                    }
+                    min_repaint = Some(min_repaint.map_or(*remaining, |m| m.min(*remaining)));
+                }
+            }
+        }
+        guard.iter().filter(|t| !t.dismissed).cloned().collect()
+    };
+
     if !active_tx.is_empty() {
-        egui::Area::new(egui::Id::unique(("zc_remote_transfers", session.id)))
+        let mut dismiss_all = false;
+        let mut dismiss_ids: Vec<String> = Vec::new();
+        let area_resp = egui::Area::new(egui::Id::unique(("zc_remote_transfers", session.id)))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-TOAST_OFFSET, -TOAST_OFFSET])
             .show(ui.ctx(), |ui| {
                 ui.set_width(TOAST_WIDTH);
                 Card::new().show(ui, |ui| {
                     card_content(ui, |ui| {
                         layout::vstack(ui, ITEM_GAP, |ui| {
-                            card_title(ui, s.hud_transfers_title);
-                            for tx in active_tx {
+                            layout::space_between(
+                                ui,
+                                |ui| {
+                                    card_title(ui, s.hud_transfers_title);
+                                },
+                                |ui| {
+                                    let close_btn = ui.add(
+                                        Button::new(s.dismiss_tooltip)
+                                            .icon(lucide::X)
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ButtonSize::IconXs),
+                                    );
+                                    tooltip(close_btn.clone(), s.dismiss_tooltip);
+                                    if close_btn.clicked() {
+                                        dismiss_all = true;
+                                    }
+                                },
+                            );
+                            for tx in &active_tx {
                                 let frac = if tx.total_bytes > 0 {
                                     (tx.transferred_bytes as f32 / tx.total_bytes as f32)
                                         .clamp(0.0, 1.0)
@@ -4092,10 +4284,34 @@ pub fn draw_remote_window_ui(
                                     1.0
                                 };
                                 layout::vstack(ui, COMPACT_GAP, |ui| {
-                                    label(ui, &tx.file_name);
+                                    layout::space_between(
+                                        ui,
+                                        |ui| {
+                                            label(ui, &tx.file_name);
+                                        },
+                                        |ui| {
+                                            if tx.error.is_some() {
+                                                let item_x = ui.add(
+                                                    Button::new(s.dismiss_tooltip)
+                                                        .icon(lucide::X)
+                                                        .variant(ButtonVariant::Ghost)
+                                                        .size(ButtonSize::IconXs),
+                                                );
+                                                tooltip(item_x.clone(), s.dismiss_tooltip);
+                                                if item_x.clicked() {
+                                                    dismiss_ids.push(tx.transfer_id.clone());
+                                                }
+                                            } else if tx.done {
+                                                ui.add(
+                                                    Badge::new(s.transfer_done)
+                                                        .variant(BADGE_SUCCESS),
+                                                );
+                                            }
+                                        },
+                                    );
                                     if let Some(err) = &tx.error {
                                         muted_or_destructive_text(ui, err, true);
-                                    } else {
+                                    } else if !tx.done {
                                         ui.add(Progress::new(frac));
                                     }
                                 });
@@ -4104,6 +4320,32 @@ pub fn draw_remote_window_ui(
                     });
                 });
             });
+
+        let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        remote_ui.toast_hovered =
+            pointer_pos.is_some_and(|pos| area_resp.response.rect.expand(4.0).contains(pos));
+
+        if dismiss_all {
+            let mut guard = session.transfers.write();
+            for tx in guard.iter_mut() {
+                tx.dismissed = true;
+            }
+            remote_ui.toast_hovered = false;
+            ui.ctx().request_repaint();
+        } else if !dismiss_ids.is_empty() {
+            let mut guard = session.transfers.write();
+            for tx in guard.iter_mut() {
+                if dismiss_ids.contains(&tx.transfer_id) {
+                    tx.dismissed = true;
+                }
+            }
+            ui.ctx().request_repaint();
+        } else if let Some(wait) = min_repaint {
+            ui.ctx()
+                .request_repaint_after(wait.min(Duration::from_millis(250)));
+        }
+    } else {
+        remote_ui.toast_hovered = false;
     }
 
     actions
@@ -4399,6 +4641,39 @@ fn responsive_card_header(
     });
 }
 
+fn card_header_opt(ui: &mut egui::Ui, title: &str, description: &str) {
+    if description.is_empty() {
+        card_content(ui, |ui| {
+            card_title(ui, title);
+        });
+    } else {
+        card_header(ui, title, description);
+    }
+}
+
+fn card_header_with_action_opt(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    action: impl FnOnce(&mut egui::Ui),
+) {
+    if description.is_empty() {
+        card_content(ui, |ui| {
+            layout::space_between(
+                ui,
+                |ui| {
+                    card_title(ui, title);
+                },
+                |ui| {
+                    layout::row(ui, ITEM_GAP, action);
+                },
+            );
+        });
+    } else {
+        card_header_with_action(ui, title, description, action);
+    }
+}
+
 fn page_header(ui: &mut egui::Ui, title: &str, desc: &str) {
     let title_recipe = Recipe {
         text_size: Prop::fixed(TextSize::Lg),
@@ -4409,7 +4684,9 @@ fn page_header(ui: &mut egui::Ui, title: &str, desc: &str) {
         TextLook::resolve(ui, &[&title_recipe], State::NONE)
             .heading(true)
             .label(ui, title, TextWrapMode::Wrap);
-        muted_or_destructive_text(ui, desc, false);
+        if !desc.is_empty() {
+            muted_or_destructive_text(ui, desc, false);
+        }
     });
 }
 
@@ -4620,7 +4897,7 @@ mod tests {
         DaemonTransferSummary, MonitorInfo, SyncFolderSummary, SyncPeerConfig, SyncPeerState,
     };
 
-    use crate::session::{DaemonStatusInfo, TransferStatus};
+    use crate::session::DaemonStatusInfo;
     use crate::settings::SavedServer;
     use crate::theme::setup_theme;
 
@@ -4731,23 +5008,16 @@ mod tests {
                     ConnectionState::Connecting,
                 );
                 *sess1.transfers.write() = vec![
-                    TransferStatus {
-                        transfer_id: "t1".into(),
-                        file_name: "demo.zip".into(),
-                        transferred_bytes: 500,
-                        total_bytes: 1000,
-                        done: false,
-                        error: None,
-                    },
-                    TransferStatus {
-                        transfer_id: "t2".into(),
-                        file_name: "done.png".into(),
-                        transferred_bytes: 256,
-                        total_bytes: 256,
-                        done: true,
-                        error: None,
+                    TransferStatus::new_active("t1".into(), "demo.zip".into(), 1000),
+                    {
+                        let mut done =
+                            TransferStatus::new_active("t2".into(), "done.png".into(), 256);
+                        done.transferred_bytes = 256;
+                        done.mark_finished(None);
+                        done
                     },
                 ];
+                sess1.transfers.write()[0].transferred_bytes = 500;
                 *bridge.daemon_info.write() = DaemonStatusInfo {
                     queried: true,
                     online: true,
@@ -4763,6 +5033,7 @@ mod tests {
                     elevated: false,
                     running_as_service: false,
                     last_error: None,
+                    last_ipc_error: None,
                 };
                 *bridge.sync_folders.write() = vec![
                     SyncFolderSummary {
@@ -4825,7 +5096,6 @@ mod tests {
                 }];
 
                 let mut state = make_test_state(lang, mode);
-                state.server_recv_dir_str = r"D:\ZeroCastInbox".to_string();
                 state.adhoc_files = vec![PathBuf::from(r"C:\Temp\sample.bin")];
                 state.settings.saved_servers.push(SavedServer {
                     name: "Studio-Archive".to_string(),
@@ -5029,13 +5299,10 @@ mod tests {
             active_monitor: 0,
             ..Default::default()
         };
-        *sess.transfers.write() = vec![TransferStatus {
-            transfer_id: "tx-hud".into(),
-            file_name: "capture.mkv".into(),
-            transferred_bytes: 250,
-            total_bytes: 1000,
-            done: false,
-            error: None,
+        *sess.transfers.write() = vec![{
+            let mut tx = TransferStatus::new_active("tx-hud".into(), "capture.mkv".into(), 1000);
+            tx.transferred_bytes = 250;
+            tx
         }];
 
         // Pinned HUD
@@ -5303,6 +5570,7 @@ mod tests {
                             elevated: false,
                             running_as_service: false,
                             last_error: None,
+                            last_ipc_error: None,
                         };
                         for sub_tab in [0usize, 1usize] {
                             let mut state = make_test_state(lang, ThemeMode::Light);
@@ -5506,6 +5774,160 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn server_tab_hides_recv_dir_and_settings_tab_shows_startup_controls() {
+        let ctx = egui::Context::default();
+        setup_theme(&ctx, ThemeMode::Light);
+        let bridge = SessionBridge::new_for_test();
+
+        for lang in [Language::Vi, Language::En] {
+            let s = tr(lang);
+            let mut state = make_test_state(lang, ThemeMode::Light);
+
+            // Server tab must NOT contain Receive Folder label anymore.
+            state.active_tab = DashboardTab::ServerMode;
+            let server_shapes = run_passes(&ctx, egui::vec2(1024.0, 1120.0), &mut state, &bridge, 3);
+            let mut server_texts = Vec::new();
+            for clipped in &server_shapes {
+                collect_text_bounds(&clipped.shape, clipped.clip_rect, &mut server_texts);
+            }
+            assert!(
+                server_texts
+                    .iter()
+                    .all(|(txt, bounds, _)| !(txt == s.recv_shortcut_title && bounds.min.x >= SIDEBAR_WIDTH)),
+                "Server tab should no longer display recv_shortcut_title (lang={lang:?})"
+            );
+
+            // Quick Transfer tab must show Receive Folder and Clear History button.
+            state.active_tab = DashboardTab::FilesAndSync;
+            state.files_sub_tab = 1;
+            let files_shapes = run_passes(&ctx, egui::vec2(1024.0, 1120.0), &mut state, &bridge, 3);
+            let mut files_texts = Vec::new();
+            for clipped in &files_shapes {
+                collect_text_bounds(&clipped.shape, clipped.clip_rect, &mut files_texts);
+            }
+            assert!(
+                files_texts.iter().any(|(txt, _, _)| txt == s.recv_shortcut_title),
+                "Quick Transfer tab missing Receive Folder shortcut (lang={lang:?})"
+            );
+            assert!(
+                files_texts.iter().any(|(txt, _, _)| txt == s.clear_transfers_btn),
+                "Quick Transfer tab missing Clear History button (lang={lang:?})"
+            );
+
+            // Settings tab must render both Startup & Admin toggles unclipped.
+            state.active_tab = DashboardTab::Settings;
+            for width in [780.0_f32, 1024.0, 1600.0] {
+                let settings_shapes =
+                    run_passes(&ctx, egui::vec2(width, 1120.0), &mut state, &bridge, 3);
+                let mut settings_texts = Vec::new();
+                for clipped in &settings_shapes {
+                    collect_text_bounds(&clipped.shape, clipped.clip_rect, &mut settings_texts);
+                }
+                for expected in [s.autostart_server_label, s.run_as_admin_label] {
+                    let matches: Vec<_> = settings_texts
+                        .iter()
+                        .filter(|(txt, bounds, _)| {
+                            txt == expected && bounds.min.x >= SIDEBAR_WIDTH
+                        })
+                        .collect();
+                    assert!(
+                        !matches.is_empty(),
+                        "Settings tab missing '{expected}' (lang={lang:?}, width={width})"
+                    );
+                    for (_, bounds, clip) in matches {
+                        assert!(
+                            bounds.min.x >= clip.min.x - 1.0
+                                && bounds.max.x <= clip.max.x + 1.0
+                                && bounds.max.x <= width + 0.5,
+                            "Settings tab clipped '{expected}' (lang={lang:?}, width={width}): {bounds:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remote_transfer_toast_auto_dismisses_and_pauses_on_hover() {
+        let ctx = egui::Context::default();
+        setup_theme(&ctx, ThemeMode::Dark);
+        let bridge = SessionBridge::new_for_test();
+        let addr: SocketAddr = "192.168.1.10:27800".parse().unwrap();
+        let sess = bridge.new_mock_session_for_test(
+            addr,
+            "PC-A",
+            ConnectionState::Connected {
+                server_name: "PC-A".to_string(),
+            },
+        );
+        let state = make_test_state(Language::Vi, ThemeMode::Dark);
+        let base_req = state.build_connect_request(addr, "pw".to_string());
+        let mut remote_ui = RemoteWindowUiState::new(
+            ServerStreamSettings::default(),
+            false,
+            "pw".to_string(),
+        );
+
+        let mut done_tx = TransferStatus::new_active("d1".into(), "ok.txt".into(), 100);
+        done_tx.transferred_bytes = 100;
+        done_tx.mark_finished(None);
+        let err_tx = TransferStatus::new_error("e1".into(), "bad.txt".into(), "Boom".into());
+        *sess.transfers.write() = vec![done_tx, err_tx];
+
+        // Hover pause: ticking 5s while hovered must keep both entries visible.
+        remote_ui.toast_hovered = true;
+        remote_ui.toast_last_tick = Some(Instant::now() - Duration::from_secs(5));
+        run_remote_passes(
+            &ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            1,
+        );
+        {
+            let guard = sess.transfers.read();
+            assert!(!guard[0].dismissed, "done toast should pause while hovered");
+            assert!(!guard[1].dismissed, "error toast should pause while hovered");
+        }
+
+        // Unhovered tick of 4s: done entry (3s) auto-dismisses, error entry (8s) stays.
+        remote_ui.toast_hovered = false;
+        remote_ui.toast_last_tick = Some(Instant::now() - Duration::from_secs(4));
+        run_remote_passes(
+            &ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            1,
+        );
+        {
+            let guard = sess.transfers.read();
+            assert!(guard[0].dismissed, "done toast should auto-dismiss after 3s");
+            assert!(!guard[1].dismissed, "error toast should stay until 8s");
+        }
+
+        // Another 5s unhovered tick: error entry (remaining ~4s) auto-dismisses.
+        remote_ui.toast_last_tick = Some(Instant::now() - Duration::from_secs(5));
+        run_remote_passes(
+            &ctx,
+            egui::vec2(1280.0, 760.0),
+            &mut remote_ui,
+            &sess,
+            &base_req,
+            Language::Vi,
+            1,
+        );
+        {
+            let guard = sess.transfers.read();
+            assert!(guard[1].dismissed, "error toast should auto-dismiss after 8s");
         }
     }
 }

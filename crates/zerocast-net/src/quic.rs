@@ -1,19 +1,35 @@
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use zerocast_protocol::{
-    ClientRole, ControlMessage, EXPORTER_LABEL, MAX_CONTROL_FRAME_SIZE, MonitorInfo,
-    PROTOCOL_VERSION, ProtocolError, UdpSessionKeys, VideoCodec, compute_auth_hmac,
-    decode_control_message, derive_psk_key, encode_control_message, verify_auth_hmac,
+    AUTH_BINDING_EXPORTER_LABEL, ClientRole, ControlMessage, EXPORTER_LABEL,
+    MAX_CONTROL_FRAME_SIZE, MonitorInfo, PROTOCOL_VERSION, ProtocolError, UdpSessionKeys,
+    VideoCodec, compute_auth_hmac, compute_server_auth_hmac, decode_control_message,
+    derive_psk_key, encode_control_message, verify_auth_hmac, verify_server_auth_hmac,
 };
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rand::RngCore;
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
+
+const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+const MAX_CONCURRENT_ARGON2: usize = 3;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_AUTH_FAILURE_ENTRIES: usize = 1024;
+const AUTH_FAILURE_TTL: Duration = Duration::from_secs(300);
+
+struct AuthFailureState {
+    failures: u32,
+    blocked_until: Instant,
+    last_seen: Instant,
+}
 
 use crate::{
     NetError,
@@ -98,6 +114,10 @@ pub struct QuicServer {
     codecs: Vec<VideoCodec>,
     screen_sharing_enabled: Arc<AtomicBool>,
     file_sync_enabled: Arc<AtomicBool>,
+    handshake_sem: Arc<Semaphore>,
+    argon2_sem: Arc<Semaphore>,
+    auth_failures: Arc<Mutex<HashMap<IpAddr, AuthFailureState>>>,
+    handshake_timeout: Duration,
 }
 
 impl QuicServer {
@@ -142,12 +162,23 @@ impl QuicServer {
             codecs: vec![VideoCodec::H264, VideoCodec::Hevc],
             screen_sharing_enabled: Arc::new(AtomicBool::new(true)),
             file_sync_enabled: Arc::new(AtomicBool::new(true)),
+            handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
+            argon2_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
+            auth_failures: Arc::new(Mutex::new(HashMap::new())),
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         })
     }
 
     pub fn set_passwords(&self, screen_password: impl Into<String>, sync_password: impl Into<String>) {
         *self.screen_password.write() = screen_password.into();
         *self.sync_password.write() = sync_password.into();
+    }
+
+    pub fn passwords_snapshot(&self) -> (String, String) {
+        (
+            self.screen_password.read().clone(),
+            self.sync_password.read().clone(),
+        )
     }
 
     pub fn set_screen_password(&self, password: impl Into<String>) {
@@ -180,13 +211,91 @@ impl QuicServer {
         self.endpoint.close(0u32.into(), b"server shutdown");
     }
 
-    /// Accepts one incoming QUIC connection and runs the PSK challenge-response handshake.
-    pub async fn accept_authenticated(&self) -> Result<ServerConnection, NetError> {
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or_else(|| NetError::QuicTransport("endpoint closed".into()))?;
+    fn check_ip_blocked(&self, ip: IpAddr) -> Option<Duration> {
+        let now = Instant::now();
+        let guard = self.auth_failures.lock();
+        let state = guard.get(&ip)?;
+        if now < state.blocked_until {
+            Some(state.blocked_until - now)
+        } else {
+            None
+        }
+    }
+
+    fn record_auth_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut guard = self.auth_failures.lock();
+        if guard.len() > 256 {
+            guard.retain(|_, s| now.duration_since(s.last_seen) < AUTH_FAILURE_TTL);
+        }
+        if guard.len() >= MAX_AUTH_FAILURE_ENTRIES
+            && !guard.contains_key(&ip)
+            && let Some(oldest_ip) = guard
+                .iter()
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_ip);
+        }
+        let entry = guard.entry(ip).or_insert(AuthFailureState {
+            failures: 0,
+            blocked_until: now,
+            last_seen: now,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_seen = now;
+        if entry.failures >= 3 {
+            let shift = (entry.failures - 3).min(5);
+            let secs = (1u64 << shift).min(30);
+            entry.blocked_until = now + Duration::from_secs(secs);
+        }
+    }
+
+    fn clear_auth_failure(&self, ip: IpAddr) {
+        self.auth_failures.lock().remove(&ip);
+    }
+
+    /// Accepts one raw incoming QUIC connection (fast, non-blocking w.r.t. peer authentication).
+    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
+    /// Runs the bounded, timed, TLS-channel-bound mutual PSK handshake for one incoming connection.
+    pub async fn authenticate_incoming(
+        &self,
+        incoming: quinn::Incoming,
+    ) -> Result<ServerConnection, NetError> {
+        let remote_ip = incoming.remote_address().ip();
+        if self.check_ip_blocked(remote_ip).is_some() {
+            incoming.refuse();
+            return Err(NetError::AuthRejected(
+                "too many failed authentication attempts; try again later".into(),
+            ));
+        }
+
+        let _handshake_permit = match self.handshake_sem.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                incoming.refuse();
+                return Err(NetError::QuicTransport(
+                    "too many concurrent handshakes".into(),
+                ));
+            }
+        };
+
+        tokio::time::timeout(
+            self.handshake_timeout,
+            self.authenticate_incoming_inner(incoming, remote_ip),
+        )
+        .await
+        .map_err(|_| NetError::QuicTransport("authentication handshake timed out".into()))?
+    }
+
+    async fn authenticate_incoming_inner(
+        &self,
+        incoming: quinn::Incoming,
+        remote_ip: IpAddr,
+    ) -> Result<ServerConnection, NetError> {
         let connection = incoming
             .await
             .map_err(|e| NetError::QuicConnect(e.to_string()))?;
@@ -265,6 +374,11 @@ impl QuicServer {
             }
         };
 
+        let mut channel_binding = [0u8; 32];
+        connection
+            .export_keying_material(&mut channel_binding, AUTH_BINDING_EXPORTER_LABEL, b"")
+            .map_err(|e| NetError::Tls(format!("TLS auth binding exporter failed: {e:?}")))?;
+
         let mut server_nonce = [0u8; 32];
         let mut salt = [0u8; 16];
         let mut session_id = [0u8; 16];
@@ -306,16 +420,31 @@ impl QuicServer {
             ClientRole::FileSync => self.sync_password.read().clone(),
             ClientRole::Control | ClientRole::ObsViewOnly => self.screen_password.read().clone(),
         };
-        let psk_key = tokio::task::spawn_blocking(move || derive_psk_key(&password, &salt))
-            .await
-            .map_err(|e| NetError::AuthRejected(format!("argon2 task failed: {e}")))??;
+        let psk_key = {
+            let _argon2_permit = self
+                .argon2_sem
+                .acquire()
+                .await
+                .map_err(|_| NetError::AuthRejected("argon2 limiter closed".into()))?;
+            tokio::task::spawn_blocking(move || derive_psk_key(&password, &salt))
+                .await
+                .map_err(|e| NetError::AuthRejected(format!("argon2 task failed: {e}")))??
+        };
 
-        if !verify_auth_hmac(&psk_key, &client_nonce, &server_nonce, role, &proof) {
+        if !verify_auth_hmac(
+            &psk_key,
+            &client_nonce,
+            &server_nonce,
+            role,
+            &channel_binding,
+            &proof,
+        ) {
+            self.record_auth_failure(remote_ip);
             let reason = match role {
                 ClientRole::FileSync => "invalid file sync password",
                 ClientRole::Control | ClientRole::ObsViewOnly => "invalid screen sharing password",
             };
-            warn!(%client_name, ?role, reason, "PSK authentication rejected");
+            warn!(%client_name, %remote_ip, ?role, reason, "PSK authentication rejected");
             let _ = send_control_frame(
                 &mut send,
                 &ControlMessage::AuthError {
@@ -332,6 +461,18 @@ impl QuicServer {
             return Err(NetError::AuthRejected(reason.into()));
         }
 
+        self.clear_auth_failure(remote_ip);
+
+        let server_hmac = compute_server_auth_hmac(
+            &psk_key,
+            &client_nonce,
+            &server_nonce,
+            role,
+            &channel_binding,
+            &session_id,
+            session_token,
+        );
+
         let mut exporter = [0u8; 64];
         connection
             .export_keying_material(&mut exporter, EXPORTER_LABEL, &session_id)
@@ -346,6 +487,7 @@ impl QuicServer {
                 session_id,
                 active_monitors: self.monitors.clone(),
                 codecs: self.codecs.clone(),
+                server_hmac,
             },
         )
         .await?;
@@ -372,6 +514,15 @@ impl QuicServer {
                 codecs: self.codecs.clone(),
             },
         })
+    }
+
+    /// Accepts one incoming QUIC connection and runs the PSK challenge-response handshake.
+    pub async fn accept_authenticated(&self) -> Result<ServerConnection, NetError> {
+        let incoming = self
+            .accept_incoming()
+            .await
+            .ok_or_else(|| NetError::QuicTransport("endpoint closed".into()))?;
+        self.authenticate_incoming(incoming).await
     }
 }
 
@@ -423,7 +574,7 @@ impl QuicClient {
     ) -> Result<ClientConnection, NetError> {
         let verifier = Arc::new(TofuCertVerifier::new(
             server_key,
-            tofu_store,
+            tofu_store.clone(),
             auto_trust_on_first_use,
         ));
         let client_config = build_client_config(verifier.clone())?;
@@ -489,11 +640,16 @@ impl QuicClient {
             }
         };
 
+        let mut channel_binding = [0u8; 32];
+        connection
+            .export_keying_material(&mut channel_binding, AUTH_BINDING_EXPORTER_LABEL, b"")
+            .map_err(|e| NetError::Tls(format!("TLS auth binding exporter failed: {e:?}")))?;
+
         let pw = password.to_string();
         let psk_key = tokio::task::spawn_blocking(move || derive_psk_key(&pw, &salt))
             .await
             .map_err(|e| NetError::AuthRejected(format!("argon2 task failed: {e}")))??;
-        let hmac = compute_auth_hmac(&psk_key, &client_nonce, &server_nonce, role);
+        let hmac = compute_auth_hmac(&psk_key, &client_nonce, &server_nonce, role, &channel_binding);
 
         send_control_frame(&mut send, &ControlMessage::AuthProof { hmac }).await?;
 
@@ -505,7 +661,33 @@ impl QuicClient {
                 session_id,
                 active_monitors,
                 codecs,
+                server_hmac,
             } => {
+                if !verify_server_auth_hmac(
+                    &psk_key,
+                    &client_nonce,
+                    &server_nonce,
+                    role,
+                    &channel_binding,
+                    &session_id,
+                    session_token,
+                    &server_hmac,
+                ) {
+                    connection.close(1u32.into(), b"server auth failed");
+                    return Err(NetError::AuthRejected(
+                        "server authentication verification failed".into(),
+                    ));
+                }
+
+                // Only pin the server certificate after verifying the server knows the PSK
+                // and bound the proof to this TLS 1.3 session.
+                if let Some(pending_fp) = verifier.take_pending_pin()
+                    && let Err(err) = tofu_store.check_or_pin(server_key, &pending_fp)
+                {
+                    connection.close(1u32.into(), b"tofu pin failed");
+                    return Err(err);
+                }
+
                 let mut exporter = [0u8; 64];
                 connection
                     .export_keying_material(&mut exporter, EXPORTER_LABEL, &session_id)

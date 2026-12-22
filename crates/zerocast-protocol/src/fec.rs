@@ -14,15 +14,7 @@ pub const VIDEO_MAX_FRAG_PAYLOAD: usize =
     UDP_MAX_PAYLOAD_SIZE - VIDEO_CHUNK_HEADER_SIZE - LENGTH_PREFIX_SIZE;
 
 const MAX_INFLIGHT_FRAMES: usize = 16;
-
-/// One packetized data or XOR-parity chunk belonging to a single video frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PacketizedChunk {
-    pub is_parity: bool,
-    pub header: VideoChunkHeader,
-    /// Wire payload immediately following [`VideoChunkHeader`].
-    pub payload: Vec<u8>,
-}
+const MAX_VIDEO_FRAGS: u16 = 8192;
 
 /// Complete reassembled video frame ready for hardware decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +79,7 @@ impl<'a> VideoFramePacketizer<'a> {
         }
 
         let frag_count = data.len().div_ceil(VIDEO_MAX_FRAG_PAYLOAD);
-        if frag_count > u16::MAX as usize {
+        if frag_count > MAX_VIDEO_FRAGS as usize {
             return Err(ProtocolError::FrameTooLarge(data.len()));
         }
         let frag_total = frag_count as u16;
@@ -149,7 +141,7 @@ impl<'a> VideoFramePacketizer<'a> {
                     slice,
                 ),
                 2 => {
-                    if idx % 2 == 0 {
+                    if idx.is_multiple_of(2) {
                         xor_slice_into(
                             &mut self.parity_even[..self.max_block_len],
                             len_prefix,
@@ -194,139 +186,6 @@ impl<'a> VideoFramePacketizer<'a> {
 
         None
     }
-}
-
-/// Splits an encoded video frame into MTU-safe chunks plus 0..=2 XOR FEC parity packets.
-pub fn packetize_video_frame(
-    frame_id: u32,
-    pts_us: u64,
-    is_keyframe: bool,
-    codec: VideoCodec,
-    data: &[u8],
-    fec_parity_count: u8,
-) -> Result<Vec<PacketizedChunk>, ProtocolError> {
-    if fec_parity_count > 2 {
-        return Err(ProtocolError::FecError(format!(
-            "fec_parity_count must be <= 2, got {fec_parity_count}"
-        )));
-    }
-    if data.is_empty() {
-        return Err(ProtocolError::FecError(
-            "cannot packetize empty video frame".into(),
-        ));
-    }
-
-    let frag_count = data.len().div_ceil(VIDEO_MAX_FRAG_PAYLOAD);
-    if frag_count > u16::MAX as usize {
-        return Err(ProtocolError::FrameTooLarge(data.len()));
-    }
-    let frag_total = frag_count as u16;
-
-    let mut flags = match codec {
-        VideoCodec::H264 => VIDEO_FLAG_H264,
-        VideoCodec::Hevc => VIDEO_FLAG_HEVC,
-    };
-    if is_keyframe {
-        flags |= VIDEO_FLAG_KEYFRAME;
-    }
-
-    let max_block_len = LENGTH_PREFIX_SIZE + data.len().min(VIDEO_MAX_FRAG_PAYLOAD);
-    let mut chunks = Vec::with_capacity(frag_count + fec_parity_count as usize);
-    let mut parity_even = if fec_parity_count >= 1 {
-        vec![0u8; max_block_len]
-    } else {
-        Vec::new()
-    };
-    let mut parity_odd = if fec_parity_count == 2 && frag_total > 1 {
-        vec![0u8; max_block_len]
-    } else {
-        Vec::new()
-    };
-
-    for (idx, slice) in data.chunks(VIDEO_MAX_FRAG_PAYLOAD).enumerate() {
-        let len_prefix = (slice.len() as u16).to_be_bytes();
-        let mut block = Vec::with_capacity(LENGTH_PREFIX_SIZE + slice.len());
-        block.extend_from_slice(&len_prefix);
-        block.extend_from_slice(slice);
-
-        match fec_parity_count {
-            1 => xor_slice_into(&mut parity_even, len_prefix, slice),
-            2 => {
-                if idx % 2 == 0 {
-                    xor_slice_into(&mut parity_even, len_prefix, slice);
-                } else {
-                    xor_slice_into(&mut parity_odd, len_prefix, slice);
-                }
-            }
-            _ => {}
-        }
-
-        chunks.push(PacketizedChunk {
-            is_parity: false,
-            header: VideoChunkHeader {
-                frame_id,
-                pts_us,
-                frag_idx: idx as u16,
-                frag_total,
-                fec_total: fec_parity_count,
-                flags,
-            },
-            payload: block,
-        });
-    }
-
-    match fec_parity_count {
-        0 => {}
-        1 => {
-            chunks.push(PacketizedChunk {
-                is_parity: true,
-                header: VideoChunkHeader {
-                    frame_id,
-                    pts_us,
-                    frag_idx: 0,
-                    frag_total,
-                    fec_total: 1,
-                    flags,
-                },
-                payload: parity_even,
-            });
-        }
-        2 => {
-            // When frag_total == 1, odd group has 0 members; duplicate block 0 so either parity recovers it.
-            let odd_parity = if frag_total == 1 {
-                parity_even.clone()
-            } else {
-                parity_odd
-            };
-            chunks.push(PacketizedChunk {
-                is_parity: true,
-                header: VideoChunkHeader {
-                    frame_id,
-                    pts_us,
-                    frag_idx: 0,
-                    frag_total,
-                    fec_total: 2,
-                    flags,
-                },
-                payload: parity_even,
-            });
-            chunks.push(PacketizedChunk {
-                is_parity: true,
-                header: VideoChunkHeader {
-                    frame_id,
-                    pts_us,
-                    frag_idx: 1,
-                    frag_total,
-                    fec_total: 2,
-                    flags,
-                },
-                payload: odd_parity,
-            });
-        }
-        _ => unreachable!(),
-    }
-
-    Ok(chunks)
 }
 
 struct InFlightFrame {
@@ -495,6 +354,9 @@ impl InFlightFrame {
 pub struct VideoReassembler {
     inflight: BTreeMap<u32, InFlightFrame>,
     last_completed_frame: Option<u32>,
+    last_completed_pts_us: Option<u64>,
+    recent_keyframes: [(u32, u64); 4],
+    recent_kf_idx: usize,
 }
 
 impl Default for VideoReassembler {
@@ -508,6 +370,9 @@ impl VideoReassembler {
         Self {
             inflight: BTreeMap::new(),
             last_completed_frame: None,
+            last_completed_pts_us: None,
+            recent_keyframes: [(0, 0); 4],
+            recent_kf_idx: 0,
         }
     }
 
@@ -519,6 +384,9 @@ impl VideoReassembler {
     pub fn reset(&mut self) {
         self.inflight.clear();
         self.last_completed_frame = None;
+        self.last_completed_pts_us = None;
+        self.recent_keyframes = [(0, 0); 4];
+        self.recent_kf_idx = 0;
     }
 
     /// Inserts one decrypted data or parity chunk and returns any completed frame or eviction loss.
@@ -528,18 +396,72 @@ impl VideoReassembler {
         header: VideoChunkHeader,
         payload: &[u8],
     ) -> Result<ReassemblyOutput, ProtocolError> {
-        if header.frag_total == 0 {
-            return Err(ProtocolError::ReassemblyError(
-                "frag_total cannot be 0".into(),
-            ));
+        if header.frag_total == 0 || header.frag_total > MAX_VIDEO_FRAGS {
+            return Err(ProtocolError::ReassemblyError(format!(
+                "invalid frag_total {}",
+                header.frag_total
+            )));
+        }
+        if header.fec_total > 2 {
+            return Err(ProtocolError::ReassemblyError(format!(
+                "invalid fec_total {}",
+                header.fec_total
+            )));
+        }
+        let max_block_len = LENGTH_PREFIX_SIZE + VIDEO_MAX_FRAG_PAYLOAD;
+        if is_parity {
+            if (header.frag_idx as usize) >= (header.fec_total as usize) {
+                return Err(ProtocolError::ReassemblyError(format!(
+                    "parity frag_idx {} out of bounds for fec_total {}",
+                    header.frag_idx, header.fec_total
+                )));
+            }
+            if payload.len() < LENGTH_PREFIX_SIZE || payload.len() > max_block_len {
+                return Err(ProtocolError::ReassemblyError(format!(
+                    "invalid parity payload length {}",
+                    payload.len()
+                )));
+            }
+        } else {
+            if header.frag_idx >= header.frag_total {
+                return Err(ProtocolError::ReassemblyError(format!(
+                    "frag_idx {} out of bounds for frag_total {}",
+                    header.frag_idx, header.frag_total
+                )));
+            }
+            if payload.len() < LENGTH_PREFIX_SIZE || payload.len() > max_block_len {
+                return Err(ProtocolError::ReassemblyError(format!(
+                    "invalid data payload length {}",
+                    payload.len()
+                )));
+            }
+            let declared = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+            if LENGTH_PREFIX_SIZE + declared != payload.len() {
+                return Err(ProtocolError::ReassemblyError(format!(
+                    "data fragment length mismatch: declared {}, got {}",
+                    declared,
+                    payload.len() - LENGTH_PREFIX_SIZE
+                )));
+            }
         }
 
         if let Some(last) = self.last_completed_frame
             && header.frame_id <= last
         {
-            if (header.flags & VIDEO_FLAG_KEYFRAME) != 0 && last.saturating_sub(header.frame_id) > 16
-            {
-                self.reset();
+            let is_fresh_keyframe = !is_parity
+                && (header.flags & VIDEO_FLAG_KEYFRAME) != 0
+                && !self
+                    .recent_keyframes
+                    .contains(&(header.frame_id, header.pts_us));
+            let looks_like_reset = header.frame_id == 1
+                || self
+                    .last_completed_pts_us
+                    .is_some_and(|p| header.pts_us > p)
+                || last.saturating_sub(header.frame_id) > 16;
+            if is_fresh_keyframe && looks_like_reset {
+                self.inflight.clear();
+                self.last_completed_frame = None;
+                self.last_completed_pts_us = None;
             } else {
                 return Ok(ReassemblyOutput::default());
             }
@@ -547,20 +469,26 @@ impl VideoReassembler {
 
         let mut output = ReassemblyOutput::default();
 
-        // Evict oldest incomplete frames when window grows beyond MAX_INFLIGHT_FRAMES.
-        while self.inflight.len() >= MAX_INFLIGHT_FRAMES
-            && !self.inflight.contains_key(&header.frame_id)
-        {
-            if let Some((&oldest_id, _)) = self.inflight.first_key_value() {
-                if oldest_id < header.frame_id {
-                    self.inflight.remove(&oldest_id);
-                    output.unrecoverable_loss = Some(self.last_good_frame());
+        // Enforce MAX_INFLIGHT_FRAMES strictly before inserting a new frame.
+        if !self.inflight.contains_key(&header.frame_id) {
+            while self.inflight.len() >= MAX_INFLIGHT_FRAMES {
+                if let Some((&oldest_id, _)) = self.inflight.first_key_value() {
+                    if oldest_id < header.frame_id {
+                        self.inflight.remove(&oldest_id);
+                        output.unrecoverable_loss = Some(self.last_good_frame());
+                    } else {
+                        return Ok(output);
+                    }
                 } else {
                     break;
                 }
-            } else {
-                break;
             }
+        } else if let Some(existing) = self.inflight.get(&header.frame_id)
+            && existing.frag_total != header.frag_total
+        {
+            return Err(ProtocolError::ReassemblyError(
+                "mismatched frag_total for in-flight frame".into(),
+            ));
         }
 
         let entry = self
@@ -575,17 +503,6 @@ impl VideoReassembler {
             }
         } else {
             let idx = header.frag_idx as usize;
-            if idx >= entry.frag_total as usize {
-                return Err(ProtocolError::ReassemblyError(format!(
-                    "frag_idx {} out of bounds for frag_total {}",
-                    idx, entry.frag_total
-                )));
-            }
-            if payload.len() < LENGTH_PREFIX_SIZE {
-                return Err(ProtocolError::ReassemblyError(
-                    "data chunk shorter than length prefix".into(),
-                ));
-            }
             if entry.data_frags[idx].is_none() {
                 entry.data_frags[idx] = Some(payload.to_vec());
                 entry.received_data_frags += 1;
@@ -612,6 +529,11 @@ impl VideoReassembler {
             }
 
             self.last_completed_frame = Some(header.frame_id);
+            self.last_completed_pts_us = Some(frame.pts_us);
+            if frame.is_keyframe {
+                self.recent_keyframes[self.recent_kf_idx] = (frame.frame_id, frame.pts_us);
+                self.recent_kf_idx = (self.recent_kf_idx + 1) % self.recent_keyframes.len();
+            }
             output.completed = Some(frame);
         }
 
@@ -624,6 +546,42 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     use super::*;
+
+    struct TestChunk {
+        is_parity: bool,
+        header: VideoChunkHeader,
+        payload: Vec<u8>,
+    }
+
+    fn packetize_video_frame(
+        frame_id: u32,
+        pts_us: u64,
+        is_keyframe: bool,
+        codec: VideoCodec,
+        data: &[u8],
+        fec_parity_count: u8,
+    ) -> Result<Vec<TestChunk>, ProtocolError> {
+        let mut pkt = VideoFramePacketizer::new(
+            frame_id,
+            pts_us,
+            is_keyframe,
+            codec,
+            data,
+            fec_parity_count,
+        )?;
+        let mut out = Vec::with_capacity(pkt.total_chunks());
+        let mut buf = Vec::with_capacity(UDP_MAX_PAYLOAD_SIZE);
+        while let Some(is_parity) = pkt.next_into(&mut buf) {
+            let header = VideoChunkHeader::decode(&buf[..VIDEO_CHUNK_HEADER_SIZE])?;
+            out.push(TestChunk {
+                is_parity,
+                header,
+                payload: buf[VIDEO_CHUNK_HEADER_SIZE..].to_vec(),
+            });
+            buf.clear();
+        }
+        Ok(out)
+    }
 
     #[test]
     fn fec_recovers_single_and_two_consecutive_drops() {
@@ -747,28 +705,106 @@ mod tests {
     }
 
     #[test]
-    fn streaming_packetizer_matches_packetize_video_frame() {
+    fn streaming_packetizer_roundtrips_all_fec_modes() {
         let mut rng = StdRng::seed_from_u64(99);
         for &(len, fec) in &[(17, 0u8), (17, 2), (5_000, 1), (12_345, 2)] {
             let data: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
-            let expected =
+            let chunks =
                 packetize_video_frame(11, 22_000, true, VideoCodec::Hevc, &data, fec).unwrap();
-            let mut pkt =
-                VideoFramePacketizer::new(11, 22_000, true, VideoCodec::Hevc, &data, fec).unwrap();
-            assert_eq!(pkt.total_chunks(), expected.len());
-
-            let mut actual = Vec::new();
-            let mut buf = Vec::with_capacity(UDP_MAX_PAYLOAD_SIZE);
-            while let Some(is_parity) = pkt.next_into(&mut buf) {
-                let hdr = VideoChunkHeader::decode(&buf[..VIDEO_CHUNK_HEADER_SIZE]).unwrap();
-                actual.push(PacketizedChunk {
-                    is_parity,
-                    header: hdr,
-                    payload: buf[VIDEO_CHUNK_HEADER_SIZE..].to_vec(),
-                });
-                buf.clear();
+            let mut reassembler = VideoReassembler::new();
+            let mut completed = None;
+            for c in chunks {
+                let out = reassembler
+                    .push_chunk(c.is_parity, c.header, &c.payload)
+                    .unwrap();
+                if let Some(f) = out.completed {
+                    completed = Some(f);
+                }
             }
-            assert_eq!(actual, expected);
+            assert_eq!(completed.expect("frame reassembled").data, data);
         }
+    }
+
+    #[test]
+    fn reassembler_enforces_max_inflight_on_descending_frame_ids() {
+        let mut reassembler = VideoReassembler::new();
+        for fid in (1..=30u32).rev() {
+            let hdr = VideoChunkHeader {
+                frame_id: fid,
+                pts_us: fid as u64 * 1000,
+                frag_idx: 0,
+                frag_total: 2,
+                fec_total: 0,
+                flags: VIDEO_FLAG_H264,
+            };
+            let payload = [0u8, 4, 1, 2, 3, 4];
+            let _ = reassembler.push_chunk(false, hdr, &payload).unwrap();
+            assert!(reassembler.inflight.len() <= MAX_INFLIGHT_FRAMES);
+        }
+    }
+
+    #[test]
+    fn reassembler_rejects_invalid_chunks_before_allocating() {
+        let mut reassembler = VideoReassembler::new();
+        let huge = VideoChunkHeader {
+            frame_id: 1,
+            pts_us: 100,
+            frag_idx: 0,
+            frag_total: u16::MAX,
+            fec_total: 0,
+            flags: VIDEO_FLAG_H264,
+        };
+        assert!(reassembler.push_chunk(false, huge, &[0, 1, 0xAA]).is_err());
+        assert!(reassembler.inflight.is_empty());
+
+        let bad_idx = VideoChunkHeader {
+            frame_id: 2,
+            pts_us: 200,
+            frag_idx: 2,
+            frag_total: 2,
+            fec_total: 0,
+            flags: VIDEO_FLAG_H264,
+        };
+        assert!(reassembler.push_chunk(false, bad_idx, &[0, 1, 0xAA]).is_err());
+        assert!(reassembler.inflight.is_empty());
+
+        let truncated = VideoChunkHeader {
+            frame_id: 3,
+            pts_us: 300,
+            frag_idx: 0,
+            frag_total: 1,
+            fec_total: 0,
+            flags: VIDEO_FLAG_H264,
+        };
+        assert!(reassembler.push_chunk(false, truncated, &[0]).is_err());
+        assert!(reassembler.inflight.is_empty());
+    }
+
+    #[test]
+    fn reassembler_handles_early_encoder_reset_and_ignores_dup_keyframe() {
+        let mut reassembler = VideoReassembler::new();
+        let frame4 = vec![0x44u8; 500];
+        for c in packetize_video_frame(4, 4000, true, VideoCodec::H264, &frame4, 0).unwrap() {
+            let _ = reassembler.push_chunk(c.is_parity, c.header, &c.payload).unwrap();
+        }
+        assert_eq!(reassembler.last_good_frame(), 4);
+
+        // Duplicate chunk of the already-completed keyframe (same frame_id=4, pts=4000) must not reset.
+        let dup = packetize_video_frame(4, 4000, true, VideoCodec::H264, &frame4, 0).unwrap();
+        let out = reassembler.push_chunk(dup[0].is_parity, dup[0].header, &dup[0].payload).unwrap();
+        assert!(out.completed.is_none());
+        assert_eq!(reassembler.last_good_frame(), 4);
+
+        // Early encoder reset (last=4 <= 16) with fresh keyframe frame_id=1, pts=5000 must succeed.
+        let new_idr = vec![0x99u8; 600];
+        let mut got = None;
+        for c in packetize_video_frame(1, 5000, true, VideoCodec::H264, &new_idr, 0).unwrap() {
+            if let Some(f) = reassembler.push_chunk(c.is_parity, c.header, &c.payload).unwrap().completed {
+                got = Some(f);
+            }
+        }
+        let recovered = got.expect("early encoder reset IDR should complete");
+        assert_eq!(recovered.frame_id, 1);
+        assert_eq!(recovered.data, new_idr);
     }
 }

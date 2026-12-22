@@ -29,7 +29,7 @@ use windows::Win32::{
 use windows_core::{GUID, IUnknown, Interface, VARIANT};
 
 use crate::{
-    D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, VideoDecoder, ensure_com_mta,
+    D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, ensure_com_mta,
     ensure_mf_started,
     mf_async::MftAsyncEvents,
     mf_encoder::{MftActivateArray, com_refcount, inspect_annex_b, pack_u32_pair, unpack_u32_pair},
@@ -60,7 +60,7 @@ pub struct MfVideoDecoder {
     coded_height: u32,
     seen_keyframe: bool,
     keyframe_gate_drops: u32,
-    srv_nv12_tex: Option<(u32, u32, ID3D11Texture2D)>,
+    srv_nv12_ring: Option<(u32, u32, [ID3D11Texture2D; 3], usize)>,
     staging_upload_nv12: Option<(u32, u32, [ID3D11Texture2D; 2], usize)>,
     cached_input_samples: Vec<(IMFSample, IMFMediaBuffer, u32)>,
     cached_output_sample: Option<(IMFSample, IMFMediaBuffer, u32)>,
@@ -278,7 +278,7 @@ impl MfVideoDecoder {
                 coded_height,
                 seen_keyframe: false,
                 keyframe_gate_drops: 0,
-                srv_nv12_tex: None,
+                srv_nv12_ring: None,
                 staging_upload_nv12: None,
                 cached_input_samples: Vec::new(),
                 cached_output_sample: None,
@@ -474,10 +474,8 @@ impl MfVideoDecoder {
         fallback_pts_us: u64,
     ) -> Result<(), MediaError> {
         self.need_input_count += need;
-        if have > 0 {
-            unsafe {
-                self.drain_sync_outputs(frames, fallback_pts_us)?;
-            }
+        for _ in 0..have {
+            let _ = unsafe { self.pull_one_output(frames, fallback_pts_us)? };
         }
         Ok(())
     }
@@ -715,8 +713,8 @@ impl MfVideoDecoder {
     }
 
     fn ensure_srv_nv12_texture(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D, MediaError> {
-        let recreate = match &self.srv_nv12_tex {
-            Some((cw, ch, _)) => *cw != w || *ch != h,
+        let recreate = match &self.srv_nv12_ring {
+            Some((cw, ch, _, _)) => *cw != w || *ch != h,
             None => true,
         };
         if recreate {
@@ -736,19 +734,24 @@ impl MfVideoDecoder {
                     CPUAccessFlags: 0,
                     MiscFlags: 0,
                 };
-                let mut tex = None;
-                self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-                let tex = tex.ok_or_else(|| MediaError::Win32("null SRV NV12 tex".into()))?;
-                self.srv_nv12_tex = Some((w, h, tex));
+                let make_tex = || -> Result<ID3D11Texture2D, MediaError> {
+                    let mut tex = None;
+                    self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+                    tex.ok_or_else(|| MediaError::Win32("null SRV NV12 tex".into()))
+                };
+                let ring = [make_tex()?, make_tex()?, make_tex()?];
+                self.srv_nv12_ring = Some((w, h, ring, 0));
             }
         }
-        Ok(self.srv_nv12_tex.as_ref().expect("created").2.clone())
-    }
-}
-
-impl VideoDecoder for MfVideoDecoder {
-    fn decode_frame(&mut self, frame: &EncodedVideoFrame) -> Result<Vec<GpuNv12Frame>, MediaError> {
-        self.decode_to_gpu(frame)
+        let (_, _, ring, idx) = self.srv_nv12_ring.as_mut().expect("created");
+        let len = ring.len();
+        let next = (*idx + 1) % len;
+        let chosen = (0..len)
+            .map(|off| (next + off) % len)
+            .find(|&slot| unsafe { com_refcount(&ring[slot]) } == 1)
+            .unwrap_or(next);
+        *idx = chosen;
+        Ok(ring[chosen].clone())
     }
 }
 

@@ -1,5 +1,8 @@
 use std::{
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,16 +17,26 @@ struct BucketState {
     last_refill: Instant,
 }
 
+/// RAII guard that increments `BandwidthGovernor::active_streams` on creation
+/// and decrements it on drop (including early returns, panics, and task aborts).
+pub struct ActiveStreamGuard {
+    governor: Arc<BandwidthGovernor>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.governor.remove_active_stream();
+    }
+}
+
 /// Dynamic QoS bandwidth governor for background file transfer & folder sync.
 ///
 /// - When `active_streams() == 0`, transfers are uncapped and `acquire()` returns immediately.
-/// - When a remote desktop or OBS stream is active, traffic is throttled to `active_ceiling_bps`
-///   and dynamically backs off toward `floor_bps` if UDP media RTT jumps (`> 2ms`) or loss exceeds `0.1%`.
+/// - When a remote desktop or OBS stream is active, traffic is throttled to `active_ceiling_bps`.
 pub struct BandwidthGovernor {
     active_streams: AtomicU32,
     active_ceiling_bps: AtomicU64,
     effective_limit_bps: AtomicU64,
-    floor_bps: u64,
     bucket: Mutex<BucketState>,
 }
 
@@ -41,7 +54,6 @@ impl BandwidthGovernor {
             active_streams: AtomicU32::new(0),
             active_ceiling_bps: AtomicU64::new(ceiling),
             effective_limit_bps: AtomicU64::new(ceiling),
-            floor_bps: floor,
             bucket: Mutex::new(BucketState {
                 tokens_bytes: DEFAULT_BURST_BYTES,
                 last_refill: Instant::now(),
@@ -51,6 +63,13 @@ impl BandwidthGovernor {
 
     pub fn add_active_stream(&self) -> u32 {
         self.active_streams.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn track_active_stream(self: &Arc<Self>) -> ActiveStreamGuard {
+        self.add_active_stream();
+        ActiveStreamGuard {
+            governor: Arc::clone(self),
+        }
     }
 
     pub fn remove_active_stream(&self) -> u32 {
@@ -85,20 +104,6 @@ impl BandwidthGovernor {
         } else {
             Some(self.effective_limit_bps.load(Ordering::Relaxed))
         }
-    }
-
-    /// Adjusts the active stream ceiling based on observed UDP media RTT delta and packet loss.
-    pub fn report_media_metrics(&self, rtt_delta_us: u64, loss_ppm: u32) {
-        let ceiling = self.active_ceiling_bps.load(Ordering::Relaxed);
-        let current = self.effective_limit_bps.load(Ordering::Relaxed);
-
-        let next = if rtt_delta_us > 2_000 || loss_ppm > 1_000 {
-            (current / 2).max(self.floor_bps)
-        } else {
-            // Smoothly recover by +25% toward ceiling when media health is clean.
-            (current.saturating_add(current / 4)).min(ceiling)
-        };
-        self.effective_limit_bps.store(next, Ordering::Relaxed);
     }
 
     /// Acquires permission to send `bytes` on a background transfer/sync stream.
@@ -138,5 +143,39 @@ impl BandwidthGovernor {
 
             tokio::time::sleep(wait_duration).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_stream_guard_decrements_on_drop_and_unwind() {
+        let gov = Arc::new(BandwidthGovernor::default());
+        assert_eq!(gov.active_streams(), 0);
+        assert_eq!(gov.effective_limit_bps(), None);
+
+        {
+            let _g1 = gov.track_active_stream();
+            assert_eq!(gov.active_streams(), 1);
+            assert!(gov.effective_limit_bps().is_some());
+            {
+                let _g2 = gov.track_active_stream();
+                assert_eq!(gov.active_streams(), 2);
+            }
+            assert_eq!(gov.active_streams(), 1);
+        }
+        assert_eq!(gov.active_streams(), 0);
+        assert_eq!(gov.effective_limit_bps(), None);
+
+        let gov_unwind = Arc::clone(&gov);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = gov_unwind.track_active_stream();
+            assert_eq!(gov_unwind.active_streams(), 1);
+            panic!("simulated stream panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(gov.active_streams(), 0);
     }
 }

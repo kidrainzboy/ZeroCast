@@ -499,7 +499,7 @@ async fn stream_single_session(
         Condvar::new(),
     ));
 
-    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let dec_queue_bg = decode_queue.clone();
     let dec_codec = cfg.codec;
     let dec_ptr = source_ptr.clone();
@@ -660,9 +660,31 @@ async fn stream_single_session(
         })
         .map_err(|e| ObsSessionError::Transient(format!("failed to spawn OBS decode thread: {e}")))?;
 
-    match init_rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
+    let init_res = tokio::select! {
+        _ = cancel.cancelled() => None,
+        _ = reload_notify.notified() => None,
+        res = init_rx => Some(res),
+    };
+    match init_res {
+        None => {
+            {
+                let (lock, cvar) = &*decode_queue;
+                lock.lock().closed = true;
+                cvar.notify_all();
+            }
+            if dec_handle.is_finished() {
+                let _ = dec_handle.join();
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_millis(100),
+                send_control_frame(&mut client.control_send, &ControlMessage::StopStream),
+            )
+            .await;
+            client.connection.close(0u32.into(), b"obs-cancel");
+            return Ok(());
+        }
+        Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(err))) => {
             {
                 let (lock, cvar) = &*decode_queue;
                 lock.lock().closed = true;
@@ -671,7 +693,7 @@ async fn stream_single_session(
             let _ = dec_handle.join();
             return Err(ObsSessionError::Transient(err));
         }
-        Err(_) => {
+        Some(Err(_)) => {
             {
                 let (lock, cvar) = &*decode_queue;
                 lock.lock().closed = true;
@@ -875,7 +897,11 @@ async fn stream_single_session(
     }
     let _ = dec_handle.join();
 
-    let _ = send_control_frame(&mut client.control_send, &ControlMessage::StopStream).await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(100),
+        send_control_frame(&mut client.control_send, &ControlMessage::StopStream),
+    )
+    .await;
     client.connection.close(0u32.into(), b"obs-stop");
     if let Some(err) = session_err {
         return Err(ObsSessionError::Transient(err));
@@ -919,13 +945,14 @@ unsafe extern "C" fn obs_destroy(data: *mut c_void) {
             return;
         }
         let mut boxed: Box<ZeroCastObsSource> = unsafe { Box::from_raw(data.cast()) };
+        // Zero source_ptr before cancelling so worker threads never dereference a dying ObsSource.
+        *boxed.source_ptr.lock() = 0;
         boxed.cancel.cancel();
         boxed.reload_notify.notify_waiters();
         boxed.visibility_notify.notify_waiters();
         if let Some(rx) = boxed.done_rx.lock().take() {
             let _ = rx.recv_timeout(Duration::from_millis(1500));
         }
-        *boxed.source_ptr.lock() = 0;
         if let Some(handle) = boxed.worker_thread.take() {
             // Only join synchronously if already finished to guarantee OBS UI never hangs.
             if handle.is_finished() {

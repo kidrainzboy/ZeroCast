@@ -24,6 +24,7 @@ use crate::{
 /// the capture+encode pipeline once the last subscriber leaves.
 pub struct MediaSubscription {
     pub monitor_index: u32,
+    pub codec: VideoCodec,
     pub video_rx: broadcast::Receiver<EncodedVideoFrame>,
     pub audio_rx: Option<broadcast::Receiver<EncodedAudioPacket>>,
     broker: Arc<MediaFanoutBroker>,
@@ -33,7 +34,7 @@ pub struct MediaSubscription {
 impl Drop for MediaSubscription {
     fn drop(&mut self) {
         self.broker
-            .release_subscription(self.monitor_index, self.audio_enabled);
+            .release_subscription(self.monitor_index, self.codec, self.audio_enabled);
     }
 }
 
@@ -95,7 +96,7 @@ struct AudioPipeline {
 /// Multiple Clients and/or standalone OBS plugins watching the same monitor share
 /// a single DXGI capture + D3D11 NV12 conversion + Media Foundation HW MFT encode pipeline.
 pub struct MediaFanoutBroker {
-    pipelines: Mutex<HashMap<u32, Arc<MonitorPipeline>>>,
+    pipelines: Mutex<HashMap<(u32, VideoCodec), Arc<MonitorPipeline>>>,
     audio_pipeline: Mutex<Option<Arc<AudioPipeline>>>,
     pub active_encoder_starts: AtomicU32,
     test_mode: bool,
@@ -131,9 +132,10 @@ impl MediaFanoutBroker {
         bitrate_kbps: u32,
         audio_enabled: bool,
     ) -> Result<MediaSubscription, MediaError> {
+        let key = (monitor_index, codec);
         let pipeline = {
             let mut map = self.pipelines.lock();
-            if let Some(existing) = map.get(&monitor_index).cloned() {
+            if let Some(existing) = map.get(&key).cloned() {
                 existing.subscribers.fetch_add(1, Ordering::SeqCst);
                 existing.idr_flag.store(true, Ordering::Release);
                 existing
@@ -145,7 +147,7 @@ impl MediaFanoutBroker {
                     bitrate_kbps.max(500) * 1_000,
                 )?;
                 created.subscribers.store(1, Ordering::SeqCst);
-                map.insert(monitor_index, created.clone());
+                map.insert(key, created.clone());
                 created
             }
         };
@@ -161,20 +163,24 @@ impl MediaFanoutBroker {
         } else {
             None
         };
+        let audio_subscribed = audio_rx.is_some();
 
         Ok(MediaSubscription {
             monitor_index,
+            codec,
             video_rx: pipeline.video_tx.subscribe(),
             audio_rx,
             broker: self.clone(),
-            audio_enabled,
+            audio_enabled: audio_subscribed,
         })
     }
 
-    /// Triggers an immediate keyframe on the pipeline encoding `monitor_index`.
+    /// Triggers an immediate keyframe on all pipelines encoding `monitor_index`.
     pub fn request_idr(&self, monitor_index: u32) {
-        if let Some(p) = self.pipelines.lock().get(&monitor_index) {
-            p.idr_flag.store(true, Ordering::Release);
+        for (&(mon, _), p) in self.pipelines.lock().iter() {
+            if mon == monitor_index {
+                p.idr_flag.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -182,24 +188,27 @@ impl MediaFanoutBroker {
     pub fn is_idr_pending(&self, monitor_index: u32) -> bool {
         self.pipelines
             .lock()
-            .get(&monitor_index)
-            .is_some_and(|p| p.idr_flag.load(Ordering::Acquire))
+            .iter()
+            .any(|(&(mon, _), p)| mon == monitor_index && p.idr_flag.load(Ordering::Acquire))
     }
 
     pub fn subscriber_count(&self, monitor_index: u32) -> usize {
         self.pipelines
             .lock()
-            .get(&monitor_index)
-            .map_or(0, |p| p.subscribers.load(Ordering::Acquire))
+            .iter()
+            .filter(|&(&(mon, _), _)| mon == monitor_index)
+            .map(|(_, p)| p.subscribers.load(Ordering::Acquire))
+            .sum()
     }
 
-    fn release_subscription(&self, monitor_index: u32, audio_enabled: bool) {
+    fn release_subscription(&self, monitor_index: u32, codec: VideoCodec, audio_enabled: bool) {
+        let key = (monitor_index, codec);
         let remove_pipeline = {
             let mut map = self.pipelines.lock();
-            if let Some(p) = map.get(&monitor_index) {
+            if let Some(p) = map.get(&key) {
                 let prev = p.subscribers.fetch_sub(1, Ordering::SeqCst);
                 if prev <= 1 {
-                    map.remove(&monitor_index)
+                    map.remove(&key)
                 } else {
                     None
                 }
@@ -218,7 +227,7 @@ impl MediaFanoutBroker {
             {
                 let _ = h.join();
             }
-            info!(monitor_index, "stopped idle monitor encode pipeline");
+            info!(monitor_index, ?codec, "stopped idle monitor encode pipeline");
         }
 
         if audio_enabled {
@@ -256,17 +265,12 @@ impl MediaFanoutBroker {
         } else {
             let tx = audio_tx.clone();
             let mut opus = OpusAudioEncoder::new(128_000)?;
-            match WasapiLoopbackCapture::spawn(move |pcm, pts_us| {
+            let cap = WasapiLoopbackCapture::spawn(move |pcm, pts_us| {
                 if let Ok(pkt) = opus.encode_frame(pcm, pts_us) {
                     let _ = tx.send(pkt);
                 }
-            }) {
-                Ok(cap) => Some(cap),
-                Err(err) => {
-                    warn!(?err, "WASAPI loopback unavailable; audio disabled for session");
-                    None
-                }
-            }
+            })?;
+            Some(cap)
         };
 
         let pipeline = Arc::new(AudioPipeline {

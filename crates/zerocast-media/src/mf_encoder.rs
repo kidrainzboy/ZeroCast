@@ -30,8 +30,8 @@ use windows::Win32::{
 use windows_core::{GUID, IUnknown, Interface, VARIANT};
 
 use crate::{
-    CpuNv12Frame, D3D11Context, EncodedVideoFrame, GpuNv12Frame, MediaError, Nv12StagingReader,
-    VideoEncoder, ensure_com_mta, ensure_mf_started, mf_async::MftAsyncEvents,
+    CpuNv12Frame, D3D11Context, EncodedVideoFrame, MediaError, Nv12StagingReader,
+    ensure_com_mta, ensure_mf_started, mf_async::MftAsyncEvents,
 };
 
 /// Encoder initialization strategy used by [`MfVideoEncoder::new_with_mode`].
@@ -59,7 +59,8 @@ pub(crate) unsafe fn com_refcount<T: Interface>(obj: &T) -> u32 {
     unsafe {
         if let Ok(unk) = obj.cast::<IUnknown>() {
             (unk.vtable().AddRef)(unk.as_raw());
-            (unk.vtable().Release)(unk.as_raw())
+            // cast::<IUnknown>() added +1 ref while `unk` is still alive; subtract it.
+            (unk.vtable().Release)(unk.as_raw()).saturating_sub(1)
         } else {
             u32::MAX
         }
@@ -936,20 +937,6 @@ impl MfVideoEncoder {
     }
 }
 
-impl VideoEncoder for MfVideoEncoder {
-    fn encode_gpu_nv12(
-        &mut self,
-        frame: &GpuNv12Frame,
-        force_idr: bool,
-    ) -> Result<Option<EncodedVideoFrame>, MediaError> {
-        self.encode_nv12(&frame.texture, frame.pts_us, force_idr)
-    }
-
-    fn request_idr(&mut self) {
-        MfVideoEncoder::request_idr(self);
-    }
-}
-
 impl Drop for MfVideoEncoder {
     fn drop(&mut self) {
         if let Some(ev) = &self.async_events {
@@ -1121,5 +1108,30 @@ mod tests {
         let po_info = inspect_annex_b(VideoCodec::H264, &param_only);
         assert!(po_info.has_param_sets);
         assert_eq!(po_info.param_sets_bytes, param_only);
+    }
+
+    #[test]
+    fn com_refcount_matches_actual_and_sample_pool_reuses() {
+        crate::ensure_com_mta();
+        crate::ensure_mf_started();
+        unsafe {
+            let s: IMFSample = MFCreateSample().unwrap();
+            let b = MFCreateMemoryBuffer(4096).unwrap();
+            s.AddBuffer(&b).unwrap();
+            assert_eq!(com_refcount(&s), 1);
+            assert_eq!(com_refcount(&b), 2);
+
+            let s2 = s.clone();
+            assert_eq!(com_refcount(&s), 2);
+            drop(s2);
+            assert_eq!(com_refcount(&s), 1);
+
+            let mut pool = Vec::new();
+            let first = obtain_d3d_sample(&mut pool).unwrap();
+            let first_ptr = first.as_raw();
+            drop(first);
+            let second = obtain_d3d_sample(&mut pool).unwrap();
+            assert_eq!(second.as_raw(), first_ptr);
+        }
     }
 }

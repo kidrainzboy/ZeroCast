@@ -8,8 +8,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -19,10 +17,9 @@ use windows::{
             CloseHandle, ERROR_ACCESS_DENIED, ERROR_SERVICE_EXISTS, HANDLE, WAIT_OBJECT_0,
         },
         Security::{
-            DuplicateTokenEx, GetTokenInformation, SecurityImpersonation,
-            TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-            TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation, TokenPrimary, TokenSessionId,
-            SetTokenInformation,
+            DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+            TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+            TokenPrimary, TokenSessionId,
         },
         System::{
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
@@ -48,10 +45,10 @@ use windows::{
     },
     core::{PCWSTR, PWSTR},
 };
-use zerocast_net::send_ipc_request;
-use zerocast_protocol::{
-    AGENT_PIPE_NAME, DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT, IPC_PIPE_NAME, IpcRequest,
+use zerocast_net::{
+    quote_win32_arg, save_daemon_secrets, send_ipc_request, service_secrets_path,
 };
+use zerocast_protocol::{DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT, IPC_PIPE_NAME, IpcRequest};
 
 pub const SERVICE_NAME: &str = "ZeroCastService";
 pub const SERVICE_DISPLAY_NAME: &str = "ZeroCast Background Server & Sync Service";
@@ -62,8 +59,6 @@ const STILL_ACTIVE: u32 = 259;
 pub struct ServiceLaunchConfig {
     pub bind: SocketAddr,
     pub udp_port: u16,
-    pub password: String,
-    pub sync_password: String,
     pub name: Option<String>,
     pub no_mdns: bool,
 }
@@ -75,23 +70,7 @@ static SESSION_CHANGE_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 
 /// Returns `true` if the current process token is elevated (Administrator or LocalSystem).
 pub fn is_process_elevated() -> bool {
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut ret_len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some((&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>()),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
-        );
-        let _ = CloseHandle(token);
-        ok.is_ok() && elevation.TokenIsElevated != 0
-    }
+    zerocast_net::is_process_elevated()
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -102,48 +81,42 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 /// Formats the Windows Service `lpBinaryPathName` command line for `CreateServiceW`.
-pub fn format_service_bin_path(
-    exe_path: &Path,
-    password: &str,
-    sync_password: Option<&str>,
-    quic_port: u16,
-    udp_port: u16,
-) -> String {
-    let escaped_pw = password.replace('"', "\\\"");
-    let mut cmd = format!(
-        "\"{}\" --service server --bind 0.0.0.0:{} --udp-port {} --password \"{}\"",
-        exe_path.display(),
-        quic_port,
-        udp_port,
-        escaped_pw
-    );
-    if let Some(sp) = sync_password {
-        let escaped_sync_pw = sp.replace('"', "\\\"");
-        cmd.push_str(&format!(" --sync-password \"{escaped_sync_pw}\""));
-    }
-    cmd
+/// Passwords are never placed on the command line or registry `ImagePath`; they live in DPAPI-encrypted `service_secrets.json`.
+pub fn format_service_bin_path(exe_path: &Path, quic_port: u16, udp_port: u16) -> String {
+    let exe_str = exe_path.display().to_string();
+    [
+        quote_win32_arg(&exe_str),
+        "--service".to_string(),
+        "server".to_string(),
+        "--bind".to_string(),
+        format!("0.0.0.0:{quic_port}"),
+        "--udp-port".to_string(),
+        udp_port.to_string(),
+    ]
+    .join(" ")
 }
 
 /// Formats the Session-1 SYSTEM worker command line spawned by the Session-0 Service supervisor.
+/// Worker loads live passwords from `service_secrets.json` so restarts never lose IPC password updates.
 pub fn format_service_worker_args(exe_path: &Path, cfg: &ServiceLaunchConfig) -> String {
-    let escaped_pw = cfg.password.replace('"', "\\\"");
-    let escaped_sync_pw = cfg.sync_password.replace('"', "\\\"");
-    let mut cmd = format!(
-        "\"{}\" --service-worker server --bind {} --udp-port {} --password \"{}\" --sync-password \"{}\"",
-        exe_path.display(),
-        cfg.bind,
-        cfg.udp_port,
-        escaped_pw,
-        escaped_sync_pw
-    );
+    let exe_str = exe_path.display().to_string();
+    let mut args = vec![
+        quote_win32_arg(&exe_str),
+        "--service-worker".to_string(),
+        "server".to_string(),
+        "--bind".to_string(),
+        cfg.bind.to_string(),
+        "--udp-port".to_string(),
+        cfg.udp_port.to_string(),
+    ];
     if let Some(name) = &cfg.name {
-        let escaped_name = name.replace('"', "\\\"");
-        cmd.push_str(&format!(" --name \"{escaped_name}\""));
+        args.push("--name".to_string());
+        args.push(quote_win32_arg(name));
     }
     if cfg.no_mdns {
-        cmd.push_str(" --no-mdns");
+        args.push("--no-mdns".to_string());
     }
-    cmd
+    args.join(" ")
 }
 
 /// Installs (or updates) `ZeroCastService` in the Windows Service Control Manager (requires Administrator).
@@ -153,8 +126,17 @@ pub fn install_service(
     quic_port: u16,
     udp_port: u16,
 ) -> Result<()> {
+    let secrets_path = service_secrets_path();
+    save_daemon_secrets(
+        &secrets_path,
+        password,
+        sync_password.unwrap_or(password),
+        true,
+    )
+    .with_context(|| format!("persist DPAPI service secrets at {}", secrets_path.display()))?;
+
     let exe = std::env::current_exe().context("resolve zerocast-daemon executable path")?;
-    let bin_cmd = format_service_bin_path(&exe, password, sync_password, quic_port, udp_port);
+    let bin_cmd = format_service_bin_path(&exe, quic_port, udp_port);
     let svc_name = to_wide_null(SERVICE_NAME);
     let disp_name = to_wide_null(SERVICE_DISPLAY_NAME);
     let bin_wide = to_wide_null(&bin_cmd);
@@ -192,7 +174,13 @@ pub fn install_service(
             Ok(service) => {
                 let _ = CloseServiceHandle(service);
                 let _ = CloseServiceHandle(scm);
-                info!(service = SERVICE_NAME, %bin_cmd, "Windows Service installed");
+                info!(
+                    service = SERVICE_NAME,
+                    quic_port,
+                    udp_port,
+                    secrets = %secrets_path.display(),
+                    "Windows Service installed"
+                );
                 Ok(())
             }
             Err(err) if err.code() == ERROR_SERVICE_EXISTS.to_hresult() => {
@@ -216,7 +204,13 @@ pub fn install_service(
                         let _ = CloseServiceHandle(s);
                         let _ = CloseServiceHandle(scm);
                         upd.context("ChangeServiceConfigW failed")?;
-                        info!(service = SERVICE_NAME, %bin_cmd, "Windows Service configuration updated");
+                        info!(
+                            service = SERVICE_NAME,
+                            quic_port,
+                            udp_port,
+                            secrets = %secrets_path.display(),
+                            "Windows Service configuration updated"
+                        );
                         Ok(())
                     }
                     Err(open_err) => {
@@ -362,8 +356,6 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let cfg = SERVICE_CFG.get().cloned().unwrap_or(ServiceLaunchConfig {
         bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
         udp_port: DEFAULT_UDP_PORT,
-        password: "zerocast".to_string(),
-        sync_password: "zerocast".to_string(),
         name: None,
         no_mdns: false,
     });
@@ -579,81 +571,38 @@ fn spawn_system_worker_in_session(session_id: u32, cfg: &ServiceLaunchConfig) ->
     }
 }
 
-/// Legacy Session-1 interactive desktop agent entrypoint (`zerocast-daemon --desktop-agent`).
-pub async fn run_desktop_agent() -> Result<()> {
-    info!(pipe = AGENT_PIPE_NAME, "ZeroCast Session-1 desktop agent started");
-    loop {
-        match ClientOptions::new().open(AGENT_PIPE_NAME) {
-            Ok(mut pipe) => {
-                let mut reply = [0u8; 4];
-                loop {
-                    if pipe.write_all(b"PING").await.is_err() {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => return Ok(()),
-                        res = pipe.read_exact(&mut reply) => {
-                            if res.is_err() || &reply == b"STOP" {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    }
-                }
-            }
-            Err(_) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => return Ok(()),
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
 
     #[test]
-    fn service_bin_path_quotes_exe_and_password() {
+    fn service_bin_path_contains_no_passwords_and_quotes_exe() {
         let p = PathBuf::from(r"C:\Program Files\ZeroCast\zerocast-daemon.exe");
-        let cmd = format_service_bin_path(&p, "my-secret", None, 27800, 27801);
+        let cmd = format_service_bin_path(&p, 27800, 27801);
         assert_eq!(
             cmd,
-            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service server --bind 0.0.0.0:27800 --udp-port 27801 --password "my-secret""#
+            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service server --bind 0.0.0.0:27800 --udp-port 27801"#
         );
+        assert!(!cmd.contains("--password"));
+        assert!(!cmd.contains("--sync-password"));
     }
 
     #[test]
-    fn service_bin_path_includes_sync_password_when_provided() {
-        let p = PathBuf::from(r"C:\Program Files\ZeroCast\zerocast-daemon.exe");
-        let cmd = format_service_bin_path(&p, "screen-pw", Some("sync-pw"), 27800, 27801);
-        assert_eq!(
-            cmd,
-            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service server --bind 0.0.0.0:27800 --udp-port 27801 --password "screen-pw" --sync-password "sync-pw""#
-        );
-    }
-
-    #[test]
-    fn service_worker_args_include_flags_and_escape_quotes() {
+    fn service_worker_args_contain_no_passwords_and_escape_quotes_and_backslashes() {
         let p = PathBuf::from(r"C:\Program Files\ZeroCast\zerocast-daemon.exe");
         let cfg = ServiceLaunchConfig {
             bind: "0.0.0.0:27800".parse().unwrap(),
             udp_port: 27801,
-            password: r#"a"b"#.to_string(),
-            sync_password: "sync".to_string(),
-            name: Some("PC-1".to_string()),
+            name: Some(r#"PC\"1\"#.to_string()),
             no_mdns: true,
         };
         let cmd = format_service_worker_args(&p, &cfg);
         assert_eq!(
             cmd,
-            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service-worker server --bind 0.0.0.0:27800 --udp-port 27801 --password "a\"b" --sync-password "sync" --name "PC-1" --no-mdns"#
+            r#""C:\Program Files\ZeroCast\zerocast-daemon.exe" --service-worker server --bind 0.0.0.0:27800 --udp-port 27801 --name "PC\\\"1\\" --no-mdns"#
         );
+        assert!(!cmd.contains("--password"));
+        assert!(!cmd.contains("--sync-password"));
     }
 }

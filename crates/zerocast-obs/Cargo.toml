@@ -23,6 +23,3 @@ windows = { workspace = true, features = [
     "Win32_System_LibraryLoader",
 ] }
 windows-core.workspace = true
-
-[dev-dependencies]
-rand.workspace = true

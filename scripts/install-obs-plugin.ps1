@@ -18,9 +18,15 @@ try {
     } else {
         if ($Release) {
             cargo build -p zerocast-obs --release
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build -p zerocast-obs --release failed with exit code $LASTEXITCODE"
+            }
             $DllPath = Join-Path $RepoRoot "target\release\zerocast_obs.dll"
         } else {
             cargo build -p zerocast-obs
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build -p zerocast-obs failed with exit code $LASTEXITCODE"
+            }
             $DllPath = Join-Path $RepoRoot "target\debug\zerocast_obs.dll"
         }
         $LocalePath = $RepoLocale
