@@ -282,11 +282,11 @@ impl EguiD3D11Painter {
         _context: &ID3D11DeviceContext,
     ) -> Result<()> {
         let mut fresh = Self::new(device)?;
-        let saved = std::mem::take(&mut self.cpu_textures);
-        for (id, cpu) in saved {
+        for (&id, cpu) in &self.cpu_textures {
             fresh.create_gpu_texture_from_rgba(device, id, cpu.width, cpu.height, &cpu.rgba)?;
-            fresh.cpu_textures.insert(id, cpu);
         }
+        // Only move the CPU atlas after every GPU texture upload succeeds.
+        fresh.cpu_textures = std::mem::take(&mut self.cpu_textures);
         *self = fresh;
         Ok(())
     }
@@ -363,28 +363,11 @@ impl EguiD3D11Painter {
         };
 
         unsafe {
-            if let Some([ox, oy]) = delta.pos
-                && let Some(existing) = self.textures.get(&id)
-                && ox + w <= existing.width as usize
-                && oy + h <= existing.height as usize
-            {
-                let box_region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
-                    left: ox as u32,
-                    top: oy as u32,
-                    front: 0,
-                    right: (ox + w) as u32,
-                    bottom: (oy + h) as u32,
-                    back: 1,
-                };
-                context.UpdateSubresource(
-                    &existing._tex,
-                    0,
-                    Some(&box_region),
-                    rgba_bytes.as_ptr().cast(),
-                    (w * 4) as u32,
-                    0,
-                );
-                if let Some(cpu) = self.cpu_textures.get_mut(&id) {
+            if let Some([ox, oy]) = delta.pos {
+                if let Some(cpu) = self.cpu_textures.get_mut(&id)
+                    && ox + w <= cpu.width as usize
+                    && oy + h <= cpu.height as usize
+                {
                     let dst_stride = cpu.width as usize * 4;
                     let src_stride = w * 4;
                     for row in 0..h {
@@ -394,10 +377,31 @@ impl EguiD3D11Painter {
                             .copy_from_slice(&rgba_bytes[src_off..src_off + src_stride]);
                     }
                 }
+                if let Some(existing) = self.textures.get(&id)
+                    && ox + w <= existing.width as usize
+                    && oy + h <= existing.height as usize
+                {
+                    let box_region = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
+                        left: ox as u32,
+                        top: oy as u32,
+                        front: 0,
+                        right: (ox + w) as u32,
+                        bottom: (oy + h) as u32,
+                        back: 1,
+                    };
+                    context.UpdateSubresource(
+                        &existing._tex,
+                        0,
+                        Some(&box_region),
+                        rgba_bytes.as_ptr().cast(),
+                        (w * 4) as u32,
+                        0,
+                    );
+                }
                 return Ok(());
             }
 
-            self.create_gpu_texture_from_rgba(device, id, w as u32, h as u32, rgba_bytes)?;
+            // Persist CPU backing copy before GPU upload so device-lost recovery never loses atlas data.
             self.cpu_textures.insert(
                 id,
                 CpuTexture {
@@ -406,6 +410,7 @@ impl EguiD3D11Painter {
                     rgba: rgba_bytes.to_vec(),
                 },
             );
+            self.create_gpu_texture_from_rgba(device, id, w as u32, h as u32, rgba_bytes)?;
             Ok(())
         }
     }

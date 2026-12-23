@@ -11,6 +11,24 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub(crate) use zerocast_net::quote_win32_arg;
 
+pub(crate) fn system32_exe(rel: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    PathBuf::from(root).join("System32").join(rel)
+}
+
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
 pub(crate) fn find_sibling_daemon_exe() -> Option<PathBuf> {
     let cur = std::env::current_exe().ok()?;
     let dir = cur.parent()?;
@@ -54,28 +72,29 @@ fn find_source_obs_dll() -> Option<PathBuf> {
             dir.join("zerocast_obs.dll"),
         ] {
             if candidate.exists() {
-                return Some(candidate);
+                return std::fs::canonicalize(&candidate)
+                    .ok()
+                    .map(strip_verbatim_prefix);
             }
         }
     }
+    #[cfg(debug_assertions)]
     for candidate in [
         Path::new("target/release/zerocast_obs.dll"),
         Path::new("target/debug/zerocast_obs.dll"),
     ] {
         if candidate.exists() {
-            return Some(candidate.to_path_buf());
+            return std::fs::canonicalize(candidate)
+                .ok()
+                .map(strip_verbatim_prefix);
         }
     }
     None
 }
 
-fn encode_powershell_utf16le_base64(script: &str) -> String {
+fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let (chunks, rem) = bytes.as_chunks::<3>();
     for chunk in chunks {
@@ -105,8 +124,19 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     out
 }
 
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&bytes)
+}
+
+/// Encodes a path as UTF-8 Base64 decoded at runtime inside PowerShell so neither ASCII nor
+/// Unicode smart single quotes (`\u{2018}`-`\u{201B}`) can ever break out of a string literal.
+fn ps_utf8_base64_expr(path: &Path) -> String {
+    let b64 = encode_base64(path.to_string_lossy().as_bytes());
+    format!("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))")
 }
 
 fn build_obs_install_ps_script(
@@ -117,20 +147,26 @@ fn build_obs_install_ps_script(
     locale_dir: &Path,
     locale_file: &Path,
 ) -> String {
-    let src_q = ps_single_quote(&src.display().to_string());
-    let dst_dir_q = ps_single_quote(&dst_dir.display().to_string());
-    let dst_q = ps_single_quote(&dst.display().to_string());
-    let legacy_q = ps_single_quote(&legacy_dll.display().to_string());
-    let locale_dir_q = ps_single_quote(&locale_dir.display().to_string());
-    let locale_file_q = ps_single_quote(&locale_file.display().to_string());
+    let src_e = ps_utf8_base64_expr(src);
+    let dst_dir_e = ps_utf8_base64_expr(dst_dir);
+    let dst_e = ps_utf8_base64_expr(dst);
+    let legacy_e = ps_utf8_base64_expr(legacy_dll);
+    let locale_dir_e = ps_utf8_base64_expr(locale_dir);
+    let locale_file_e = ps_utf8_base64_expr(locale_file);
     format!(
         "$ErrorActionPreference = 'Stop'\n\
-         [System.IO.Directory]::CreateDirectory({dst_dir_q}) | Out-Null\n\
-         [System.IO.Directory]::CreateDirectory({locale_dir_q}) | Out-Null\n\
-         if ([System.IO.File]::Exists({legacy_q})) {{ [System.IO.File]::Delete({legacy_q}) }}\n\
-         [System.IO.File]::Copy({src_q}, {dst_q}, $true)\n\
+         $src = {src_e}\n\
+         $dstDir = {dst_dir_e}\n\
+         $dst = {dst_e}\n\
+         $legacy = {legacy_e}\n\
+         $localeDir = {locale_dir_e}\n\
+         $localeFile = {locale_file_e}\n\
+         [System.IO.Directory]::CreateDirectory($dstDir) | Out-Null\n\
+         [System.IO.Directory]::CreateDirectory($localeDir) | Out-Null\n\
+         if ([System.IO.File]::Exists($legacy)) {{ [System.IO.File]::Delete($legacy) }}\n\
+         [System.IO.File]::Copy($src, $dst, $true)\n\
          $enc = New-Object System.Text.UTF8Encoding($false)\n\
-         [System.IO.File]::WriteAllText({locale_file_q}, 'ZeroCast.SourceName=\"ZeroCast Screen\"' + \"`r`n\", $enc)"
+         [System.IO.File]::WriteAllText($localeFile, 'ZeroCast.SourceName=\"ZeroCast Screen\"' + \"`r`n\", $enc)"
     )
 }
 
@@ -177,7 +213,8 @@ pub fn install_obs_plugin_from_app() -> Result<PathBuf, String> {
     let params = format!(
         "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}"
     );
-    let exe_w = w!("powershell.exe");
+    let ps_exe = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+    let exe_w = HSTRING::from(ps_exe.as_os_str());
     let params_w = HSTRING::from(params);
 
     let mut sei = SHELLEXECUTEINFOW {
@@ -185,7 +222,7 @@ pub fn install_obs_plugin_from_app() -> Result<PathBuf, String> {
         fMask: SEE_MASK_NOCLOSEPROCESS,
         hwnd: HWND(std::ptr::null_mut()),
         lpVerb: w!("runas"),
-        lpFile: exe_w,
+        lpFile: PCWSTR(exe_w.as_ptr()),
         lpParameters: PCWSTR(params_w.as_ptr()),
         lpDirectory: PCWSTR::null(),
         nShow: SW_HIDE.0,
@@ -222,7 +259,10 @@ pub fn open_in_explorer(path: &Path) {
         let _ = std::fs::create_dir_all(path);
         path
     };
-    let _ = std::process::Command::new("explorer.exe")
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+    let _ = std::process::Command::new(PathBuf::from(root).join("explorer.exe"))
         .arg(target)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
@@ -376,8 +416,10 @@ mod elevation_tests {
     }
 
     #[test]
-    fn obs_install_ps_script_safely_escapes_quotes_and_dollar_vars() {
-        let src = Path::new(r"C:\Users\O'Brien\$env:TEMP\$(calc)[1]\zerocast-obs.dll");
+    fn obs_install_ps_script_base64_encodes_unicode_quotes_and_dollar_vars() {
+        let src_str =
+            "C:\\Users\\O'B\u{2018}r\u{2019}i\u{201A}e\u{201B}n\\$env:TEMP\\$(calc)[1]\\zerocast-obs.dll";
+        let src = Path::new(src_str);
         let dst_dir = Path::new(r"C:\ProgramData\obs-studio\plugins\zerocast-obs\bin\64bit");
         let dst = dst_dir.join("zerocast-obs.dll");
         let legacy = dst_dir.join("zerocast_obs.dll");
@@ -386,10 +428,24 @@ mod elevation_tests {
 
         let script =
             build_obs_install_ps_script(src, dst_dir, &dst, &legacy, locale_dir, &locale_file);
-        assert!(script.contains("'C:\\Users\\O''Brien\\$env:TEMP\\$(calc)[1]\\zerocast-obs.dll'"));
-        assert!(script.contains("[System.IO.File]::Copy("));
-        assert!(script.contains("[System.IO.File]::WriteAllText("));
+        let expected_b64 = encode_base64(src_str.as_bytes());
+        assert!(script.contains(&format!("FromBase64String('{expected_b64}')")));
+        for forbidden in ["\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}", "$env:TEMP", "$(calc)", "[1]"] {
+            assert!(!script.contains(forbidden), "raw token {forbidden:?} leaked into PS script");
+        }
+        assert!(script.contains("[System.IO.File]::Copy($src, $dst, $true)"));
+        assert!(script.contains("[System.IO.File]::WriteAllText($localeFile,"));
         assert!(!script.contains("Copy-Item"));
+    }
+
+    #[test]
+    fn system32_exe_resolves_absolute_system_paths() {
+        let schtasks = system32_exe("schtasks.exe");
+        let ps = system32_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+        assert!(schtasks.is_absolute());
+        assert!(ps.is_absolute());
+        assert!(schtasks.to_string_lossy().to_ascii_lowercase().contains(r"\system32\schtasks.exe"));
+        assert!(ps.to_string_lossy().to_ascii_lowercase().contains(r"\system32\windowspowershell\v1.0\powershell.exe"));
     }
 
     #[test]

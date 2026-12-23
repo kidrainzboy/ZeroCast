@@ -20,6 +20,12 @@ pub const SYNC_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 pub const SNAPSHOT_PAGE_TARGET_BYTES: usize = 2 * 1024 * 1024;
 /// Upper bound on total manifest entries accepted across a snapshot exchange.
 pub const MAX_SNAPSHOT_ENTRIES: usize = 1_000_000;
+/// Upper bound on pagination frames accepted across a snapshot exchange.
+pub const MAX_SNAPSHOT_PAGES: usize = 1024;
+/// Upper bound on total chunk descriptors accepted across a snapshot exchange.
+pub const MAX_SNAPSHOT_CHUNKS: usize = 2_000_000;
+/// Upper bound on estimated serialized bytes accepted across a snapshot exchange.
+pub const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncMode {
@@ -298,44 +304,93 @@ pub async fn send_index_snapshot_with_limit(
     Ok(())
 }
 
+struct SnapshotAccumulator {
+    entries: Vec<FileManifest>,
+    pages: usize,
+    total_chunks: usize,
+    total_bytes: usize,
+}
+
+impl SnapshotAccumulator {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            pages: 0,
+            total_chunks: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn append_entries(&mut self, entries: Vec<FileManifest>) -> Result<(), SyncError> {
+        if self.entries.len().saturating_add(entries.len()) > MAX_SNAPSHOT_ENTRIES {
+            return Err(SyncError::TransferFailed(format!(
+                "snapshot exceeds max entry limit ({MAX_SNAPSHOT_ENTRIES})"
+            )));
+        }
+        let mut added_chunks = 0usize;
+        let mut added_bytes = 0usize;
+        for entry in &entries {
+            added_chunks = added_chunks.saturating_add(entry.chunks.len());
+            added_bytes = added_bytes.saturating_add(estimate_manifest_wire_bytes(entry));
+        }
+        if self.total_chunks.saturating_add(added_chunks) > MAX_SNAPSHOT_CHUNKS {
+            return Err(SyncError::TransferFailed(format!(
+                "snapshot exceeds max chunk limit ({MAX_SNAPSHOT_CHUNKS})"
+            )));
+        }
+        if self.total_bytes.saturating_add(added_bytes) > MAX_SNAPSHOT_BYTES {
+            return Err(SyncError::TransferFailed(format!(
+                "snapshot exceeds max byte budget ({MAX_SNAPSHOT_BYTES})"
+            )));
+        }
+        self.total_chunks += added_chunks;
+        self.total_bytes += added_bytes;
+        self.entries.extend(entries);
+        Ok(())
+    }
+
+    /// Returns `Ok(true)` when the snapshot is complete, `Ok(false)` when more pages are expected.
+    fn push_frame(&mut self, msg: SyncMessage) -> Result<bool, SyncError> {
+        match msg {
+            SyncMessage::IndexSnapshot { entries, .. } => {
+                self.append_entries(entries)?;
+                Ok(true)
+            }
+            SyncMessage::IndexSnapshotPage {
+                entries, has_more, ..
+            } => {
+                self.pages = self.pages.saturating_add(1);
+                if self.pages > MAX_SNAPSHOT_PAGES {
+                    return Err(SyncError::TransferFailed(format!(
+                        "snapshot exceeds max page limit ({MAX_SNAPSHOT_PAGES})"
+                    )));
+                }
+                if entries.is_empty() && has_more {
+                    return Err(SyncError::TransferFailed(
+                        "empty snapshot page with has_more=true".into(),
+                    ));
+                }
+                self.append_entries(entries)?;
+                Ok(!has_more)
+            }
+            SyncMessage::Error { reason, .. } => Err(SyncError::TransferFailed(reason)),
+            other => Err(SyncError::TransferFailed(format!(
+                "expected IndexSnapshot, got {other:?}"
+            ))),
+        }
+    }
+}
+
 /// Receives either a single `IndexSnapshot` or a sequence of `IndexSnapshotPage` frames.
 pub async fn recv_index_snapshot(
     recv: &mut quinn::RecvStream,
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<FileManifest>, SyncError> {
-    let mut all = Vec::new();
+    let mut acc = SnapshotAccumulator::new();
     loop {
-        match recv_sync_frame_with_buf::<SyncMessage>(recv, scratch).await? {
-            SyncMessage::IndexSnapshot { entries, .. } => {
-                if all.len().saturating_add(entries.len()) > MAX_SNAPSHOT_ENTRIES {
-                    return Err(SyncError::TransferFailed(format!(
-                        "snapshot exceeds max entry limit ({MAX_SNAPSHOT_ENTRIES})"
-                    )));
-                }
-                all.extend(entries);
-                return Ok(all);
-            }
-            SyncMessage::IndexSnapshotPage {
-                entries, has_more, ..
-            } => {
-                if all.len().saturating_add(entries.len()) > MAX_SNAPSHOT_ENTRIES {
-                    return Err(SyncError::TransferFailed(format!(
-                        "snapshot exceeds max entry limit ({MAX_SNAPSHOT_ENTRIES})"
-                    )));
-                }
-                all.extend(entries);
-                if !has_more {
-                    return Ok(all);
-                }
-            }
-            SyncMessage::Error { reason, .. } => {
-                return Err(SyncError::TransferFailed(reason));
-            }
-            other => {
-                return Err(SyncError::TransferFailed(format!(
-                    "expected IndexSnapshot, got {other:?}"
-                )));
-            }
+        let msg = recv_sync_frame_with_buf::<SyncMessage>(recv, scratch).await?;
+        if acc.push_frame(msg)? {
+            return Ok(acc.entries);
         }
     }
 }
@@ -476,5 +531,90 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn snapshot_accumulator_rejects_empty_more_pages_and_enforces_budgets() {
+        let sample = || FileManifest {
+            rel_path: "a.txt".into(),
+            size: 12,
+            mtime_unix_ms: 1234,
+            blake3_root: [0x55; 32],
+            revision: 1,
+            deleted: false,
+            chunks: vec![],
+        };
+
+        // Empty page with has_more = true is rejected (prevents infinite loop).
+        let mut acc = SnapshotAccumulator::new();
+        assert!(
+            acc.push_frame(SyncMessage::IndexSnapshotPage {
+                folder_id: "docs".into(),
+                entries: vec![],
+                has_more: true,
+            })
+            .is_err()
+        );
+
+        // Empty final page is allowed.
+        let mut acc = SnapshotAccumulator::new();
+        assert!(
+            acc.push_frame(SyncMessage::IndexSnapshotPage {
+                folder_id: "docs".into(),
+                entries: vec![],
+                has_more: false,
+            })
+            .unwrap()
+        );
+
+        // Exceeding MAX_SNAPSHOT_PAGES is rejected.
+        let mut acc = SnapshotAccumulator::new();
+        for _ in 0..MAX_SNAPSHOT_PAGES {
+            assert!(
+                !acc.push_frame(SyncMessage::IndexSnapshotPage {
+                    folder_id: "docs".into(),
+                    entries: vec![sample()],
+                    has_more: true,
+                })
+                .unwrap()
+            );
+        }
+        assert!(
+            acc.push_frame(SyncMessage::IndexSnapshotPage {
+                folder_id: "docs".into(),
+                entries: vec![sample()],
+                has_more: false,
+            })
+            .is_err()
+        );
+
+        // Exceeding MAX_SNAPSHOT_CHUNKS is rejected.
+        let mut acc = SnapshotAccumulator::new();
+        acc.total_chunks = MAX_SNAPSHOT_CHUNKS;
+        let mut one_chunk = sample();
+        one_chunk.chunks.push(crate::ChunkInfo {
+            index: 0,
+            offset: 0,
+            len: 1,
+            blake3_hash: [0u8; 32],
+        });
+        assert!(
+            acc.push_frame(SyncMessage::IndexSnapshot {
+                folder_id: "docs".into(),
+                entries: vec![one_chunk],
+            })
+            .is_err()
+        );
+
+        // Exceeding MAX_SNAPSHOT_BYTES is rejected.
+        let mut acc = SnapshotAccumulator::new();
+        acc.total_bytes = MAX_SNAPSHOT_BYTES;
+        assert!(
+            acc.push_frame(SyncMessage::IndexSnapshot {
+                folder_id: "docs".into(),
+                entries: vec![sample()],
+            })
+            .is_err()
+        );
     }
 }

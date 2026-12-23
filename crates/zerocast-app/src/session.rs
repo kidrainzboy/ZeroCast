@@ -285,6 +285,7 @@ enum SupervisorCmd {
     ApplyCapabilities {
         screen_sharing: bool,
         file_sync: bool,
+        preserve_screen_sharing: bool,
         screen_password: String,
         sync_password: String,
         quic_port: u16,
@@ -376,6 +377,10 @@ impl SessionBridge {
 
     pub fn update_d3d11_context(&self, ctx: D3D11Context) {
         *self.d3d11_ctx.write() = Some(ctx);
+    }
+
+    pub fn clear_d3d11_context(&self) {
+        *self.d3d11_ctx.write() = None;
     }
 
     pub fn open_session(
@@ -493,6 +498,30 @@ impl SessionBridge {
         let _ = self.cmd_tx.send(SupervisorCmd::ApplyCapabilities {
             screen_sharing,
             file_sync,
+            preserve_screen_sharing: false,
+            screen_password,
+            sync_password,
+            quic_port,
+            udp_port,
+            recv_dir,
+            run_as_admin,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_sync_auto_start(
+        &self,
+        screen_password: String,
+        sync_password: String,
+        quic_port: u16,
+        udp_port: u16,
+        recv_dir: String,
+        run_as_admin: bool,
+    ) {
+        let _ = self.cmd_tx.send(SupervisorCmd::ApplyCapabilities {
+            screen_sharing: false,
+            file_sync: true,
+            preserve_screen_sharing: true,
             screen_password,
             sync_password,
             quic_port,
@@ -789,14 +818,11 @@ async fn run_session_supervisor(
                         if let Some(prev) = active_tasks.remove(&id) {
                             prev.abort();
                         }
-                        let Some(ctx) = d3d11_ctx.read().clone() else {
-                            warn!(id, "skipping StartSession while D3D11 context is recovering");
-                            continue;
-                        };
+                        let ctx_slot = d3d11_ctx.clone();
                         let proxy_c = proxy.clone();
                         let gov_c = governor.clone();
                         let task = tokio::spawn(async move {
-                            run_session_worker(ctx, id, req, handle, &mut sess_rx, proxy_c, gov_c).await;
+                            run_session_worker(ctx_slot, id, req, handle, &mut sess_rx, proxy_c, gov_c).await;
                         });
                         active_tasks.insert(id, task);
                     }
@@ -996,6 +1022,7 @@ async fn run_session_supervisor(
                     SupervisorCmd::ApplyCapabilities {
                         screen_sharing,
                         file_sync,
+                        preserve_screen_sharing,
                         screen_password,
                         sync_password,
                         quic_port,
@@ -1037,12 +1064,34 @@ async fn run_session_supervisor(
                                 drop(owned_child);
                                 query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
                             } else {
+                                let mut live_caps: Option<(bool, bool)> = None;
                                 let already_live = if has_live_child(&mut owned_child) {
+                                    if preserve_screen_sharing
+                                        && let Ok(IpcResponse::Status {
+                                            screen_sharing_enabled,
+                                            file_sync_enabled,
+                                            ..
+                                        }) =
+                                            send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
+                                                .await
+                                    {
+                                        live_caps =
+                                            Some((screen_sharing_enabled, file_sync_enabled));
+                                    }
                                     true
                                 } else {
                                     match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
                                         .await
                                     {
+                                        Ok(IpcResponse::Status {
+                                            screen_sharing_enabled,
+                                            file_sync_enabled,
+                                            ..
+                                        }) => {
+                                            live_caps =
+                                                Some((screen_sharing_enabled, file_sync_enabled));
+                                            true
+                                        }
                                         Ok(_) => true,
                                         Err(err) if is_ipc_permission_denied(&err) => {
                                             d_w.write().last_ipc_error =
@@ -1124,22 +1173,37 @@ async fn run_session_supervisor(
                                         let _ = p.send_event(AppWakeup::HubStateChanged);
                                     }
                                 } else {
-                                    let _ = send_ipc_request(
-                                        IPC_PIPE_NAME,
-                                        &IpcRequest::SetPasswords {
-                                            screen_password: Some(screen_password),
-                                            sync_password: Some(sync_password),
-                                        },
-                                    )
-                                    .await;
-                                    let _ = send_ipc_request(
-                                        IPC_PIPE_NAME,
-                                        &IpcRequest::SetCapabilities {
-                                            screen_sharing_enabled: screen_sharing,
-                                            file_sync_enabled: file_sync,
-                                        },
-                                    )
-                                    .await;
+                                    if preserve_screen_sharing {
+                                        let (live_screen, live_sync) =
+                                            live_caps.unwrap_or((screen_sharing, false));
+                                        if !live_sync {
+                                            let _ = send_ipc_request(
+                                                IPC_PIPE_NAME,
+                                                &IpcRequest::SetCapabilities {
+                                                    screen_sharing_enabled: live_screen,
+                                                    file_sync_enabled: true,
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                    } else {
+                                        let _ = send_ipc_request(
+                                            IPC_PIPE_NAME,
+                                            &IpcRequest::SetPasswords {
+                                                screen_password: Some(screen_password),
+                                                sync_password: Some(sync_password),
+                                            },
+                                        )
+                                        .await;
+                                        let _ = send_ipc_request(
+                                            IPC_PIPE_NAME,
+                                            &IpcRequest::SetCapabilities {
+                                                screen_sharing_enabled: screen_sharing,
+                                                file_sync_enabled: file_sync,
+                                            },
+                                        )
+                                        .await;
+                                    }
                                     d_w.write().last_ipc_error = None;
                                 }
                                 drop(owned_child);
@@ -1281,7 +1345,7 @@ async fn run_session_supervisor(
 }
 
 async fn run_session_worker(
-    d3d11_ctx: D3D11Context,
+    d3d11_ctx: Arc<RwLock<Option<D3D11Context>>>,
     session_id: SessionId,
     mut req: ConnectRequest,
     handle: Arc<RemoteSessionHandle>,
@@ -1300,8 +1364,28 @@ async fn run_session_worker(
         let mut next_req: Option<ConnectRequest> = None;
 
         loop {
+            let Some(active_d3d) = d3d11_ctx.read().clone() else {
+                let wait = tokio::time::sleep(Duration::from_millis(100));
+                tokio::pin!(wait);
+                tokio::select! {
+                    _ = &mut wait => continue,
+                    cmd = sess_rx.recv() => match cmd {
+                        Some(RemoteSessionCmd::Disconnect) | None => {
+                            *handle.state.write() = ConnectionState::Disconnected;
+                            let _ = proxy.send_event(AppWakeup::SessionStateChanged(session_id));
+                            let _ = proxy.send_event(AppWakeup::HubStateChanged);
+                            return;
+                        }
+                        Some(RemoteSessionCmd::Reconnect(r)) => {
+                            next_req = Some(r);
+                            break;
+                        }
+                        _ => continue,
+                    }
+                }
+            };
             match run_active_session(
-                d3d11_ctx.clone(),
+                active_d3d,
                 session_id,
                 req.clone(),
                 &handle,
@@ -1431,8 +1515,12 @@ async fn run_active_session(
             cmd = sess_rx.recv() => match cmd {
                 Some(RemoteSessionCmd::Disconnect) | None => return Ok(SessionOutcome::Disconnected),
                 Some(RemoteSessionCmd::Reconnect(r)) => return Ok(SessionOutcome::Reconnect(r)),
-                Some(RemoteSessionCmd::FlushMouseRel) => continue,
-                _ => anyhow::bail!("connection interrupted"),
+                Some(
+                    RemoteSessionCmd::FlushMouseRel
+                    | RemoteSessionCmd::Input(_)
+                    | RemoteSessionCmd::SwitchMonitor(_)
+                    | RemoteSessionCmd::SendFile { .. },
+                ) => continue,
             }
         }
     };

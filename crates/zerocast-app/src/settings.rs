@@ -8,7 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use zerocast_net::{
-    ServerIdentity, atomic_write_file, protect_secret_user, unprotect_secret,
+    ServerIdentity, atomic_write_file, generate_random_secret, protect_secret_user,
+    unprotect_secret,
 };
 use zerocast_protocol::{DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT, StreamConfig, VideoCodec};
 
@@ -149,6 +150,8 @@ pub struct UiSettings {
     pub auto_reconnect: bool,
     #[serde(default)]
     pub saved_servers: Vec<SavedServer>,
+    #[serde(skip)]
+    pub secret_load_warning: Option<String>,
 }
 
 impl Default for UiSettings {
@@ -175,6 +178,7 @@ impl Default for UiSettings {
             vsync: false,
             auto_reconnect: true,
             saved_servers: Vec::new(),
+            secret_load_warning: None,
         }
     }
 }
@@ -369,28 +373,44 @@ impl UiSettings {
             .map(|dir| dir.join("ui_settings.json"))
     }
 
-    fn protect_field(field: &mut String, name: &str) {
+    fn protect_field(field: &mut String, name: &str) -> std::io::Result<()> {
         if field.is_empty() {
-            return;
+            return Ok(());
         }
         match protect_secret_user(field) {
-            Ok(enc) => *field = enc,
+            Ok(enc) => {
+                *field = enc;
+                Ok(())
+            }
             Err(err) => {
-                warn!(?err, field = name, "failed to DPAPI-protect setting; clearing on disk");
-                field.clear();
+                warn!(
+                    ?err,
+                    field = name,
+                    "failed to DPAPI-protect setting; aborting save to preserve disk secrets"
+                );
+                Err(err)
             }
         }
     }
 
-    fn unprotect_field(field: &mut String, name: &str) {
+    /// Returns `true` if decryption failed (caller should back up the raw file and warn the user).
+    fn unprotect_field(field: &mut String, name: &str, random_on_err: bool) -> bool {
         if field.is_empty() {
-            return;
+            return false;
         }
         match unprotect_secret(field) {
-            Ok(dec) => *field = dec,
+            Ok(dec) => {
+                *field = dec;
+                false
+            }
             Err(err) => {
-                warn!(?err, field = name, "failed to decrypt DPAPI setting; clearing field");
-                field.clear();
+                warn!(?err, field = name, "failed to decrypt DPAPI setting");
+                if random_on_err {
+                    *field = generate_random_secret();
+                } else {
+                    field.clear();
+                }
+                true
             }
         }
     }
@@ -408,16 +428,57 @@ impl UiSettings {
         };
         match serde_json::from_slice::<Self>(&bytes) {
             Ok(mut parsed) => {
-                Self::unprotect_field(&mut parsed.server_password, "server_password");
-                Self::unprotect_field(&mut parsed.sync_server_password, "sync_server_password");
-                Self::unprotect_field(&mut parsed.sync_client_password, "sync_client_password");
+                let mut any_failed = false;
+                let mut server_rotated = false;
+                if Self::unprotect_field(&mut parsed.server_password, "server_password", true) {
+                    any_failed = true;
+                    server_rotated = true;
+                }
+                if Self::unprotect_field(
+                    &mut parsed.sync_server_password,
+                    "sync_server_password",
+                    true,
+                ) {
+                    any_failed = true;
+                    server_rotated = true;
+                }
+                if Self::unprotect_field(
+                    &mut parsed.sync_client_password,
+                    "sync_client_password",
+                    false,
+                ) {
+                    any_failed = true;
+                }
                 for (k, v) in &mut parsed.saved_sync_passwords {
-                    Self::unprotect_field(v, k);
+                    if Self::unprotect_field(v, k, false) {
+                        any_failed = true;
+                    }
                 }
                 for srv in &mut parsed.saved_servers {
-                    if let Some(pw) = srv.saved_password.as_mut() {
-                        Self::unprotect_field(pw, "saved_password");
+                    if let Some(pw) = srv.saved_password.as_mut()
+                        && Self::unprotect_field(pw, "saved_password", false)
+                    {
+                        any_failed = true;
                     }
+                }
+                if any_failed {
+                    let bak_path = {
+                        let mut os = path.as_os_str().to_os_string();
+                        os.push(".bak");
+                        PathBuf::from(os)
+                    };
+                    let _ = atomic_write_file(&bak_path, &bytes);
+                    parsed.secret_load_warning = Some(if server_rotated {
+                        format!(
+                            "Không thể giải mã mật khẩu DPAPI trong ui_settings.json. Đã lưu bản sao lưu tại {} và tạo mật khẩu ngẫu nhiên tạm thời cho Server — hãy đặt lại mật khẩu mới.",
+                            bak_path.display()
+                        )
+                    } else {
+                        format!(
+                            "Không thể giải mã một số mật khẩu đã lưu trong ui_settings.json. Đã lưu bản sao lưu tại {}.",
+                            bak_path.display()
+                        )
+                    });
                 }
                 parsed
             }
@@ -441,15 +502,24 @@ impl UiSettings {
 
     pub fn save_to_path(&self, path: &Path) {
         let mut disk_copy = self.clone();
-        Self::protect_field(&mut disk_copy.server_password, "server_password");
-        Self::protect_field(&mut disk_copy.sync_server_password, "sync_server_password");
-        Self::protect_field(&mut disk_copy.sync_client_password, "sync_client_password");
+        if Self::protect_field(&mut disk_copy.server_password, "server_password").is_err()
+            || Self::protect_field(&mut disk_copy.sync_server_password, "sync_server_password")
+                .is_err()
+            || Self::protect_field(&mut disk_copy.sync_client_password, "sync_client_password")
+                .is_err()
+        {
+            return;
+        }
         for (k, v) in &mut disk_copy.saved_sync_passwords {
-            Self::protect_field(v, k);
+            if Self::protect_field(v, k).is_err() {
+                return;
+            }
         }
         for srv in &mut disk_copy.saved_servers {
-            if let Some(pw) = srv.saved_password.as_mut() {
-                Self::protect_field(pw, "saved_password");
+            if let Some(pw) = srv.saved_password.as_mut()
+                && Self::protect_field(pw, "saved_password").is_err()
+            {
+                return;
             }
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(&disk_copy)
@@ -714,5 +784,25 @@ mod tests {
         assert!(!disk.contains("plain-old-screen-pw"));
         assert!(!disk.contains("plain-old-sync-pw"));
         assert!(disk.contains("dpapi:u1:"));
+    }
+
+    #[test]
+    fn dpapi_decrypt_failure_backs_up_raw_file_warns_and_rotates_server_passwords() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ui_settings.json");
+        let bak_path = tmp.path().join("ui_settings.json.bak");
+        let bad = br#"{
+            "server_password": "dpapi:u1:deadbeef",
+            "sync_server_password": "dpapi:u1:cafebabe"
+        }"#;
+        fs::write(&path, bad).unwrap();
+
+        let loaded = UiSettings::load_from_path(&path);
+        assert_eq!(fs::read(&bak_path).unwrap(), bad);
+        assert!(loaded.secret_load_warning.is_some());
+        assert!(!loaded.server_password.is_empty() && loaded.server_password != "zerocast");
+        assert!(
+            !loaded.sync_server_password.is_empty() && loaded.sync_server_password != "zerocast"
+        );
     }
 }

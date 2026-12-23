@@ -745,8 +745,19 @@ pub fn convert_bgra_to_nv12_cpu(
     height: u32,
     pts_us: u64,
 ) -> CpuNv12Frame {
-    let w = (width & !1).max(2) as usize;
-    let h = (height & !1).max(2) as usize;
+    if width < 2 || height < 2 {
+        return CpuNv12Frame {
+            width: 0,
+            height: 0,
+            pts_us,
+            y_stride: 0,
+            uv_stride: 0,
+            y_plane: Vec::new(),
+            uv_plane: Vec::new(),
+        };
+    }
+    let w = (width & !1) as usize;
+    let h = (height & !1) as usize;
     let src_stride = (width as usize) * 4;
     let mut y_plane = vec![16u8; w * h];
     let mut uv_plane = vec![128u8; w * (h / 2)];
@@ -849,5 +860,15 @@ mod tests {
         let blue_cb = nv12.uv_plane[6];
         let blue_cr = nv12.uv_plane[7];
         assert!(blue_cb >= 220 && blue_cr <= 125, "blue UV=({blue_cb},{blue_cr})");
+    }
+
+    #[test]
+    fn cpu_bgra_to_nv12_tiny_dimensions_do_not_panic() {
+        for (w, h) in [(0, 0), (1, 1), (1, 10), (10, 1)] {
+            let out = convert_bgra_to_nv12_cpu(&[], w, h, 42);
+            assert_eq!((out.width, out.height), (0, 0));
+            assert!(out.y_plane.is_empty());
+            assert!(out.uv_plane.is_empty());
+        }
     }
 }

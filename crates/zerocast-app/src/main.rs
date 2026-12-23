@@ -206,6 +206,9 @@ impl ZeroCastApp {
             rw.session.latest_frame.lock().take();
         }
         self.d3d11_ctx = None;
+        if let Some(bridge) = &self.bridge {
+            bridge.clear_d3d11_context();
+        }
 
         let new_ctx = match D3D11Context::default_hardware() {
             Ok(c) => c,
@@ -1151,9 +1154,7 @@ impl ApplicationHandler<AppWakeup> for ZeroCastApp {
             self.ui_state.mark_settings_dirty();
         }
         if self.ui_state.settings.sync_auto_start {
-            bridge.apply_capabilities(
-                false,
-                true,
+            bridge.apply_sync_auto_start(
                 self.ui_state.settings.server_password.clone(),
                 self.ui_state.settings.sync_server_password.clone(),
                 self.ui_state.settings.server_quic_port,

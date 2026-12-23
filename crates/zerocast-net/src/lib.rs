@@ -19,9 +19,10 @@ pub use quic::{
     recv_control_frame, send_control_frame,
 };
 pub use secrets::{
-    DaemonSecrets, atomic_write_file, atomic_write_restricted_file, is_dpapi_protected,
-    is_process_elevated, load_daemon_secrets, protect_secret_machine, protect_secret_user,
-    quote_win32_arg, save_daemon_secrets, service_secrets_path, unprotect_secret,
+    DaemonSecrets, atomic_write_file, atomic_write_restricted_file, generate_random_secret,
+    is_dpapi_protected, is_process_elevated, load_daemon_secrets, protect_secret_machine,
+    protect_secret_user, quote_win32_arg, save_daemon_secrets, service_secrets_path,
+    unprotect_secret,
 };
 pub use tls::{
     ServerIdentity, TofuCertVerifier, TofuStore, build_client_config, build_server_config,

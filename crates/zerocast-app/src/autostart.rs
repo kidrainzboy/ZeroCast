@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::daemon_launch::{find_sibling_daemon_exe, quote_win32_arg};
+use crate::daemon_launch::{find_sibling_daemon_exe, quote_win32_arg, system32_exe};
 
 static TEMP_XML_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -50,7 +50,7 @@ fn write_unique_temp_xml(bytes: &[u8]) -> Result<TempXmlGuard, String> {
 }
 
 fn remove_legacy_run_key() {
-    let _ = Command::new("reg.exe")
+    let _ = Command::new(system32_exe("reg.exe"))
         .args([
             "delete",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -138,7 +138,7 @@ fn encode_utf16le_bom(text: &str) -> Vec<u8> {
 }
 
 fn run_schtasks(args: &[&str]) -> Result<(), (Option<i32>, String)> {
-    let output = Command::new("schtasks.exe")
+    let output = Command::new(system32_exe("schtasks.exe"))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -164,13 +164,15 @@ fn run_schtasks_elevated(args_str: &str) -> Result<(), String> {
     };
     use windows_core::{HSTRING, PCWSTR, w};
 
+    let schtasks_exe = system32_exe("schtasks.exe");
+    let exe_w = HSTRING::from(schtasks_exe.as_os_str());
     let params_w = HSTRING::from(args_str);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         hwnd: HWND(std::ptr::null_mut()),
         lpVerb: w!("runas"),
-        lpFile: w!("schtasks.exe"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
         lpParameters: PCWSTR(params_w.as_ptr()),
         lpDirectory: PCWSTR::null(),
         nShow: SW_HIDE.0,

@@ -375,6 +375,26 @@ struct DecodeQueue {
     closed: bool,
 }
 
+/// Enqueues an encoded frame while never evicting a queued keyframe.
+/// Returns `true` if a delta frame had to be dropped and the caller should request an IDR.
+fn enqueue_decode_frame(q: &mut DecodeQueue, enc: EncodedVideoFrame) -> bool {
+    if enc.is_keyframe {
+        q.frames.clear();
+        q.frames.push_back(enc);
+        return false;
+    }
+    if q.frames.len() >= 2 {
+        if q.frames.front().is_some_and(|f| f.is_keyframe) {
+            return true;
+        }
+        q.frames.pop_front();
+        q.frames.push_back(enc);
+        return true;
+    }
+    q.frames.push_back(enc);
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_single_session(
     source_ptr: &Arc<Mutex<usize>>,
@@ -500,6 +520,10 @@ async fn stream_single_session(
     ));
 
     let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let dec_fatal_notify = Arc::new(Notify::new());
+    let dec_fatal_err = Arc::new(Mutex::new(None::<String>));
+    let dec_fatal_notify_bg = dec_fatal_notify.clone();
+    let dec_fatal_err_bg = dec_fatal_err.clone();
     let dec_queue_bg = decode_queue.clone();
     let dec_codec = cfg.codec;
     let dec_ptr = source_ptr.clone();
@@ -618,6 +642,15 @@ async fn stream_single_session(
                                             ),
                                         );
                                     }
+                                    if consecutive_staging_errors >= 10 {
+                                        let msg = format!(
+                                            "NV12 staging failed {consecutive_staging_errors} times in a row: {err}"
+                                        );
+                                        obs_blog(OBS_LOG_ERROR, &msg);
+                                        *dec_fatal_err_bg.lock() = Some(msg);
+                                        dec_fatal_notify_bg.notify_one();
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -647,12 +680,23 @@ async fn stream_single_session(
                                     dec_received.store(false, Ordering::Release);
                                 }
                                 Err(sw_err) => {
-                                    obs_blog(
-                                        OBS_LOG_ERROR,
-                                        &format!("OBS software decoder fallback failed: {sw_err}"),
+                                    let msg = format!(
+                                        "OBS software decoder fallback failed: {sw_err}"
                                     );
+                                    obs_blog(OBS_LOG_ERROR, &msg);
+                                    *dec_fatal_err_bg.lock() = Some(msg);
+                                    dec_fatal_notify_bg.notify_one();
+                                    break;
                                 }
                             }
+                        } else if using_software && consecutive_decode_errors >= 15 {
+                            let msg = format!(
+                                "OBS software decoder failed {consecutive_decode_errors} times in a row: {err}"
+                            );
+                            obs_blog(OBS_LOG_ERROR, &msg);
+                            *dec_fatal_err_bg.lock() = Some(msg);
+                            dec_fatal_notify_bg.notify_one();
+                            break;
                         }
                     }
                 }
@@ -672,9 +716,10 @@ async fn stream_single_session(
                 lock.lock().closed = true;
                 cvar.notify_all();
             }
-            if dec_handle.is_finished() {
+            let _ = tokio::task::spawn_blocking(move || {
                 let _ = dec_handle.join();
-            }
+            })
+            .await;
             let _ = tokio::time::timeout(
                 Duration::from_millis(100),
                 send_control_frame(&mut client.control_send, &ControlMessage::StopStream),
@@ -723,6 +768,15 @@ async fn stream_single_session(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = reload_notify.notified() => break,
+            _ = dec_fatal_notify.notified() => {
+                session_err = Some(
+                    dec_fatal_err
+                        .lock()
+                        .take()
+                        .unwrap_or_else(|| "OBS video decoder failed".into()),
+                );
+                break;
+            }
             _ = visibility_notify.notified() => {
                 if !visible.load(Ordering::Acquire) {
                     if hide_deadline.is_none() {
@@ -797,16 +851,39 @@ async fn stream_single_session(
                                             codec: frame.codec,
                                             data: frame.data.into(),
                                         };
-                                        let (lock, cvar) = &*decode_queue;
-                                        let mut q = lock.lock();
-                                        if !q.closed {
-                                            if enc.is_keyframe {
-                                                q.frames.clear();
-                                            } else if q.frames.len() >= 2 {
-                                                q.frames.pop_front();
+                                        let dropped = {
+                                            let (lock, cvar) = &*decode_queue;
+                                            let mut q = lock.lock();
+                                            if !q.closed {
+                                                let dropped = enqueue_decode_frame(&mut q, enc);
+                                                cvar.notify_one();
+                                                dropped
+                                            } else {
+                                                false
                                             }
-                                            q.frames.push_back(enc);
-                                            cvar.notify_one();
+                                        };
+                                        if dropped {
+                                            let should_req = last_err_idr_req.is_none_or(|t| {
+                                                t.elapsed() >= Duration::from_millis(500)
+                                            });
+                                            if should_req {
+                                                last_err_idr_req = Some(std::time::Instant::now());
+                                                let _ = udp
+                                                    .send_feedback(
+                                                        token,
+                                                        &FeedbackPayload::RequestIdr {
+                                                            last_good_frame: 0,
+                                                        },
+                                                    )
+                                                    .await;
+                                                let _ = send_control_frame(
+                                                    &mut client.control_send,
+                                                    &ControlMessage::RequestIdr {
+                                                        last_good_frame: 0,
+                                                    },
+                                                )
+                                                .await;
+                                            }
                                         }
                                     }
                                 }
@@ -954,10 +1031,8 @@ unsafe extern "C" fn obs_destroy(data: *mut c_void) {
             let _ = rx.recv_timeout(Duration::from_millis(1500));
         }
         if let Some(handle) = boxed.worker_thread.take() {
-            // Only join synchronously if already finished to guarantee OBS UI never hangs.
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+            // Always join before returning so OBS cannot unload the DLL while worker code still runs.
+            let _ = handle.join();
         }
     })) {
         obs_blog(
@@ -1208,5 +1283,41 @@ pub fn build_source_info() -> ObsSourceInfo {
         hide: Some(obs_hide),
         icon_type: OBS_ICON_TYPE_DESKTOP_CAPTURE,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_frame(id: u32, is_keyframe: bool) -> EncodedVideoFrame {
+        EncodedVideoFrame {
+            frame_id: id,
+            pts_us: id as u64 * 16_666,
+            is_keyframe,
+            codec: VideoCodec::H264,
+            data: vec![0u8; 4].into(),
+        }
+    }
+
+    #[test]
+    fn enqueue_decode_frame_preserves_keyframe_and_signals_idr_on_drop() {
+        let mut q = DecodeQueue {
+            frames: VecDeque::with_capacity(2),
+            closed: false,
+        };
+        assert!(!enqueue_decode_frame(&mut q, mk_frame(1, true)));
+        assert!(!enqueue_decode_frame(&mut q, mk_frame(2, false)));
+        // Third delta must NOT evict keyframe #1 and must request IDR.
+        assert!(enqueue_decode_frame(&mut q, mk_frame(3, false)));
+        assert_eq!(q.frames.len(), 2);
+        assert!(q.frames[0].is_keyframe);
+        assert_eq!(q.frames[0].frame_id, 1);
+        assert_eq!(q.frames[1].frame_id, 2);
+
+        // New keyframe clears stale frames without requesting another IDR.
+        assert!(!enqueue_decode_frame(&mut q, mk_frame(4, true)));
+        assert_eq!(q.frames.len(), 1);
+        assert_eq!(q.frames[0].frame_id, 4);
     }
 }

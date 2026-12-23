@@ -651,15 +651,19 @@ impl MfVideoEncoder {
     ) -> Result<Option<EncodedVideoFrame>, MediaError> {
         unsafe {
             if let Some(buffered) = self.pending_outputs.pop_front() {
+                if force_idr {
+                    // Preserve IDR request across early return when draining buffered outputs.
+                    self.idr_pending.store(true, Ordering::Release);
+                }
                 // Keep caller drained without starving if MFT emitted multiple outputs on one tick.
                 if self.is_async
                     && let Some(ev) = self.async_events.take()
                 {
-                    let res = ev.take_ready();
+                    let res = ev
+                        .take_ready()
+                        .and_then(|(need, have)| self.apply_async_counts(need, have));
                     self.async_events = Some(ev);
-                    if let Ok((need, have)) = res {
-                        let _ = self.apply_async_counts(need, have);
-                    }
+                    res?;
                 }
                 return Ok(Some(buffered));
             }

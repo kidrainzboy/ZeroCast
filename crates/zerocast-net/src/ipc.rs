@@ -22,6 +22,9 @@ use crate::{
     secrets::current_user_sid_string,
 };
 
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+
 /// Builds a fail-closed Named Pipe DACL SDDL.
 /// Never grants `AU` (Authenticated Users) access.
 pub fn build_ipc_sddl(admin_only: bool) -> std::io::Result<String> {
@@ -94,7 +97,15 @@ fn create_ipc_pipe_server(
 
 /// Sends a single [`IpcRequest`] over a Windows Named Pipe and awaits the [`IpcResponse`].
 pub async fn send_ipc_request(pipe_name: &str, req: &IpcRequest) -> Result<IpcResponse, NetError> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    send_ipc_request_with_timeout(pipe_name, req, IPC_IO_TIMEOUT).await
+}
+
+async fn send_ipc_request_with_timeout(
+    pipe_name: &str,
+    req: &IpcRequest,
+    io_timeout: Duration,
+) -> Result<IpcResponse, NetError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5).min(io_timeout);
     let mut client = loop {
         match ClientOptions::new().open(pipe_name) {
             Ok(c) => break c,
@@ -109,22 +120,31 @@ pub async fn send_ipc_request(pipe_name: &str, req: &IpcRequest) -> Result<IpcRe
         }
     };
 
-    let payload = encode_ipc_request(req)?;
-    let len = u32::try_from(payload.len())
-        .map_err(|_| ProtocolError::FrameTooLarge(payload.len()))?;
-    client.write_all(&len.to_be_bytes()).await?;
-    client.write_all(&payload).await?;
-    client.flush().await?;
+    tokio::time::timeout(io_timeout, async {
+        let payload = encode_ipc_request(req)?;
+        let len = u32::try_from(payload.len())
+            .map_err(|_| ProtocolError::FrameTooLarge(payload.len()))?;
+        client.write_all(&len.to_be_bytes()).await?;
+        client.write_all(&payload).await?;
+        client.flush().await?;
 
-    let mut len_buf = [0u8; 4];
-    client.read_exact(&mut len_buf).await?;
-    let resp_len = u32::from_be_bytes(len_buf) as usize;
-    if resp_len > MAX_CONTROL_FRAME_SIZE {
-        return Err(ProtocolError::FrameTooLarge(resp_len).into());
-    }
-    let mut buf = vec![0u8; resp_len];
-    client.read_exact(&mut buf).await?;
-    Ok(decode_ipc_response(&buf)?)
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await?;
+        let resp_len = u32::from_be_bytes(len_buf) as usize;
+        if resp_len > MAX_CONTROL_FRAME_SIZE {
+            return Err(ProtocolError::FrameTooLarge(resp_len).into());
+        }
+        let mut buf = vec![0u8; resp_len];
+        client.read_exact(&mut buf).await?;
+        Ok::<_, NetError>(decode_ipc_response(&buf)?)
+    })
+    .await
+    .map_err(|_| {
+        NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "IPC request timed out",
+        ))
+    })?
 }
 
 /// Async Windows Named Pipe IPC server accepting concurrent request/response clients.
@@ -154,6 +174,7 @@ impl IpcPipeServer {
         Fut: Future<Output = IpcResponse> + Send,
     {
         let mut server = create_ipc_pipe_server(&pipe_name, true, admin_only)?;
+        let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
 
         debug!(%pipe_name, admin_only, "Windows Named Pipe IPC server listening");
 
@@ -167,6 +188,13 @@ impl IpcPipeServer {
                 res = server.connect() => {
                     if let Err(err) = res {
                         warn!(?err, backoff_ms, "IPC pipe connect error; recreating pipe");
+                        // Create replacement instance before dropping the failed handle so no
+                        // unowned gap opens for another local process to squat the pipe name.
+                        if let Ok(next) = create_ipc_pipe_server(&pipe_name, false, admin_only) {
+                            server = next;
+                            backoff_ms = 50;
+                            continue;
+                        }
                         drop(server);
                         tokio::select! {
                             _ = cancel.cancelled() => {
@@ -177,7 +205,9 @@ impl IpcPipeServer {
                         }
                         backoff_ms = (backoff_ms * 2).min(1000);
                         server = loop {
-                            match create_ipc_pipe_server(&pipe_name, false, admin_only) {
+                            let no_live_handles =
+                                conn_sem.available_permits() == MAX_CONCURRENT_IPC_CLIENTS;
+                            match create_ipc_pipe_server(&pipe_name, no_live_handles, admin_only) {
                                 Ok(next) => break next,
                                 Err(create_err) => {
                                     warn!(?create_err, backoff_ms, "failed to recreate IPC pipe instance");
@@ -216,21 +246,34 @@ impl IpcPipeServer {
                         }
                     };
 
+                    let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                        warn!(%pipe_name, "IPC client limit reached; dropping connection");
+                        drop(conn);
+                        continue;
+                    };
+
                     let handler_c = handler.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let mut pipe = conn;
-                        let mut len_buf = [0u8; 4];
-                        if pipe.read_exact(&mut len_buf).await.is_err() {
+                        let read_res = tokio::time::timeout(IPC_IO_TIMEOUT, async {
+                            let mut len_buf = [0u8; 4];
+                            pipe.read_exact(&mut len_buf).await?;
+                            let req_len = u32::from_be_bytes(len_buf) as usize;
+                            if req_len > MAX_CONTROL_FRAME_SIZE {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "IPC frame too large",
+                                ));
+                            }
+                            let mut buf = vec![0u8; req_len];
+                            pipe.read_exact(&mut buf).await?;
+                            Ok(buf)
+                        })
+                        .await;
+                        let Ok(Ok(buf)) = read_res else {
                             return;
-                        }
-                        let req_len = u32::from_be_bytes(len_buf) as usize;
-                        if req_len > MAX_CONTROL_FRAME_SIZE {
-                            return;
-                        }
-                        let mut buf = vec![0u8; req_len];
-                        if pipe.read_exact(&mut buf).await.is_err() {
-                            return;
-                        }
+                        };
                         let resp = match decode_ipc_request(&buf) {
                             Ok(req) => handler_c(req).await,
                             Err(err) => IpcResponse::Error {
@@ -240,9 +283,12 @@ impl IpcPipeServer {
                         if let Ok(encoded) = encode_ipc_response(&resp)
                             && let Ok(len) = u32::try_from(encoded.len())
                         {
-                            let _ = pipe.write_all(&len.to_be_bytes()).await;
-                            let _ = pipe.write_all(&encoded).await;
-                            let _ = pipe.flush().await;
+                            let _ = tokio::time::timeout(IPC_IO_TIMEOUT, async {
+                                let _ = pipe.write_all(&len.to_be_bytes()).await;
+                                let _ = pipe.write_all(&encoded).await;
+                                let _ = pipe.flush().await;
+                            })
+                            .await;
                         }
                     });
                 }
@@ -267,5 +313,28 @@ mod tests {
         assert!(user.starts_with("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;"));
         assert!(user.contains(&sid));
         assert!(!user.contains(";AU)"));
+    }
+
+    #[tokio::test]
+    async fn send_ipc_request_times_out_on_silent_server() {
+        let pipe_name = format!(r"\\.\pipe\zerocast-timeout-test-{}", rand::random::<u64>());
+        let server = create_ipc_pipe_server(&pipe_name, true, false).unwrap();
+        let hold = tokio::spawn(async move {
+            let _ = server.connect().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let err = send_ipc_request_with_timeout(
+            &pipe_name,
+            &IpcRequest::GetStatus,
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            NetError::Io(io_err) => assert_eq!(io_err.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected timeout error, got {other:?}"),
+        }
+        hold.abort();
     }
 }

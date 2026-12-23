@@ -144,7 +144,7 @@ impl MediaFanoutBroker {
                     monitor_index,
                     codec,
                     fps.max(15),
-                    bitrate_kbps.max(500) * 1_000,
+                    bitrate_kbps.clamp(500, 200_000) * 1_000,
                 )?;
                 created.subscribers.store(1, Ordering::SeqCst);
                 map.insert(key, created.clone());

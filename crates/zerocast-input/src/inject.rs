@@ -1,10 +1,7 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
-    sync::{
-        Arc, Mutex,
-        mpsc::{self, SyncSender, TrySendError},
-    },
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -236,7 +233,9 @@ fn build_inputs(event: &InputEventPayload, monitor: Option<MonitorRect>) -> Vec<
             },
         }),
         InputEventPayload::MouseMoveAbs { x_norm, y_norm } => {
+            let mut dw_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
             let (vx, vy) = if let Some(mon) = monitor {
+                dw_flags |= MOUSEEVENTF_VIRTUALDESK;
                 unsafe {
                     map_monitor_norm_to_virtual_desk(
                         x_norm,
@@ -258,7 +257,7 @@ fn build_inputs(event: &InputEventPayload, monitor: Option<MonitorRect>) -> Vec<
                         dx: vx,
                         dy: vy,
                         mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        dwFlags: dw_flags,
                         time: 0,
                         dwExtraInfo: 0,
                     },
@@ -400,6 +399,75 @@ enum InjectorMsg {
     ReleaseSession(u32),
 }
 
+impl InjectorMsg {
+    fn is_motion(&self) -> bool {
+        matches!(
+            self,
+            Self::Event {
+                event: InputEventPayload::MouseMoveRel { .. }
+                    | InputEventPayload::MouseMoveAbs { .. },
+                ..
+            }
+        )
+    }
+}
+
+struct InjectorQueue {
+    items: VecDeque<InjectorMsg>,
+    closed: bool,
+}
+
+fn drop_oldest_motion(items: &mut VecDeque<InjectorMsg>) -> bool {
+    if let Some(pos) = items.iter().position(InjectorMsg::is_motion) {
+        items.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+/// Non-blocking bounded enqueue preserving clicks/keys/releases by dropping oldest motion first.
+fn enqueue_injector_msg(
+    q: &mut InjectorQueue,
+    msg: InjectorMsg,
+    cap: usize,
+) -> Result<(), InputError> {
+    if q.closed {
+        return Err(InputError::InjectRejected {
+            sent: 0,
+            expected: 1,
+            reason: "input injector thread disconnected".into(),
+        });
+    }
+    match &msg {
+        InjectorMsg::ReleaseSession(_) => {
+            if q.items.len() >= cap {
+                let _ = drop_oldest_motion(&mut q.items);
+            }
+            q.items.push_back(msg);
+            Ok(())
+        }
+        _ if msg.is_motion() => {
+            if q.items.len() >= cap && !drop_oldest_motion(&mut q.items) {
+                return Ok(());
+            }
+            q.items.push_back(msg);
+            Ok(())
+        }
+        _ => {
+            if q.items.len() >= cap && !drop_oldest_motion(&mut q.items) {
+                return Err(InputError::InjectRejected {
+                    sent: 0,
+                    expected: 1,
+                    reason: "input injector queue full".into(),
+                });
+            }
+            q.items.push_back(msg);
+            Ok(())
+        }
+    }
+}
+
 /// Platform-agnostic remote input injection trait.
 pub trait InputInjector: Send + Sync {
     fn inject(&self, event: &InputEventPayload) -> Result<(), InputError>;
@@ -407,8 +475,16 @@ pub trait InputInjector: Send + Sync {
 
 /// Win32 `SendInput` injector hosted on a dedicated OS thread so `SetThreadDesktop` never mutates Tokio workers.
 pub struct Win32InputInjector {
-    tx: SyncSender<InjectorMsg>,
+    queue: Arc<(Mutex<InjectorQueue>, Condvar)>,
     last_error: Arc<Mutex<Option<InputError>>>,
+}
+
+impl Drop for Win32InputInjector {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        cvar.notify_all();
+    }
 }
 
 impl std::fmt::Debug for Win32InputInjector {
@@ -425,7 +501,14 @@ impl Default for Win32InputInjector {
 
 impl Win32InputInjector {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<InjectorMsg>(INJECTOR_QUEUE_CAP);
+        let queue = Arc::new((
+            Mutex::new(InjectorQueue {
+                items: VecDeque::with_capacity(INJECTOR_QUEUE_CAP),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let queue_bg = queue.clone();
         let last_error = Arc::new(Mutex::new(None));
         let last_error_bg = last_error.clone();
 
@@ -434,8 +517,19 @@ impl Win32InputInjector {
             .spawn(move || {
                 let mut desk_state = ThreadDesktopState::new();
                 let mut pressed_by_session: HashMap<u32, PressedInputState> = HashMap::new();
+                let (lock, cvar) = &*queue_bg;
 
-                while let Ok(msg) = rx.recv() {
+                loop {
+                    let msg = {
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.items.is_empty() && !q.closed {
+                            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        match q.items.pop_front() {
+                            Some(m) => m,
+                            None => break,
+                        }
+                    };
                     match msg {
                         InjectorMsg::Event {
                             session_token,
@@ -481,7 +575,7 @@ impl Win32InputInjector {
                 }
             });
 
-        Self { tx, last_error }
+        Self { queue, last_error }
     }
 
     pub fn inject_for_session(
@@ -495,25 +589,15 @@ impl Win32InputInjector {
             event: event.clone(),
             monitor,
         };
-        let is_motion = matches!(
-            event,
-            InputEventPayload::MouseMoveRel { .. } | InputEventPayload::MouseMoveAbs { .. }
-        );
-        if is_motion {
-            if let Err(TrySendError::Disconnected(_)) = self.tx.try_send(msg) {
-                return Err(InputError::InjectRejected {
-                    sent: 0,
-                    expected: 1,
-                    reason: "input injector thread disconnected".into(),
-                });
-            }
-        } else if self.tx.send(msg).is_err() {
-            return Err(InputError::InjectRejected {
-                sent: 0,
-                expected: 1,
-                reason: "input injector thread disconnected".into(),
-            });
+        let (lock, cvar) = &*self.queue;
+        let res = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            enqueue_injector_msg(&mut q, msg, INJECTOR_QUEUE_CAP)
+        };
+        if res.is_ok() {
+            cvar.notify_one();
         }
+        res?;
 
         if let Some(err) = self.last_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return Err(err);
@@ -522,7 +606,14 @@ impl Win32InputInjector {
     }
 
     pub fn release_session(&self, session_token: u32) {
-        let _ = self.tx.send(InjectorMsg::ReleaseSession(session_token));
+        let (lock, cvar) = &*self.queue;
+        let res = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            enqueue_injector_msg(&mut q, InjectorMsg::ReleaseSession(session_token), INJECTOR_QUEUE_CAP)
+        };
+        if res.is_ok() {
+            cvar.notify_one();
+        }
     }
 }
 
@@ -647,5 +738,80 @@ mod tests {
             pressed: false,
         }));
         assert!(st.is_empty());
+    }
+
+    #[test]
+    fn mouse_move_abs_sets_virtualdesk_only_when_monitor_is_some() {
+        let ev = InputEventPayload::MouseMoveAbs {
+            x_norm: 32768,
+            y_norm: 32768,
+        };
+        let without_mon = build_inputs(&ev, None);
+        let flags_none = unsafe { without_mon[0].Anonymous.mi.dwFlags };
+        assert!(!flags_none.contains(MOUSEEVENTF_VIRTUALDESK));
+        assert!(flags_none.contains(MOUSEEVENTF_ABSOLUTE));
+
+        let with_mon = build_inputs(
+            &ev,
+            Some(MonitorRect {
+                origin_x: 0,
+                origin_y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+        );
+        let flags_some = unsafe { with_mon[0].Anonymous.mi.dwFlags };
+        assert!(flags_some.contains(MOUSEEVENTF_VIRTUALDESK));
+    }
+
+    #[test]
+    fn enqueue_injector_msg_is_non_blocking_and_drops_oldest_motion() {
+        let mut q = InjectorQueue {
+            items: VecDeque::new(),
+            closed: false,
+        };
+        let motion = |dx| InjectorMsg::Event {
+            session_token: 1,
+            event: InputEventPayload::MouseMoveRel { dx, dy: 0 },
+            monitor: None,
+        };
+        let click = InjectorMsg::Event {
+            session_token: 1,
+            event: InputEventPayload::MouseButton {
+                button: 0,
+                pressed: true,
+            },
+            monitor: None,
+        };
+
+        enqueue_injector_msg(&mut q, motion(1), 2).unwrap();
+        enqueue_injector_msg(&mut q, motion(2), 2).unwrap();
+        // Adding a 3rd motion drops oldest motion(1).
+        enqueue_injector_msg(&mut q, motion(3), 2).unwrap();
+        assert_eq!(q.items.len(), 2);
+
+        // Click evicts motion(2) to make room.
+        enqueue_injector_msg(&mut q, click, 2).unwrap();
+        assert_eq!(q.items.len(), 2);
+
+        // Fill completely with non-motion events -> next non-motion returns Err immediately.
+        let click2 = InjectorMsg::Event {
+            session_token: 1,
+            event: InputEventPayload::MouseButton {
+                button: 0,
+                pressed: false,
+            },
+            monitor: None,
+        };
+        enqueue_injector_msg(&mut q, click2, 2).unwrap();
+        let click3 = InjectorMsg::Event {
+            session_token: 1,
+            event: InputEventPayload::MouseButton {
+                button: 1,
+                pressed: true,
+            },
+            monitor: None,
+        };
+        assert!(enqueue_injector_msg(&mut q, click3, 2).is_err());
     }
 }

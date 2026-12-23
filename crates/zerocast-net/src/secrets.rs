@@ -11,11 +11,12 @@ use std::{
     time::Duration,
 };
 
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use windows::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_SHARING_VIOLATION, HANDLE,
+        HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
     },
     Security::{
         Authorization::{
@@ -30,7 +31,7 @@ use windows::Win32::{
         TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
     },
     Storage::FileSystem::{
-        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
         LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, UnlockFileEx,
     },
     System::{
@@ -245,14 +246,22 @@ pub fn unprotect_secret(stored: &str) -> std::io::Result<String> {
     }
 }
 
+/// Generates a cryptographically random 128-bit hex secret (32 chars).
+pub fn generate_random_secret() -> String {
+    let mut buf = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
 fn temp_sibling_path(path: &Path) -> PathBuf {
     let pid = std::process::id();
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rnd: u64 = rand::random();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("tmpfile");
-    path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"))
+    path.with_file_name(format!("{file_name}.{pid}.{seq}.{rnd:016x}.tmp"))
 }
 
 fn rename_with_retry(tmp_path: &Path, dst_path: &Path) -> std::io::Result<()> {
@@ -284,17 +293,38 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = temp_sibling_path(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
+    let mut tmp_path = PathBuf::new();
+    let mut file = None;
+    for attempt in 0..16 {
+        let candidate = temp_sibling_path(path);
+        match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp_path)?;
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let mut file = file.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique temp file",
+        )
+    })?;
+    let write_res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -315,60 +345,92 @@ pub fn atomic_write_restricted_file(
     }
     let sddl = build_restricted_file_sddl(admin_only)?;
     let sddl_wide = to_wide_null(&sddl);
-    let tmp_path = temp_sibling_path(path);
-    let tmp_wide = to_wide_null(&tmp_path.to_string_lossy());
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut sd = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl_wide.as_ptr()),
-                SDDL_REVISION_1,
-                &mut sd,
-                None,
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"),
             )
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {e}"),
-                )
-            })?;
-            if sd.0.is_null() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "security descriptor conversion returned null",
-                ));
+        })?;
+        if sd.0.is_null() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "security descriptor conversion returned null",
+            ));
+        }
+    }
+
+    struct SdGuard(*mut c_void);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(HLOCAL(self.0));
+                }
             }
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0,
-                bInheritHandle: false.into(),
-            };
-            let handle_res = CreateFileW(
+        }
+    }
+    let _sd_guard = SdGuard(sd.0);
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+
+    let mut tmp_path = PathBuf::new();
+    let mut file = None;
+    for attempt in 0..16 {
+        let candidate = temp_sibling_path(path);
+        let tmp_wide = to_wide_null(&candidate.to_string_lossy());
+        let handle_res = unsafe {
+            CreateFileW(
                 PCWSTR(tmp_wide.as_ptr()),
                 FILE_GENERIC_WRITE.0,
                 FILE_SHARE_NONE,
                 Some(&sa),
-                CREATE_ALWAYS,
+                CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL,
                 None,
-            );
-            let _ = LocalFree(HLOCAL(sd.0));
-            let handle = handle_res.map_err(|e| {
-                std::io::Error::new(
+            )
+        };
+        match handle_res {
+            Ok(handle) if handle != INVALID_HANDLE_VALUE => {
+                tmp_path = candidate;
+                file = Some(unsafe { File::from_raw_handle(handle.0) });
+                break;
+            }
+            Ok(_) => return Err(std::io::Error::last_os_error()),
+            Err(e) if e.code() == ERROR_FILE_EXISTS.to_hresult() && attempt < 15 => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("CreateFileW failed for restricted file: {e}"),
-                )
-            })?;
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(std::io::Error::last_os_error());
+                ));
             }
-            let mut file = File::from_raw_handle(handle.0);
-            file.write_all(bytes)?;
-            file.sync_all()?;
         }
+    }
+    let mut file = file.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique restricted temp file",
+        )
+    })?;
+    drop(_sd_guard);
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
         Ok(())
     })();
+    drop(file);
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
@@ -556,5 +618,32 @@ mod tests {
             quote_win32_arg(r#"C:\dir with space\"#),
             r#""C:\dir with space\\""#
         );
+    }
+
+    #[test]
+    fn temp_sibling_path_and_random_secret_are_unpredictable() {
+        let p = Path::new(r"C:\tmp\service_secrets.json");
+        let t1 = temp_sibling_path(p);
+        let t2 = temp_sibling_path(p);
+        assert_ne!(t1, t2);
+        let name1 = t1.file_name().unwrap().to_str().unwrap();
+        assert!(name1.ends_with(".tmp"));
+        // Includes random 16-hex-char suffix segment before .tmp.
+        assert!(name1.split('.').count() >= 5);
+
+        let s1 = generate_random_secret();
+        let s2 = generate_random_secret();
+        assert_eq!(s1.len(), 32);
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn atomic_write_restricted_file_creates_and_overwrites_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("restricted.bin");
+        atomic_write_restricted_file(&path, b"first", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        atomic_write_restricted_file(&path, b"second-payload", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second-payload");
     }
 }

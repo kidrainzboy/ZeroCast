@@ -20,14 +20,15 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use zerocast_input::{ClipboardWatcher, MonitorRect, Win32InputInjector, decode_input_event};
 use zerocast_media::{MediaFanoutBroker, enumerate_monitors};
 use zerocast_net::{
     BandwidthGovernor, ClientConnection, IpcPipeServer, MdnsAdvertiser, QuicClient, QuicServer,
     ServerIdentity, TofuStore, UdpSessionState, UdpTransport, atomic_write_file,
-    load_daemon_secrets, protect_secret_machine, protect_secret_user, recv_control_frame,
-    save_daemon_secrets, send_control_frame, service_secrets_path, unprotect_secret,
+    generate_random_secret, load_daemon_secrets, protect_secret_machine, protect_secret_user,
+    recv_control_frame, save_daemon_secrets, send_control_frame, service_secrets_path,
+    unprotect_secret,
 };
 use zerocast_protocol::{
     AudioOpusHeader, ClientRole, ControlMessage, DEFAULT_QUIC_PORT, DEFAULT_UDP_PORT,
@@ -460,23 +461,66 @@ impl Default for UserDaemonUiSettings {
     }
 }
 
-fn load_user_daemon_ui_settings() -> UserDaemonUiSettings {
-    if let Ok(dir) = ServerIdentity::default_config_dir()
-        && let Ok(bytes) = std::fs::read(dir.join("ui_settings.json"))
-        && let Ok(mut parsed) = serde_json::from_slice::<UserDaemonUiSettings>(&bytes)
-    {
-        parsed.server_password = unprotect_secret(&parsed.server_password).unwrap_or_else(|e| {
-            warn!(?e, "failed to decrypt server_password from ui_settings.json");
-            "zerocast".to_string()
-        });
-        parsed.sync_server_password =
-            unprotect_secret(&parsed.sync_server_password).unwrap_or_else(|e| {
-                warn!(?e, "failed to decrypt sync_server_password from ui_settings.json");
-                "zerocast".to_string()
-            });
-        return parsed;
+fn backup_corrupt_file(path: &Path, bytes: &[u8]) {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    let bak_path = PathBuf::from(os);
+    if let Err(err) = atomic_write_file(&bak_path, bytes) {
+        warn!(?err, path = %bak_path.display(), "failed to write backup of unreadable config file");
     }
-    UserDaemonUiSettings::default()
+}
+
+fn load_user_daemon_ui_settings() -> UserDaemonUiSettings {
+    let Ok(dir) = ServerIdentity::default_config_dir() else {
+        return UserDaemonUiSettings::default();
+    };
+    let path = dir.join("ui_settings.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return UserDaemonUiSettings::default();
+    };
+    match serde_json::from_slice::<UserDaemonUiSettings>(&bytes) {
+        Ok(mut parsed) => {
+            let mut backed_up = false;
+            parsed.server_password = unprotect_secret(&parsed.server_password).unwrap_or_else(|e| {
+                error!(
+                    ?e,
+                    path = %path.display(),
+                    "failed to decrypt server_password from ui_settings.json; rotating to random fail-closed password"
+                );
+                if !backed_up {
+                    backup_corrupt_file(&path, &bytes);
+                    backed_up = true;
+                }
+                generate_random_secret()
+            });
+            parsed.sync_server_password =
+                unprotect_secret(&parsed.sync_server_password).unwrap_or_else(|e| {
+                    error!(
+                        ?e,
+                        path = %path.display(),
+                        "failed to decrypt sync_server_password from ui_settings.json; rotating to random fail-closed password"
+                    );
+                    if !backed_up {
+                        backup_corrupt_file(&path, &bytes);
+                    }
+                    generate_random_secret()
+                });
+            parsed
+        }
+        Err(err) => {
+            error!(
+                ?err,
+                path = %path.display(),
+                "failed to parse ui_settings.json; backing up and using random fail-closed passwords"
+            );
+            backup_corrupt_file(&path, &bytes);
+            UserDaemonUiSettings {
+                server_password: generate_random_secret(),
+                sync_server_password: generate_random_secret(),
+                ..UserDaemonUiSettings::default()
+            }
+        }
+    }
 }
 
 fn load_daemon_state(config_dir: &Path) -> PersistedDaemonState {
@@ -531,13 +575,13 @@ async fn save_daemon_state_async(
                 match encrypted {
                     Ok(enc) => peer.password = enc,
                     Err(err) => {
-                        warn!(
+                        error!(
                             ?err,
                             folder_id = %folder.folder_id,
                             peer = %peer.addr,
-                            "failed to encrypt sync peer password; refusing to persist plaintext"
+                            "failed to encrypt sync peer password; aborting sync_state.json save to preserve existing secrets"
                         );
-                        peer.password.clear();
+                        return;
                     }
                 }
             }
@@ -576,15 +620,17 @@ fn resolve_server_passwords(
     cli_sync_password: Option<String>,
     secrets_path: &Path,
 ) -> (String, String) {
+    let mut secrets_corrupt = false;
     let file_secrets = if secrets_path.exists() {
         match load_daemon_secrets(secrets_path) {
             Ok(s) => Some(s),
             Err(err) => {
-                warn!(
+                error!(
                     ?err,
                     path = %secrets_path.display(),
-                    "failed to load daemon secrets file; falling back"
+                    "failed to load daemon secrets file; using random fail-closed passwords"
                 );
+                secrets_corrupt = true;
                 None
             }
         }
@@ -596,7 +642,13 @@ fn resolve_server_passwords(
     let screen_pw = cli_password
         .clone()
         .or_else(|| file_secrets.as_ref().map(|s| s.screen_password.clone()))
-        .unwrap_or_else(|| "zerocast".to_string());
+        .unwrap_or_else(|| {
+            if secrets_corrupt {
+                generate_random_secret()
+            } else {
+                "zerocast".to_string()
+            }
+        });
     let sync_pw = cli_sync_password
         .or_else(|| {
             if cli_pw_set {
@@ -605,7 +657,13 @@ fn resolve_server_passwords(
                 file_secrets.as_ref().map(|s| s.sync_password.clone())
             }
         })
-        .unwrap_or_else(|| screen_pw.clone());
+        .unwrap_or_else(|| {
+            if secrets_corrupt && !cli_pw_set {
+                generate_random_secret()
+            } else {
+                screen_pw.clone()
+            }
+        });
     (screen_pw, sync_pw)
 }
 
@@ -1179,6 +1237,9 @@ async fn sync_single_peer(
     }
 
     let res: Result<(usize, usize, Vec<String>), String> = async {
+        if folder.cancel.is_cancelled() {
+            return Err("sync folder removed".to_string());
+        }
         let addr: SocketAddr = peer
             .addr
             .trim()
@@ -1196,6 +1257,9 @@ async fn sync_single_peer(
 
         let sync_res = {
             let _guard = folder.sync_lock.lock().await;
+            if folder.cancel.is_cancelled() {
+                return Err("sync folder removed".to_string());
+            }
             folder
                 .engine
                 .sync_as_initiator_for_peer(&conn, &peer_key, &governor)
@@ -1218,6 +1282,9 @@ async fn sync_single_peer(
                         fresh_peer_name
                     };
                     let _guard = folder.sync_lock.lock().await;
+                    if folder.cancel.is_cancelled() {
+                        return Err("sync folder removed".to_string());
+                    }
                     match folder
                         .engine
                         .sync_as_initiator_for_peer(&fresh_conn, &fresh_peer_key, &governor)
@@ -2056,7 +2123,15 @@ pub(crate) async fn run_server_with_cancel(
                                                             )
                                                         })
                                                     }
-                                                    None => Ok(recv_st.clone()),
+                                                    None => {
+                                                        if role != ClientRole::FileSync {
+                                                            return Err("Ad-hoc file transfer requires FileSync authentication".to_string());
+                                                        }
+                                                        if !sync_en_st.load(Ordering::Acquire) {
+                                                            return Err("Đồng bộ tệp đang tắt trên máy Server.".to_string());
+                                                        }
+                                                        Ok(recv_st.clone())
+                                                    }
                                                 },
                                                 &gov_st,
                                                 |p| {
@@ -2187,6 +2262,25 @@ pub(crate) async fn run_server_with_cancel(
                                                     return;
                                                 }
                                                 let _guard = folder.sync_lock.lock().await;
+                                                if folder.cancel.is_cancelled()
+                                                    || !folders_st
+                                                        .read()
+                                                        .get(&folder_id)
+                                                        .is_some_and(|cur| Arc::ptr_eq(cur, &folder))
+                                                {
+                                                    let _ = send_sync_frame(
+                                                        &mut s,
+                                                        &SyncMessage::Error {
+                                                            folder_id: folder_id.clone(),
+                                                            reason: format!(
+                                                                "Folder ID '{folder_id}' was removed"
+                                                            ),
+                                                        },
+                                                        &gov_st,
+                                                    )
+                                                    .await;
+                                                    return;
+                                                }
                                                 let peer_key = if peer_session_name_st.trim().is_empty() {
                                                     peer_name.as_str()
                                                 } else {
@@ -2627,6 +2721,16 @@ mod tests {
                 &secrets
             ),
             ("cli-screen".to_string(), "cli-sync".to_string())
+        );
+
+        // Corrupt existing secrets file fails closed with random passwords instead of "zerocast"/"".
+        std::fs::write(&secrets, b"{corrupt-json").unwrap();
+        let (sp, syp) = resolve_server_passwords(None, None, &secrets);
+        assert!(!sp.is_empty() && sp != "zerocast");
+        assert!(!syp.is_empty() && syp != "zerocast");
+        assert_eq!(
+            resolve_server_passwords(Some("override".into()), None, &secrets),
+            ("override".to_string(), "override".to_string())
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,5 +1,5 @@
 #define MyAppName "ZeroCast"
-#define MyAppVersion "0.6.0"
+#define MyAppVersion "0.6.1"
 #define MyAppPublisher "ZeroCast"
 #define MyAppExeName "zerocast.exe"
 
@@ -57,17 +57,17 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "ZeroCastDaemon"; Flags: deletevalue uninsdeletevalue
 
 [Run]
-Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""ZeroCast QUIC/UDP"""; Tasks: firewall_rules; Flags: runhidden waituntilterminated
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""ZeroCast QUIC/UDP"" dir=in action=allow protocol=UDP localport=27800-27801"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
-Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""ZeroCast mDNS"""; Tasks: firewall_rules; Flags: runhidden waituntilterminated
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""ZeroCast mDNS"" dir=in action=allow protocol=UDP localport=5353"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
-Filename: "schtasks.exe"; Parameters: "/Create /TN ""ZeroCastServerAutoStart"" /SC ONLOGON /TR ""\""{app}\zerocast-daemon.exe\"" --user-daemon"" /RL LIMITED /F"; Tasks: autostart_daemon; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ZeroCast QUIC/UDP"""; Tasks: firewall_rules; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""ZeroCast QUIC/UDP"" dir=in action=allow protocol=UDP localport=27800-27801"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ZeroCast mDNS"""; Tasks: firewall_rules; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""ZeroCast mDNS"" dir=in action=allow protocol=UDP localport=5353"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /TN ""ZeroCastServerAutoStart"" /SC ONLOGON /TR ""\""{app}\zerocast-daemon.exe\"" --user-daemon"" /RL LIMITED /F"; Tasks: autostart_daemon; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{app}\zerocast-daemon.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallZeroCastService"
-Filename: "schtasks.exe"; Parameters: "/Delete /TN ""ZeroCastServerAutoStart"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastAutoStartTask"
-Filename: "taskkill"; Parameters: "/F /IM zerocast.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillZeroCastApp"
-Filename: "taskkill"; Parameters: "/F /IM zerocast-daemon.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillZeroCastDaemon"
-Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""ZeroCast QUIC/UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastFwUdp"
-Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""ZeroCast mDNS"""; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastFwMdns"
+Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""ZeroCastServerAutoStart"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastAutoStartTask"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM zerocast.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillZeroCastApp"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM zerocast-daemon.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillZeroCastDaemon"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ZeroCast QUIC/UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastFwUdp"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ZeroCast mDNS"""; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastFwMdns"

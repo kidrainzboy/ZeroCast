@@ -19,7 +19,7 @@ use rustls::{
 
 use crate::{
     NetError,
-    secrets::{atomic_write_file, with_file_lock},
+    secrets::{atomic_write_file, atomic_write_restricted_file, with_file_lock},
 };
 
 static INIT_CRYPTO: Once = Once::new();
@@ -99,8 +99,8 @@ impl ServerIdentity {
         }
 
         let identity = Self::generate(server_name)?;
-        fs::write(&cert_path, &identity.cert_der)?;
-        fs::write(&key_path, &identity.key_der)?;
+        atomic_write_restricted_file(&key_path, &identity.key_der, false)?;
+        atomic_write_file(&cert_path, &identity.cert_der)?;
         Ok(identity)
     }
 
@@ -440,5 +440,16 @@ mod tests {
         assert!(TofuStore::open(path.clone()).is_err());
         assert!(s1.check_or_pin("srv-c", "fp-c1").is_err());
         assert_eq!(fs::read(&path).unwrap(), bad);
+    }
+
+    #[test]
+    fn server_identity_load_or_create_persists_atomically_and_reloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id1 = ServerIdentity::load_or_create(tmp.path(), "test-host").unwrap();
+        assert!(tmp.path().join("server_cert.der").exists());
+        assert!(tmp.path().join("server_key.der").exists());
+        let id2 = ServerIdentity::load_or_create(tmp.path(), "test-host").unwrap();
+        assert_eq!(id1.fingerprint, id2.fingerprint);
+        assert_eq!(id1.key_der, id2.key_der);
     }
 }

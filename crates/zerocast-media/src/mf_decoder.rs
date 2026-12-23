@@ -475,7 +475,15 @@ impl MfVideoDecoder {
     ) -> Result<(), MediaError> {
         self.need_input_count += need;
         for _ in 0..have {
-            let _ = unsafe { self.pull_one_output(frames, fallback_pts_us)? };
+            let mut retries = 0u8;
+            loop {
+                match unsafe { self.pull_one_output(frames, fallback_pts_us)? } {
+                    PullOutcome::StreamChanged if retries < 2 => {
+                        retries += 1;
+                    }
+                    _ => break,
+                }
+            }
         }
         Ok(())
     }

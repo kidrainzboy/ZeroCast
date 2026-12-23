@@ -362,6 +362,8 @@ impl FolderSyncEngine {
         }
 
         // Mark vanished files as deleted, guarding against Office save-to-temp+rename transient vanishes.
+        #[cfg(windows)]
+        let disk_files_lower: HashSet<String> = disk_files.keys().map(|k| k.to_lowercase()).collect();
         let now_ms = current_unix_ms();
         for entry in existing_map.values_mut() {
             if entry.manifest.deleted {
@@ -373,12 +375,19 @@ impl FolderSyncEngine {
                 continue;
             }
             if !disk_files.contains_key(&entry.manifest.rel_path) {
+                #[cfg(windows)]
+                let case_only_renamed =
+                    disk_files_lower.contains(&entry.manifest.rel_path.to_lowercase());
+                #[cfg(not(windows))]
+                let case_only_renamed = false;
+
                 let abs_path = self
                     .config
                     .root_dir
                     .join(entry.manifest.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if has_active_editor_lock(&self.config.root_dir, &entry.manifest.rel_path)
-                    || abs_path.exists()
+                if !case_only_renamed
+                    && (has_active_editor_lock(&self.config.root_dir, &entry.manifest.rel_path)
+                        || abs_path.exists())
                 {
                     debug!(
                         path = %entry.manifest.rel_path,
@@ -881,6 +890,12 @@ impl FolderSyncEngine {
         let mut reuse_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE);
         let mut wire_buf = Vec::with_capacity(DEFAULT_CHUNK_SIZE + 256);
         let mut pending_ops: Vec<IndexBatchOp> = Vec::new();
+        #[cfg(windows)]
+        let active_remote_lower: HashMap<String, String> = remote_entries
+            .iter()
+            .filter(|r| !r.deleted)
+            .map(|r| (r.rel_path.to_lowercase(), r.rel_path.clone()))
+            .collect();
 
         let result: Result<(), SyncError> = async {
             for remote in remote_entries {
@@ -921,32 +936,46 @@ impl FolderSyncEngine {
                         }
                         let local_dirty = peer_base != Some(local.manifest.blake3_root);
                         if !local_dirty {
-                            let root_c = self.config.root_dir.clone();
-                            let rel_c = remote.rel_path.clone();
-                            let expected_abs = root_c.join(&rel_os);
-                            let _in_flight_guard = self.in_flight.guard(&[expected_abs.as_path()]);
-                            let locked = tokio::task::spawn_blocking(move || {
-                                let abs = validate_and_resolve_rel_path(&root_c, &rel_c)?;
-                                if abs.exists()
-                                    && let Err(err) = std::fs::remove_file(&abs)
-                                {
-                                    if is_sharing_or_lock_io_error(&err) {
-                                        return Ok::<_, SyncError>(true);
+                            #[cfg(windows)]
+                            let shadowed_by_case_variant = active_remote_lower
+                                .get(&remote.rel_path.to_lowercase())
+                                .is_some_and(|exact| exact != &remote.rel_path);
+                            #[cfg(not(windows))]
+                            let shadowed_by_case_variant = false;
+
+                            if !shadowed_by_case_variant {
+                                let root_c = self.config.root_dir.clone();
+                                let rel_c = remote.rel_path.clone();
+                                let expected_abs = root_c.join(&rel_os);
+                                let _in_flight_guard =
+                                    self.in_flight.guard(&[expected_abs.as_path()]);
+                                let locked = tokio::task::spawn_blocking(move || {
+                                    let abs = validate_and_resolve_rel_path(&root_c, &rel_c)?;
+                                    #[cfg(windows)]
+                                    if !exact_filename_exists_on_disk(&root_c, &rel_c) {
+                                        return Ok::<_, SyncError>(false);
                                     }
-                                    if err.kind() != std::io::ErrorKind::NotFound {
-                                        return Err(SyncError::Io(err));
+                                    if abs.exists()
+                                        && let Err(err) = std::fs::remove_file(&abs)
+                                    {
+                                        if is_sharing_or_lock_io_error(&err) {
+                                            return Ok::<_, SyncError>(true);
+                                        }
+                                        if err.kind() != std::io::ErrorKind::NotFound {
+                                            return Err(SyncError::Io(err));
+                                        }
                                     }
+                                    Ok(false)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    SyncError::TransferFailed(format!("delete task failed: {e}"))
+                                })??;
+                                if locked {
+                                    warn!(path = %remote.rel_path, "cannot delete locked file; deferring");
+                                    push_deferred(&mut stats.deferred_files, &remote.rel_path);
+                                    continue;
                                 }
-                                Ok(false)
-                            })
-                            .await
-                            .map_err(|e| {
-                                SyncError::TransferFailed(format!("delete task failed: {e}"))
-                            })??;
-                            if locked {
-                                warn!(path = %remote.rel_path, "cannot delete locked file; deferring");
-                                push_deferred(&mut stats.deferred_files, &remote.rel_path);
-                                continue;
                             }
                             let mut tombstone = remote.clone();
                             if tombstone.mtime_unix_ms <= 0 {
@@ -1068,6 +1097,14 @@ impl FolderSyncEngine {
 
                     if let Some(parent) = tmp_prep.parent() {
                         std::fs::create_dir_all(parent)?;
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(&tmp_prep)
+                        && is_symlink_or_reparse(&meta)
+                    {
+                        return Err(SyncError::InvalidPath(format!(
+                            "refusing to write through symlink temp file: {}",
+                            tmp_prep.display()
+                        )));
                     }
                     let mut tmp_file = OpenOptions::new()
                         .create(true)
@@ -1223,7 +1260,12 @@ impl FolderSyncEngine {
                     if let Some(ref cp) = conflict_fin
                         && abs_fin.exists()
                     {
-                        std::fs::copy(&abs_fin, cp)?;
+                        let mut src = open_shared_read(&abs_fin)?;
+                        let mut dst = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(cp)?;
+                        std::io::copy(&mut src, &mut dst)?;
                     }
                     match atomic_replace_file(&tmp_fin, &abs_fin) {
                         Ok(()) => {
@@ -1592,4 +1634,64 @@ mod tests {
         assert!(m4[1].deleted);
         assert_eq!(m4[1].revision, 3);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_case_only_rename_emits_tombstone_and_protects_new_case_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let idx = Arc::new(SyncIndex::open_in_memory().unwrap());
+        let engine = FolderSyncEngine::new(
+            SyncFolderConfig {
+                folder_id: "case-test".into(),
+                root_dir: dir.path().to_path_buf(),
+                mode: SyncMode::TwoWay,
+                peer_name: "local".into(),
+            },
+            idx,
+        )
+        .unwrap();
+
+        let lower = dir.path().join("notes.txt");
+        let upper = dir.path().join("Notes.txt");
+        std::fs::write(&lower, b"hello").unwrap();
+        let m1 = engine.scan_local().unwrap();
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].rel_path, "notes.txt");
+
+        // Two-step rename ensures NTFS updates directory entry casing.
+        let tmp = dir.path().join("notes.tmp.txt");
+        std::fs::rename(&lower, &tmp).unwrap();
+        std::fs::rename(&tmp, &upper).unwrap();
+
+        let (m2, skipped) = engine.scan_local_with_skipped().unwrap();
+        assert!(skipped.is_empty(), "case rename must not loop in skipped_locked: {skipped:?}");
+        let old = m2.iter().find(|m| m.rel_path == "notes.txt").unwrap();
+        let new = m2.iter().find(|m| m.rel_path == "Notes.txt").unwrap();
+        assert!(old.deleted);
+        assert!(!new.deleted);
+        assert!(!exact_filename_exists_on_disk(dir.path(), "notes.txt"));
+        assert!(exact_filename_exists_on_disk(dir.path(), "Notes.txt"));
+    }
+}
+
+#[cfg(windows)]
+fn exact_filename_exists_on_disk(root: &Path, rel_path: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel_path.split('/') {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            return false;
+        };
+        let mut matched = false;
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy() == comp {
+                cur.push(entry.file_name());
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
 }

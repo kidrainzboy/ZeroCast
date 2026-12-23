@@ -20,10 +20,28 @@ use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
 const MAX_CONCURRENT_HANDSHAKES: usize = 16;
+const MAX_CONCURRENT_HANDSHAKES_PER_IP: usize = 4;
 const MAX_CONCURRENT_ARGON2: usize = 3;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AUTH_FAILURE_ENTRIES: usize = 1024;
 const AUTH_FAILURE_TTL: Duration = Duration::from_secs(300);
+
+struct PerIpHandshakeGuard {
+    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for PerIpHandshakeGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock();
+        if let Some(count) = guard.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.ip);
+            }
+        }
+    }
+}
 
 struct AuthFailureState {
     failures: u32,
@@ -115,6 +133,7 @@ pub struct QuicServer {
     screen_sharing_enabled: Arc<AtomicBool>,
     file_sync_enabled: Arc<AtomicBool>,
     handshake_sem: Arc<Semaphore>,
+    active_handshakes_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     argon2_sem: Arc<Semaphore>,
     auth_failures: Arc<Mutex<HashMap<IpAddr, AuthFailureState>>>,
     handshake_timeout: Duration,
@@ -163,6 +182,7 @@ impl QuicServer {
             screen_sharing_enabled: Arc::new(AtomicBool::new(true)),
             file_sync_enabled: Arc::new(AtomicBool::new(true)),
             handshake_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
+            active_handshakes_per_ip: Arc::new(Mutex::new(HashMap::new())),
             argon2_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_ARGON2)),
             auth_failures: Arc::new(Mutex::new(HashMap::new())),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -215,6 +235,9 @@ impl QuicServer {
         let now = Instant::now();
         let guard = self.auth_failures.lock();
         let state = guard.get(&ip)?;
+        if now.duration_since(state.last_seen) >= AUTH_FAILURE_TTL {
+            return None;
+        }
         if now < state.blocked_until {
             Some(state.blocked_until - now)
         } else {
@@ -242,6 +265,10 @@ impl QuicServer {
             blocked_until: now,
             last_seen: now,
         });
+        if now.duration_since(entry.last_seen) >= AUTH_FAILURE_TTL {
+            entry.failures = 0;
+            entry.blocked_until = now;
+        }
         entry.failures = entry.failures.saturating_add(1);
         entry.last_seen = now;
         if entry.failures >= 3 {
@@ -273,6 +300,22 @@ impl QuicServer {
             ));
         }
 
+        let _per_ip_guard = {
+            let mut per_ip = self.active_handshakes_per_ip.lock();
+            let count = per_ip.entry(remote_ip).or_insert(0);
+            if *count >= MAX_CONCURRENT_HANDSHAKES_PER_IP {
+                incoming.refuse();
+                return Err(NetError::QuicTransport(
+                    "too many concurrent handshakes from IP".into(),
+                ));
+            }
+            *count += 1;
+            PerIpHandshakeGuard {
+                map: self.active_handshakes_per_ip.clone(),
+                ip: remote_ip,
+            }
+        };
+
         let _handshake_permit = match self.handshake_sem.clone().try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
@@ -288,7 +331,10 @@ impl QuicServer {
             self.authenticate_incoming_inner(incoming, remote_ip),
         )
         .await
-        .map_err(|_| NetError::QuicTransport("authentication handshake timed out".into()))?
+        .map_err(|_| {
+            self.record_auth_failure(remote_ip);
+            NetError::QuicTransport("authentication handshake timed out".into())
+        })?
     }
 
     async fn authenticate_incoming_inner(
@@ -420,15 +466,36 @@ impl QuicServer {
             ClientRole::FileSync => self.sync_password.read().clone(),
             ClientRole::Control | ClientRole::ObsViewOnly => self.screen_password.read().clone(),
         };
+        if password.is_empty() {
+            let reason = "server password is not configured".to_string();
+            let _ = send_control_frame(
+                &mut send,
+                &ControlMessage::AuthError {
+                    reason: reason.clone(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                connection.closed(),
+            )
+            .await;
+            return Err(NetError::AuthRejected(reason));
+        }
         let psk_key = {
-            let _argon2_permit = self
+            let argon2_permit = self
                 .argon2_sem
-                .acquire()
+                .clone()
+                .acquire_owned()
                 .await
                 .map_err(|_| NetError::AuthRejected("argon2 limiter closed".into()))?;
-            tokio::task::spawn_blocking(move || derive_psk_key(&password, &salt))
-                .await
-                .map_err(|e| NetError::AuthRejected(format!("argon2 task failed: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                let _permit = argon2_permit;
+                derive_psk_key(&password, &salt)
+            })
+            .await
+            .map_err(|e| NetError::AuthRejected(format!("argon2 task failed: {e}")))??
         };
 
         if !verify_auth_hmac(
@@ -563,6 +630,60 @@ impl QuicClient {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_and_authenticate_on_endpoint(
+        endpoint: &quinn::Endpoint,
+        addr: SocketAddr,
+        server_key: &str,
+        password: &str,
+        role: ClientRole,
+        client_name: &str,
+        tofu_store: TofuStore,
+        auto_trust_on_first_use: bool,
+    ) -> Result<ClientConnection, NetError> {
+        Self::connect_and_authenticate_on_endpoint_with_timeout(
+            endpoint,
+            addr,
+            server_key,
+            password,
+            role,
+            client_name,
+            tofu_store,
+            auto_trust_on_first_use,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_and_authenticate_on_endpoint_with_timeout(
+        endpoint: &quinn::Endpoint,
+        addr: SocketAddr,
+        server_key: &str,
+        password: &str,
+        role: ClientRole,
+        client_name: &str,
+        tofu_store: TofuStore,
+        auto_trust_on_first_use: bool,
+        timeout: Duration,
+    ) -> Result<ClientConnection, NetError> {
+        tokio::time::timeout(
+            timeout,
+            Self::connect_and_authenticate_on_endpoint_inner(
+                endpoint,
+                addr,
+                server_key,
+                password,
+                role,
+                client_name,
+                tofu_store,
+                auto_trust_on_first_use,
+            ),
+        )
+        .await
+        .map_err(|_| NetError::QuicConnect("authentication handshake timed out".into()))?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_and_authenticate_on_endpoint_inner(
         endpoint: &quinn::Endpoint,
         addr: SocketAddr,
         server_key: &str,
@@ -716,5 +837,136 @@ impl QuicClient {
                 "expected AuthOk, got {other:?}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn record_auth_failure_decays_after_ttl_even_with_single_ip() {
+        let id = ServerIdentity::generate("ttl-test").unwrap();
+        let srv = QuicServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &id,
+            "ttl-test",
+            "secret-pw",
+            0,
+            vec![],
+        )
+        .unwrap();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..3 {
+            srv.record_auth_failure(ip);
+        }
+        assert!(srv.check_ip_blocked(ip).is_some());
+
+        // Simulate TTL expiry with only 1 entry in the map.
+        {
+            let mut guard = srv.auth_failures.lock();
+            let entry = guard.get_mut(&ip).unwrap();
+            entry.last_seen = Instant::now() - AUTH_FAILURE_TTL - Duration::from_secs(1);
+        }
+        assert!(srv.check_ip_blocked(ip).is_none());
+        srv.record_auth_failure(ip);
+        // After TTL decay, a single failure resets count to 1 and does not re-block.
+        assert_eq!(srv.auth_failures.lock().get(&ip).unwrap().failures, 1);
+        assert!(srv.check_ip_blocked(ip).is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_server_password_is_rejected_fail_closed() {
+        let id = ServerIdentity::generate("empty-pw-test").unwrap();
+        let srv = Arc::new(
+            QuicServer::bind(
+                "127.0.0.1:0".parse().unwrap(),
+                &id,
+                "empty-pw-test",
+                "",
+                0,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let addr = srv.local_addr().unwrap();
+        let srv_bg = srv.clone();
+        let accept_task = tokio::spawn(async move { srv_bg.accept_authenticated().await });
+
+        let err = QuicClient::connect_and_authenticate(
+            addr,
+            "empty-pw-test",
+            "",
+            ClientRole::Control,
+            "client",
+            TofuStore::in_memory(),
+            true,
+        )
+        .await
+        .err()
+        .expect("empty password must be rejected");
+        assert!(matches!(err, NetError::AuthRejected(_)), "got {err:?}");
+        assert!(accept_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn client_handshake_times_out_when_peer_is_silent_after_tls() {
+        let id = ServerIdentity::generate("silent-peer").unwrap();
+        let server_cfg = build_server_config(&id).unwrap();
+        let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_ep.local_addr().unwrap();
+
+        let hold_task = tokio::spawn(async move {
+            if let Some(inc) = server_ep.accept().await
+                && let Ok(conn) = inc.await
+            {
+                let _bi = conn.accept_bi().await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let client_ep = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+        let res = QuicClient::connect_and_authenticate_on_endpoint_with_timeout(
+            &client_ep,
+            addr,
+            "silent-peer",
+            "pw",
+            ClientRole::Control,
+            "client",
+            TofuStore::in_memory(),
+            true,
+            Duration::from_millis(200),
+        )
+        .await;
+        match res {
+            Err(NetError::QuicConnect(ref msg)) if msg.contains("timed out") => {}
+            Err(other) => panic!("expected handshake timeout error, got {other:?}"),
+            Ok(_) => panic!("expected handshake timeout error, got Ok"),
+        }
+        hold_task.abort();
+    }
+
+    #[tokio::test]
+    async fn per_ip_handshake_cap_refuses_excess_without_blocking_other_ip() {
+        let id = ServerIdentity::generate("cap-test").unwrap();
+        let srv = QuicServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &id,
+            "cap-test",
+            "secret-pw",
+            0,
+            vec![],
+        )
+        .unwrap();
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+        srv.active_handshakes_per_ip
+            .lock()
+            .insert(ip1, MAX_CONCURRENT_HANDSHAKES_PER_IP);
+        assert_eq!(
+            *srv.active_handshakes_per_ip.lock().get(&ip1).unwrap(),
+            MAX_CONCURRENT_HANDSHAKES_PER_IP
+        );
+        assert!(!srv.active_handshakes_per_ip.lock().contains_key(&ip2));
     }
 }

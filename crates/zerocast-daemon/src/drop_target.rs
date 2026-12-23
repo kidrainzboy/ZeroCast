@@ -29,8 +29,12 @@ pub fn resolve_remote_drop_folder(
     let monitor = monitors
         .iter()
         .find(|m| m.index == target.monitor_index)
-        .or_else(|| monitors.first())
-        .ok_or_else(|| "Không xác định được màn hình đích trên máy Server.".to_string())?;
+        .ok_or_else(|| {
+            format!(
+                "Không tìm thấy màn hình đích #{} trên máy Server.",
+                target.monitor_index
+            )
+        })?;
 
     let (screen_x, screen_y) = norm_to_screen_point(monitor, target.x_norm, target.y_norm);
 
@@ -86,10 +90,48 @@ fn hwnd_class_name(hwnd: windows::Win32::Foundation::HWND) -> String {
     }
 }
 
+fn is_running_as_local_system() -> bool {
+    zerocast_net::secrets::current_user_sid_string().is_ok_and(|sid| sid == "S-1-5-18")
+}
+
+struct HandleGuard(windows::Win32::Foundation::HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 fn resolve_desktop_dir() -> Result<PathBuf, String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
-    let pwstr = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) }
+    let mut _token_guard = None;
+    let token_handle = if is_running_as_local_system() {
+        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+        if session_id == u32::MAX {
+            return Err(
+                "Không có phiên người dùng đang hoạt động để thả tệp ra Desktop.".to_string(),
+            );
+        }
+        let mut user_token = HANDLE::default();
+        unsafe { WTSQueryUserToken(session_id, &mut user_token) }.map_err(|e| {
+            format!(
+                "Không truy vấn được token phiên người dùng để lấy Desktop khi chạy dưới Windows Service: {e}"
+            )
+        })?;
+        _token_guard = Some(HandleGuard(user_token));
+        user_token
+    } else {
+        HANDLE::default()
+    };
+
+    let pwstr = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, token_handle) }
         .map_err(|e| format!("Không lấy được đường dẫn Desktop: {e}"))?;
     let _guard = CoTaskMemGuard(pwstr.0 as *mut std::ffi::c_void);
     let path_str = unsafe { pwstr.to_string() }
@@ -158,11 +200,25 @@ fn resolve_explorer_folder(
     use windows::core::{Interface, VARIANT};
 
     let active_tab_hwnd = find_active_explorer_tab_hwnd(root_hwnd, hit_hwnd);
+    let is_system = is_running_as_local_system();
+    let err_service_explorer = || {
+        "Không thể xác định thư mục File Explorer khi chạy dưới Windows Service (SYSTEM). Hãy thả tệp ra Desktop hoặc chạy ZeroCast ở chế độ User Daemon.".to_string()
+    };
     let shell_windows: IShellWindows =
-        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }
-            .map_err(|_| ERR_NOT_EXPLORER_OR_DESKTOP.to_string())?;
-    let count = unsafe { shell_windows.Count() }
-        .map_err(|_| ERR_NOT_EXPLORER_OR_DESKTOP.to_string())?;
+        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.map_err(|_| {
+            if is_system {
+                err_service_explorer()
+            } else {
+                ERR_NOT_EXPLORER_OR_DESKTOP.to_string()
+            }
+        })?;
+    let count = unsafe { shell_windows.Count() }.map_err(|_| {
+        if is_system {
+            err_service_explorer()
+        } else {
+            ERR_NOT_EXPLORER_OR_DESKTOP.to_string()
+        }
+    })?;
 
     for idx in 0..count {
         let Ok(disp) = (unsafe { shell_windows.Item(&VARIANT::from(idx)) }) else {
@@ -224,7 +280,11 @@ fn resolve_explorer_folder(
         return Err(ERR_VIRTUAL_FOLDER.to_string());
     }
 
-    Err(ERR_VIRTUAL_FOLDER.to_string())
+    if is_system {
+        Err(err_service_explorer())
+    } else {
+        Err(ERR_VIRTUAL_FOLDER.to_string())
+    }
 }
 
 fn resolve_folder_at_point_sta(screen_x: i32, screen_y: i32) -> Result<PathBuf, String> {
@@ -255,16 +315,26 @@ fn resolve_folder_at_point_sta(screen_x: i32, screen_y: i32) -> Result<PathBuf, 
 
     match root_class.as_str() {
         "CabinetWClass" | "ExploreWClass" => resolve_explorer_folder(root_hwnd, hit_hwnd),
-        "Progman" | "WorkerW" => {
-            let is_desktop_surface = matches!(
-                hit_class.as_str(),
-                "SysListView32" | "SHELLDLL_DefView" | "Progman" | "WorkerW"
-            ) || unsafe {
+        "Progman" => {
+            let has_defview = unsafe {
                 FindWindowExW(root_hwnd, None, w!("SHELLDLL_DefView"), None)
             }
             .is_ok_and(|h| !h.0.is_null());
-
+            let is_desktop_surface = has_defview
+                || matches!(hit_class.as_str(), "SysListView32" | "SHELLDLL_DefView");
             if is_desktop_surface {
+                resolve_desktop_dir()
+            } else {
+                Err(ERR_NOT_EXPLORER_OR_DESKTOP.to_string())
+            }
+        }
+        "WorkerW" => {
+            // Only the wallpaper/desktop WorkerW hosting SHELLDLL_DefView is the Desktop surface.
+            let has_defview = unsafe {
+                FindWindowExW(root_hwnd, None, w!("SHELLDLL_DefView"), None)
+            }
+            .is_ok_and(|h| !h.0.is_null());
+            if has_defview {
                 resolve_desktop_dir()
             } else {
                 Err(ERR_NOT_EXPLORER_OR_DESKTOP.to_string())
@@ -305,5 +375,29 @@ mod tests {
         };
         assert_eq!(norm_to_screen_point(&left_monitor, 0, 0), (-1920, -120));
         assert_eq!(norm_to_screen_point(&left_monitor, 65535, 65535), (-1, 959));
+    }
+
+    #[test]
+    fn resolve_remote_drop_folder_rejects_unknown_monitor_index() {
+        let primary = MonitorInfo {
+            index: 0,
+            name: "Primary".into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            is_primary: true,
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let err = resolve_remote_drop_folder(
+            RemoteDropTarget {
+                monitor_index: 99,
+                x_norm: 32768,
+                y_norm: 32768,
+            },
+            &[primary],
+        )
+        .unwrap_err();
+        assert!(err.contains("#99"), "unexpected error: {err}");
     }
 }

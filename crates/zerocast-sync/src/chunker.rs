@@ -274,11 +274,11 @@ pub(crate) fn validate_path_component(comp: &str) -> bool {
     }) {
         return false;
     }
-    let stem = comp.split('.').next().unwrap_or(comp);
+    let stem = comp.split('.').next().unwrap_or(comp).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) {
         return false;
     }
@@ -464,7 +464,7 @@ pub fn conflict_copy_path(dest: &Path, peer_name: &str) -> PathBuf {
 /// Builds a unique conflict copy path, appending `-1`, `-2`, ... if the base timestamped name already exists.
 pub(crate) fn unique_conflict_copy_path(dest: &Path, peer_name: &str) -> PathBuf {
     let base = conflict_copy_path(dest, peer_name);
-    if !base.exists() {
+    if std::fs::symlink_metadata(&base).is_err() {
         return base;
     }
     let stem = base
@@ -478,7 +478,7 @@ pub(crate) fn unique_conflict_copy_path(dest: &Path, peer_name: &str) -> PathBuf
             _ => format!("{stem}-{n}"),
         };
         let candidate = base.with_file_name(name);
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
@@ -710,5 +710,22 @@ mod tests {
             atomic_replace_file(&tmp, &target),
             Err(SyncError::FileLocked { .. })
         ));
+    }
+
+    #[test]
+    fn validate_path_component_blocks_windows_device_aliases_and_trailing_space_stems() {
+        for bad in [
+            "CON .txt",
+            "nul  .log",
+            "CONIN$",
+            "CONOUT$",
+            "CONIN$.txt",
+            "com1 .bin",
+            "lpt9 .dat",
+        ] {
+            assert!(!validate_path_component(bad), "expected '{bad}' to be rejected");
+        }
+        assert!(validate_path_component("console.txt"));
+        assert!(validate_path_component("notes.txt"));
     }
 }

@@ -2172,6 +2172,15 @@ impl AppUiState {
                     });
                 });
 
+            if let Some(warn_msg) = self.settings.secret_load_warning.as_deref() {
+                ui.add(
+                    Alert::new()
+                        .variant(AlertVariant::Destructive)
+                        .icon(lucide::CIRCLE_ALERT)
+                        .title(s.err_prefix)
+                        .description(warn_msg),
+                );
+            }
             if let Some(err) = d
                 .last_ipc_error
                 .as_deref()
