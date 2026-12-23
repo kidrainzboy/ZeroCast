@@ -1,124 +1,142 @@
-# ZeroCast
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/zerocast-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/zerocast-wordmark-light.svg">
+    <img alt="ZeroCast" src="assets/zerocast-wordmark-dark.svg" width="320">
+  </picture>
+</p>
 
-**ZeroCast** là ứng dụng điều khiển máy tính từ xa độ trễ siêu thấp (LAN Remote Desktop), nguồn thu **OBS Studio** độc lập và đồng bộ thư mục delta — được viết **100% bằng Rust** (`x86_64-pc-windows-msvc`), **không dùng FFmpeg, không WebView2, không JavaScript**.
+<p align="center">
+  <strong>English</strong> | <a href="README.vi.md">Tiếng Việt</a>
+</p>
 
-Giao diện mặc định **Tiếng Việt** (có thể chuyển **Tiếng Anh** ngay trong ứng dụng), thiết kế hiện đại bằng `shadcn-egui` với chế độ **Tối / Sáng / Theo hệ thống**.
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <img alt="Platform: Windows 10/11 x64" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4.svg">
+  <img alt="Rust 1.95+" src="https://img.shields.io/badge/rust-1.95%2B-orange.svg">
+  <a href="https://github.com/kidrainzboy/ZeroCast/releases/latest"><img alt="Latest Release: v0.6.2" src="https://img.shields.io/badge/release-v0.6.2-10B981.svg"></a>
+</p>
 
-> *English summary:* ZeroCast is a pure-Rust, zero-FFmpeg, zero-WebView2 ultra-low-latency Windows LAN Remote Desktop, standalone OBS Studio Source plugin (`zerocast_obs.dll`), and BLAKE3 delta folder sync suite with Dynamic QoS yield. Default UI language is Vietnamese with instant English switching.
+**ZeroCast** is an ultra-low-latency Windows LAN Remote Desktop, standalone **OBS Studio** Source plugin (`zerocast-obs.dll`), and BLAKE3 delta folder sync suite — written **100% in Rust** (`x86_64-pc-windows-msvc`), with **zero FFmpeg, zero WebView2, and zero JavaScript**.
+
+Modern desktop UI built with `shadcn-egui` featuring **Dark / Light / System** themes and instant **English / Vietnamese** language switching inside the app.
 
 ---
 
-## Tính năng nổi bật
+## Key Features
 
-- **Đường ống hình ảnh GPU Zero-Copy (Windows 10/11)**:
-  - Server: `IDXGIOutputDuplication` → `ID3D11VideoProcessor` (BGRA → NV12) → `IMFDXGIDeviceManager` → **Media Foundation HW MFT** (H.264 / HEVC).
-  - Client: Giải mã phần cứng NV12 → Shader HLSL BT.709 trực tiếp trên **Direct D3D11 Flip-Model SwapChain** (`ALLOW_TEARING` + `SetMaximumFrameLatency(1)`), không đọc ngược GPU → CPU.
-  - Tự động phục hồi khi gặp `DXGI_ERROR_ACCESS_LOST`, đổi độ phân giải, vào game toàn màn hình, hoặc chập chờn mạng LAN/Wi-Fi (**Auto-Reconnect**).
+- **GPU Zero-Copy Video Pipeline (Windows 10/11)**:
+  - **Server**: `IDXGIOutputDuplication` → `ID3D11VideoProcessor` (BGRA → NV12) → `IMFDXGIDeviceManager` → **Media Foundation HW MFT** (H.264 / HEVC).
+  - **Client**: Hardware NV12 decoding → HLSL BT.709 shader directly onto a **Direct D3D11 Flip-Model SwapChain** (`ALLOW_TEARING` + `SetMaximumFrameLatency(1)`), with zero GPU → CPU readback.
+  - Automatic recovery from `DXGI_ERROR_ACCESS_LOST`, resolution changes, fullscreen game transitions, and LAN/Wi-Fi drops (**Auto-Reconnect**).
 - **1-Encode-to-N-Subscribers**:
-  - Máy Server chỉ mã hoá mỗi màn hình **1 lần**, sau đó phát song song tới nhiều máy Client và plugin OBS Studio cùng lúc.
-- **Âm thanh & Điều khiển chuẩn game 3D**:
-  - Âm thanh hệ thống **WASAPI Loopback → Opus (48kHz stereo, khung 10ms)**.
-  - Chuột tương đối (`WM_INPUT` Raw Input), chuột tuyệt đối, bàn phím scancode (`SendInput`), đồng bộ Clipboard 2 chiều.
-- **Plugin OBS Studio độc lập (`zerocast_obs.dll`)**:
-  - Hỗ trợ OBS Studio 30+/31+ 64-bit (`ZeroCast Screen`), kéo video & âm thanh trực tiếp qua LAN mà không cần mở app ZeroCast Client.
-  - Tuỳ chọn **Zero-Copy GPU Shared Texture** (`gs_texture_open_shared`) khi dùng cùng GPU adapter, tự động fallback về NV12 staging nếu khác adapter.
-- **Truyền tệp & Đồng bộ thư mục độc lập đa thiết bị (BLAKE3 Delta + Dynamic QoS)**:
-  - Hoạt động độc lập ở mục **Tệp & Đồng bộ** mà **không cần bật chế độ phát màn hình**; tự động khôi phục khi mở ứng dụng và chạy ngầm dưới khay hệ thống.
-  - Hỗ trợ đăng ký **nhiều thư mục đồng bộ (Folder ID)** và kết nối **nhiều máy đích cùng lúc** (baseline theo từng máy).
-  - Kéo thả nhiều tệp trực tiếp vào cửa sổ ZeroCast hoặc màn hình điều khiển từ xa; hỗ trợ **tuỳ chỉnh thư mục nhận tệp trên Server** (áp dụng ngay).
-  - Đồng bộ thư mục liên tục (`Two-Way`, `Send-Only`, `Receive-Only`), hỗ trợ `.zerocastignore`, tạo bản sao xung đột `.sync-conflict-*` an toàn, và **Dynamic QoS Yield** tự nhường băng thông khi đang stream 60–144Hz.
-- **Dịch vụ Windows Session-0 + Desktop Agent Session-1**:
-  - Hỗ trợ chạy `zerocast-daemon` ở chế độ user hoặc cài thành **Windows Service** để điều khiển cả màn hình khoá / hộp thoại UAC.
-- **Bảo mật đầu cuối**:
-  - Tìm thiết bị tự động qua mDNS (`_zerocast._udp.local.`), bắt tay **QUIC TLS 1.3** + ghim chứng chỉ **TOFU** (`known_servers.json`), xác thực mật khẩu **Argon2id + HMAC-SHA256** với **2 mật khẩu tách biệt** cho Phát màn hình (`Control`/`ObsViewOnly`) và Đồng bộ tệp (`FileSync`) — hỗ trợ cập nhật mật khẩu live qua IPC và cô lập quyền theo từng vai trò. Mã hoá gói UDP bằng **ChaCha20-Poly1305 AEAD** (xuất từ TLS 1.3 `export_keying_material`) + tuỳ chọn **XOR FEC** chống mất gói Wi-Fi.
+  - The server encodes each monitor **once** and fans out the bitstream concurrently to multiple clients and OBS Studio instances.
+- **Audio & 3D-Game-Ready Input**:
+  - System audio via **WASAPI Loopback → Opus (48 kHz stereo, 10 ms frames)**.
+  - Relative mouse (`WM_INPUT` Raw Input), absolute mouse with multi-monitor normalized-to-virtual-desktop mapping, scancode keyboard (`SendInput`), and two-way clipboard sync.
+- **Standalone OBS Studio Plugin (`zerocast-obs.dll`)**:
+  - Supports OBS Studio 30+/31+ 64-bit (`ZeroCast Screen`), pulling video and audio directly over LAN without launching the ZeroCast Client app.
+  - Optional **Zero-Copy GPU Shared Texture** (`gs_texture_open_shared`) on matching GPU adapters, with automatic fallback to NV12 staging across different adapters.
+- **Independent File Transfer & Multi-Device Folder Sync (BLAKE3 Delta + Dynamic QoS)**:
+  - Runs standalone in **Files & Sync** without enabling screen sharing; automatically restores on launch and stays running in the system tray.
+  - Supports multiple **Folder IDs** and simultaneous connections to multiple target hosts (per-peer baselines).
+  - Multi-file drag-and-drop into the ZeroCast window or onto the remote desktop session — including **remote drop-to-folder** targeting active File Explorer tabs or the Desktop — plus a live-configurable receive directory on the server.
+  - Continuous folder sync (`Two-Way`, `Send-Only`, `Receive-Only`) with `.zerocastignore` support, safe `.sync-conflict-*` conflict copies, and **Dynamic QoS Yield** that throttles transfers during 60–144 Hz streams.
+- **Windows Session-0 Service + Session-1 Agent & Autostart**:
+  - Run `zerocast-daemon` in user mode, install it as a **Windows Service** to control the lock screen and UAC prompts, or enable **Task Scheduler** logon autostart (with optional elevation).
+- **End-to-End Security**:
+  - Automatic LAN discovery via mDNS-SD (`_zerocast._udp.local.`), **QUIC TLS 1.3** handshake + **Ed25519 TOFU** certificate pinning (`known_servers.json`).
+  - Mutual TLS 1.3 channel-bound **Argon2id + HMAC-SHA256** PSK authentication with **two separate passwords** for Screen Sharing (`Control` / `ObsViewOnly`) and File Sync (`FileSync`), supporting live IPC updates and strict per-role isolation.
+  - **DPAPI-encrypted** secret storage with restricted NTFS ACLs and secret redaction in logs.
+  - UDP media transport encrypted with **ChaCha20-Poly1305 AEAD** (derived from TLS 1.3 `export_keying_material`) + optional **XOR FEC** for Wi-Fi packet loss resilience.
 
 ---
 
-## Kiến trúc Workspace
+## Workspace Architecture
 
-| Crate | Vai trò |
+| Crate | Responsibility |
 | :--- | :--- |
-| `zerocast-protocol` | Hợp đồng gói tin wire (`postcard`), UDP AEAD header, XOR FEC, PSK Argon2id/HMAC, Named Pipe IPC |
-| `zerocast-net` | Khám phá mDNS-SD (`_zerocast._udp.local.`), QUIC TLS 1.3 + TOFU, Raw UDP AEAD, `BandwidthGovernor` (QoS) |
-| `zerocast-media` | DXGI Desktop Duplication, D3D11 BGRA↔NV12, Shared GPU Texture, MF HW MFT enc/dec, WASAPI + Opus, Fan-out 1→N |
-| `zerocast-input` | Bắt `WM_INPUT` Raw Input, inject `SendInput` scancode/chuột, đồng bộ Clipboard |
-| `zerocast-sync` | Truyền tệp nối lại + đồng bộ thư mục (`notify` + `rusqlite` + BLAKE3 delta + `.zerocastignore`) |
-| `zerocast-daemon` | Daemon nền (Server QUIC/UDP, Fan-out, Sync engine, Named Pipe IPC, Windows Service Session-0 + Session-1 Agent) |
-| `zerocast-app` | Ứng dụng GUI `zerocast.exe` (`winit` + Direct D3D11 SwapChain + `shadcn-egui` Tiếng Việt/Anh + System Tray) |
-| `zerocast-obs` | Plugin `zerocast_obs.dll` (`cdylib` C-ABI cho OBS Studio 64-bit) |
+| `zerocast-protocol` | Wire protocol (`postcard`), UDP AEAD headers, XOR FEC, Argon2id/HMAC PSK auth, Named Pipe IPC |
+| `zerocast-net` | mDNS-SD discovery (`_zerocast._udp.local.`), QUIC TLS 1.3 + TOFU, DPAPI secret store, raw UDP AEAD, `BandwidthGovernor` (QoS) |
+| `zerocast-media` | DXGI Desktop Duplication, D3D11 BGRA↔NV12, Shared GPU Texture, MF HW MFT enc/dec, WASAPI + Opus, 1→N fan-out |
+| `zerocast-input` | `WM_INPUT` Raw Input capture, `SendInput` scancode/mouse injection, multi-monitor mapping, clipboard sync |
+| `zerocast-sync` | Resumable file transfer & folder sync (`notify` + `rusqlite` + BLAKE3 delta + `.zerocastignore`) |
+| `zerocast-daemon` | Background daemon (QUIC/UDP server, fan-out, sync engine, drop-target resolver, Named Pipe IPC, Windows Service Session-0 + Session-1 worker) |
+| `zerocast-app` | Desktop GUI `zerocast.exe` (`winit` + Direct D3D11 SwapChain + `shadcn-egui` EN/VI + System Tray + Task Scheduler autostart) |
+| `zerocast-obs` | OBS Studio 64-bit C-ABI `cdylib` plugin (`zerocast_obs.dll`) |
 
 ---
 
-## Cài đặt (Windows 10/11 64-bit)
+## Installation (Windows 10/11 64-bit)
 
-### Cách 1: Dùng bộ cài `.exe` hoặc bản Portable ZIP
-1. Tải hoặc build thư mục `dist/`:
-   - **Bộ cài đặt**: `ZeroCast-Setup-0.6.2-x64.exe` (tự tạo shortcut, tuỳ chọn cài sẵn plugin OBS `zerocast-obs.dll` và mở cổng Windows Firewall).
-   - **Bản Portable**: giải nén `ZeroCast-0.6.2-win64-portable.zip` và chạy `zerocast.exe`.
+### Option 1: Pre-built Installer or Portable ZIP
+Download the latest release (`v0.6.2`) from [GitHub Releases](https://github.com/kidrainzboy/ZeroCast/releases/latest):
+- **Installer**: `ZeroCast-Setup-0.6.2-x64.exe` (creates shortcuts, optionally installs `zerocast-obs.dll`, adds Windows Firewall rules, and registers optional logon autostart).
+- **Portable**: extract `ZeroCast-0.6.2-win64-portable.zip` and run `zerocast.exe`.
 
-### Cách 2: Tự biên dịch từ mã nguồn
-Yêu cầu: **Rust 1.95+ (`x86_64-pc-windows-msvc`)**, Windows 10/11 SDK, và (nếu đóng gói `.exe`) **Inno Setup 6**.
+### Option 2: Build from Source
+Requirements: **Rust 1.95+ (`x86_64-pc-windows-msvc`)**, Windows 10/11 SDK, and (optional, for `.exe` packaging) **Inno Setup 6**.
 
 ```powershell
-# Chạy toàn bộ test tích hợp
+# Run workspace tests
 cargo test --workspace
 
-# Build bản Release cho app, daemon và plugin OBS
+# Build release binaries for the app, daemon, and OBS plugin
 cargo build --release -p zerocast-app -p zerocast-daemon -p zerocast-obs
 
-# Hoặc build trọn bộ Portable ZIP + bộ cài .exe (dist/)
+# Or build both the Portable ZIP and Windows Installer into dist/
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-installer.ps1
 ```
 
 ---
 
-## Hướng dẫn sử dụng nhanh
+## Quick Start
 
-### 1. Bật máy phát (Server Mode)
-- **Qua giao diện**: Mở `zerocast.exe` → mục **Phát màn hình (Server)** → đặt **Mật khẩu phát màn hình** (mặc định `zerocast`, áp dụng live cho Remote Desktop & OBS) và chọn **Thư mục nhận tệp** → nhấn **Bật phát màn hình**.
-- **Qua dòng lệnh**:
+### 1. Start the Server (Host Mode)
+- **Via GUI**: Open `zerocast.exe` → **Screen Sharing (Server)** → set your **Screen Sharing Password** (default `zerocast`, applied live for Remote Desktop & OBS) and **Receive Folder** → click **Start Sharing**.
+- **Via CLI**:
   ```powershell
-  # Dùng riêng mật khẩu phát màn hình và mật khẩu đồng bộ tệp (nếu bỏ --sync-password, CLI dùng chung giá trị --password)
-  zerocast-daemon.exe server --password "mat-khau-man-hinh" --sync-password "mat-khau-dong-bo"
+  # Separate Screen Sharing and File Sync passwords (if --sync-password is omitted, --password is used for both)
+  zerocast-daemon.exe server --password "screen-password" --sync-password "sync-password"
   ```
-- **Chạy như Windows Service (hỗ trợ màn hình khoá & UAC)** — mở PowerShell với quyền **Administrator**:
+- **Run as a Windows Service (lock screen & UAC support)** — open PowerShell as **Administrator**:
   ```powershell
-  zerocast-daemon.exe install-service --password "mat-khau-man-hinh" --sync-password "mat-khau-dong-bo"
+  zerocast-daemon.exe install-service --password "screen-password" --sync-password "sync-password"
   sc.exe start ZeroCastService
   ```
 
-### 2. Đồng bộ thư mục & Gửi tệp nhanh (Không cần bật phát màn hình)
-- Mở `zerocast.exe` → mục **Tệp & Đồng bộ** → đặt **Mật khẩu đồng bộ (máy này)** (tách biệt hoàn toàn với mật khẩu phát màn hình, áp dụng live ngay khi rời ô nhập) → nhấn **Bật Đồng bộ** (có thể giữ **Phát màn hình** tắt).
-- Trong tab **Đồng bộ thư mục**, thêm một hoặc nhiều Folder ID và ghép nối tới 0 hoặc nhiều máy Server đích cùng **Mật khẩu đồng bộ máy đích** riêng cho từng máy.
-- Trong tab **Gửi tệp nhanh**, chọn máy Server nhận từ danh sách LAN/Đã lưu, nhập **Mật khẩu đồng bộ máy nhận**, chọn nhiều tệp hoặc kéo thả trực tiếp vào cửa sổ.
+### 2. Folder Sync & Quick File Transfer (No Screen Sharing Required)
+- Open `zerocast.exe` → **Files & Sync** → set **File Sync Password (this device)** (completely separate from the screen sharing password, applied live on blur) → click **Enable Sync** (you can leave **Screen Sharing** off).
+- Under **Folder Sync**, register one or more Folder IDs and pair them with target servers using each peer's File Sync password.
+- Under **Quick Send**, select a discovered or saved server, enter its File Sync password, and pick or drag-and-drop files onto the window.
 
-### 3. Điều khiển từ xa (Remote Desktop Client)
-- Mở `zerocast.exe` → chọn máy Server tìm thấy qua mDNS (hoặc nhập `ip:27800`) + **Mật khẩu phát màn hình** → **Kết nối ngay**.
-- **Phím tắt khi đang điều khiển**:
-  - `Ctrl + Alt + Shift`: Khoá / Mở khoá chuột tương đối (dành cho game 3D / FPS).
-  - `Ctrl + Alt + H`: Ẩn / Hiện thanh công cụ nổi (HUD) phía trên.
-  - Kéo thả tệp bất kỳ vào cửa sổ đang điều khiển để gửi nhanh sang máy Server (lưu tại thư mục nhận đã cấu hình, mặc định `%USERPROFILE%\Downloads\ZeroCast`).
+### 3. Remote Desktop Client
+- Open `zerocast.exe` → pick a server discovered via mDNS (or enter `ip:27800`) + its **Screen Sharing Password** → **Connect**.
+- **Shortcuts during a remote session**:
+  - `Ctrl + Alt + Shift`: Lock / unlock relative mouse mode (for 3D / FPS games).
+  - `Ctrl + Alt + H`: Show / hide the floating top toolbar (HUD).
+  - Drag and drop files into the remote session window to send them directly to the active File Explorer tab, Desktop, or the server's configured receive folder (default `%USERPROFILE%\Downloads\ZeroCast`).
 
-### 4. Dùng Plugin OBS Studio (`ZeroCast Screen`)
-1. Trong `zerocast.exe`, vào mục **Plugin OBS** → nhấn **Cài đặt / Cập nhật Plugin OBS** (hoặc chạy `scripts\install-obs-plugin.ps1 -Release`).
-2. Khởi động lại OBS Studio → tại khung **Sources** bấm `+` → chọn **ZeroCast Screen**.
-3. Chọn máy Server từ danh sách mDNS (hoặc nhập `ip:27800`), nhập **Mật khẩu phát màn hình** và chọn màn hình.
+### 4. OBS Studio Plugin (`ZeroCast Screen`)
+1. In `zerocast.exe`, open **OBS Plugin** → click **Install / Update OBS Plugin** (or run `scripts\install-obs-plugin.ps1 -Release`).
+2. Restart OBS Studio → in **Sources**, click `+` → choose **ZeroCast Screen**.
+3. Pick a server from the mDNS list (or enter `ip:27800`), enter the **Screen Sharing Password**, and select a monitor.
 
-### 5. Đổi ngôn ngữ & Giao diện
-- Nhấn nút **VI / EN** hoặc biểu tượng **Mặt trời / Mặt trăng** ở góc dưới thanh điều hướng bên trái, hoặc vào mục **Cài đặt** để chọn **Tiếng Việt / English** và **Tối / Sáng / Theo hệ thống**.
+### 5. Language & Theme
+- Click **VI / EN** or the **Sun / Moon** icon at the bottom of the left sidebar, or open **Settings** to switch between **English / Tiếng Việt** and **Dark / Light / System**.
 
 ---
 
-## Cổng mạng & Bảo mật
+## Network Ports & Security
 
-| Cổng / Giao thức | Mục đích | Mã hoá / Xác thực |
+| Port / Protocol | Purpose | Encryption / Auth |
 | :--- | :--- | :--- |
-| `27800 / UDP` | Kênh điều khiển QUIC, xác thực, clipboard, truyền tệp & đồng bộ | TLS 1.3 + TOFU Ed25519 + Argon2id PSK (tách riêng mật khẩu Phát màn hình & Đồng bộ) |
-| `27801 / UDP` | Video H.264/HEVC, âm thanh Opus, chuột/phím độ trễ thấp | ChaCha20-Poly1305 AEAD + XOR FEC |
-| `5353 / UDP` | Khám phá thiết bị trong mạng nội bộ | mDNS-SD (`_zerocast._udp.local.`) |
+| `27800 / UDP` | QUIC control channel, auth, clipboard, file transfer & sync | TLS 1.3 + Ed25519 TOFU + mutual Argon2id PSK (separate Screen Sharing & File Sync passwords) |
+| `27801 / UDP` | H.264/HEVC video, Opus audio, low-latency mouse/keyboard | ChaCha20-Poly1305 AEAD + optional XOR FEC |
+| `5353 / UDP` | Local network device discovery | mDNS-SD (`_zerocast._udp.local.`) |
 
 ---
 
-## Giấy phép
+## License
 
-Phát hành theo giấy phép kép **MIT OR Apache-2.0**.
+Released under the [MIT License](LICENSE).

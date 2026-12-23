@@ -40,6 +40,7 @@ try {
     Copy-Item -Force -LiteralPath $ObsDll -Destination (Join-Path $PortableDir "obs-plugin\zerocast-obs.dll")
     Copy-Item -Force -LiteralPath (Join-Path $RepoRoot "crates\zerocast-obs\data\locale\en-US.ini") -Destination (Join-Path $PortableDir "obs-plugin\data\locale\en-US.ini")
     Copy-Item -Force -LiteralPath (Join-Path $RepoRoot "README.md") -Destination $PortableDir
+    Copy-Item -Force -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination $PortableDir
     Copy-Item -Force -LiteralPath (Join-Path $RepoRoot "scripts\install-obs-plugin.ps1") -Destination (Join-Path $PortableDir "scripts")
 
     $ZipPath = Join-Path $DistDir "ZeroCast-$Version-win64-portable.zip"

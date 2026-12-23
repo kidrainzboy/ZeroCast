@@ -45,6 +45,7 @@ Source: "..\crates\zerocast-obs\data\locale\en-US.ini"; DestDir: "{app}\obs-plug
 Source: "..\target\release\zerocast_obs.dll"; DestDir: "{commonappdata}\obs-studio\plugins\zerocast-obs\bin\64bit"; DestName: "zerocast-obs.dll"; Tasks: install_obs; Flags: ignoreversion
 Source: "..\crates\zerocast-obs\data\locale\en-US.ini"; DestDir: "{commonappdata}\obs-studio\plugins\zerocast-obs\data\locale"; Tasks: install_obs; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\scripts\install-obs-plugin.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 
 [Icons]
