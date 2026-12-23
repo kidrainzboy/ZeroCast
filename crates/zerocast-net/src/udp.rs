@@ -3,7 +3,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
 };
 
@@ -26,8 +26,6 @@ pub struct UdpSessionState {
     tx_seq: AtomicU16,
     replay_window: Mutex<ReplayWindow>,
     remote_addr: RwLock<Option<SocketAddr>>,
-    rtt_us: AtomicU64,
-    loss_ppm: AtomicU32,
 }
 
 impl UdpSessionState {
@@ -44,8 +42,6 @@ impl UdpSessionState {
             tx_seq: AtomicU16::new(1),
             replay_window: Mutex::new(ReplayWindow::new()),
             remote_addr: RwLock::new(remote_addr),
-            rtt_us: AtomicU64::new(0),
-            loss_ppm: AtomicU32::new(0),
         }
     }
 
@@ -62,8 +58,6 @@ impl UdpSessionState {
             tx_seq: AtomicU16::new(1),
             replay_window: Mutex::new(ReplayWindow::new()),
             remote_addr: RwLock::new(Some(remote_addr)),
-            rtt_us: AtomicU64::new(0),
-            loss_ppm: AtomicU32::new(0),
         }
     }
 
@@ -76,22 +70,6 @@ impl UdpSessionState {
             return;
         }
         *self.remote_addr.write() = Some(addr);
-    }
-
-    pub fn rtt_us(&self) -> u64 {
-        self.rtt_us.load(Ordering::Relaxed)
-    }
-
-    pub fn set_rtt_us(&self, rtt_us: u64) {
-        self.rtt_us.store(rtt_us, Ordering::Relaxed);
-    }
-
-    pub fn loss_ppm(&self) -> u32 {
-        self.loss_ppm.load(Ordering::Relaxed)
-    }
-
-    pub fn set_loss_ppm(&self, loss_ppm: u32) {
-        self.loss_ppm.store(loss_ppm, Ordering::Relaxed);
     }
 }
 

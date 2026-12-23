@@ -30,7 +30,7 @@ pub struct DiscoveredServer {
 
 /// Advertises this Server on `_zerocast._udp.local.` via mDNS-SD.
 pub struct MdnsAdvertiser {
-    daemon: ServiceDaemon,
+    daemon: Option<ServiceDaemon>,
     fullname: String,
     instance_name: String,
     quic_port: u16,
@@ -107,7 +107,7 @@ impl MdnsAdvertiser {
             "mDNS advertiser registered"
         );
         Ok(Self {
-            daemon,
+            daemon: Some(daemon),
             fullname,
             instance_name: instance_name.to_string(),
             quic_port,
@@ -117,6 +117,9 @@ impl MdnsAdvertiser {
     }
 
     pub fn update_capabilities(&self, screen_sharing: bool, file_sync: bool) -> Result<(), NetError> {
+        let Some(daemon) = self.daemon.as_ref() else {
+            return Err(NetError::Mdns("mDNS advertiser is shut down".into()));
+        };
         let service_info = Self::build_service_info(
             &self.instance_name,
             self.quic_port,
@@ -125,7 +128,7 @@ impl MdnsAdvertiser {
             screen_sharing,
             file_sync,
         )?;
-        self.daemon
+        daemon
             .register(service_info)
             .map_err(|e| NetError::Mdns(e.to_string()))?;
         debug!(
@@ -141,13 +144,25 @@ impl MdnsAdvertiser {
         &self.fullname
     }
 
-    pub fn shutdown(self) {
-        if let Err(err) = self.daemon.unregister(&self.fullname) {
-            warn!(?err, "failed to unregister mDNS service");
+    fn shutdown_inner(&mut self) {
+        if let Some(daemon) = self.daemon.take() {
+            if let Err(err) = daemon.unregister(&self.fullname) {
+                warn!(?err, "failed to unregister mDNS service");
+            }
+            if let Err(err) = daemon.shutdown() {
+                warn!(?err, "failed to shut down mDNS advertiser daemon");
+            }
         }
-        if let Err(err) = self.daemon.shutdown() {
-            warn!(?err, "failed to shut down mDNS advertiser daemon");
-        }
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+}
+
+impl Drop for MdnsAdvertiser {
+    fn drop(&mut self) {
+        self.shutdown_inner();
     }
 }
 

@@ -149,6 +149,7 @@ enum Commands {
 struct SessionMeta {
     role: ClientRole,
     active_monitor: u32,
+    udp_peer: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -559,11 +560,15 @@ fn collect_persisted_folders(
 }
 
 async fn save_daemon_state_async(
+    save_lock: Arc<tokio::sync::Mutex<()>>,
     config_dir: PathBuf,
-    recv_dir: PathBuf,
-    mut persisted_folders: Vec<PersistedSyncFolder>,
+    recv_dir_lock: Arc<RwLock<PathBuf>>,
+    folders: Arc<RwLock<HashMap<String, Arc<RegisteredSyncFolder>>>>,
     machine_scope: bool,
 ) {
+    let _guard = save_lock.lock().await;
+    let recv_dir = recv_dir_lock.read().clone();
+    let mut persisted_folders = collect_persisted_folders(&folders.read());
     let _ = tokio::task::spawn_blocking(move || {
         for folder in &mut persisted_folders {
             for peer in &mut folder.peers {
@@ -748,6 +753,28 @@ fn main() -> Result<()> {
         Some(c) => c,
         None if cli.user_daemon => {
             let ui_cfg = load_user_daemon_ui_settings();
+            let default_secrets_path = ServerIdentity::default_config_dir()
+                .ok()
+                .map(|d| d.join("daemon_secrets.json"));
+            let (password, sync_password) = if default_secrets_path
+                .as_ref()
+                .is_some_and(|p| p.exists())
+            {
+                (None, None)
+            } else {
+                if let Some(sp) = &default_secrets_path {
+                    let _ = save_daemon_secrets(
+                        sp,
+                        &ui_cfg.server_password,
+                        &ui_cfg.sync_server_password,
+                        false,
+                    );
+                }
+                (
+                    Some(ui_cfg.server_password),
+                    Some(ui_cfg.sync_server_password),
+                )
+            };
             let quic_port = if ui_cfg.server_quic_port > 0 {
                 ui_cfg.server_quic_port
             } else {
@@ -769,9 +796,9 @@ fn main() -> Result<()> {
             Commands::Server {
                 bind: SocketAddr::from(([0, 0, 0, 0], quic_port)),
                 udp_port,
-                password: Some(ui_cfg.server_password),
-                sync_password: Some(ui_cfg.sync_server_password),
-                secrets_file: None,
+                password,
+                sync_password,
+                secrets_file: default_secrets_path,
                 name: None,
                 no_mdns: false,
                 recv_dir,
@@ -779,18 +806,6 @@ fn main() -> Result<()> {
                 file_sync: ui_cfg.sync_auto_start,
             }
         }
-        None if cli.service => Commands::Server {
-            bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
-            udp_port: DEFAULT_UDP_PORT,
-            password: None,
-            sync_password: None,
-            secrets_file: None,
-            name: None,
-            no_mdns: false,
-            recv_dir: None,
-            screen_sharing: true,
-            file_sync: true,
-        },
         None => Commands::Server {
             bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_QUIC_PORT)),
             udp_port: DEFAULT_UDP_PORT,
@@ -1467,6 +1482,7 @@ pub(crate) async fn run_server_with_cancel(
     let injector = Arc::new(Win32InputInjector::new());
     let session_meta: Arc<RwLock<HashMap<u32, SessionMeta>>> =
         Arc::new(RwLock::new(HashMap::new()));
+    let state_save_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     // Restore persisted sync folders.
     for pf in persisted.folders {
@@ -1507,6 +1523,7 @@ pub(crate) async fn run_server_with_cancel(
     let ipc_cfg_dir = config_dir.clone();
     let ipc_secrets_path = secrets_path.clone();
     let ipc_transfers = daemon_transfers.clone();
+    let ipc_save_lock = state_save_lock.clone();
 
     let ipc_handler = Arc::new(move |req: IpcRequest| {
         let server_name = ipc_server_name.clone();
@@ -1524,6 +1541,7 @@ pub(crate) async fn run_server_with_cancel(
         let cfg_dir = ipc_cfg_dir.clone();
         let secrets_path = ipc_secrets_path.clone();
         let transfers_lock = ipc_transfers.clone();
+        let save_lock = ipc_save_lock.clone();
 
         async move {
             match req {
@@ -1630,9 +1648,14 @@ pub(crate) async fn run_server_with_cancel(
                         }
                     }
                     *recv_dir_lock.write() = next.clone();
-                    let persisted_folders = collect_persisted_folders(&folders.read());
-                    save_daemon_state_async(cfg_dir, next.clone(), persisted_folders, admin_only)
-                        .await;
+                    save_daemon_state_async(
+                        save_lock,
+                        cfg_dir,
+                        recv_dir_lock,
+                        folders,
+                        admin_only,
+                    )
+                    .await;
                     IpcResponse::Ok {
                         message: format!("Receive folder set to {}", next.display()),
                     }
@@ -1685,10 +1708,14 @@ pub(crate) async fn run_server_with_cancel(
                     .await
                     {
                         Ok(()) => {
-                            let cur_recv = recv_dir_lock.read().clone();
-                            let persisted_folders = collect_persisted_folders(&folders.read());
-                            save_daemon_state_async(cfg_dir, cur_recv, persisted_folders, admin_only)
-                                .await;
+                            save_daemon_state_async(
+                                save_lock,
+                                cfg_dir,
+                                recv_dir_lock,
+                                folders,
+                                admin_only,
+                            )
+                            .await;
                             IpcResponse::Ok {
                                 message: format!("Saved sync folder '{}'", folder_id.trim()),
                             }
@@ -1715,10 +1742,14 @@ pub(crate) async fn run_server_with_cancel(
                         })
                         .await;
                     }
-                    let cur_recv = recv_dir_lock.read().clone();
-                    let persisted_folders = collect_persisted_folders(&folders.read());
-                    save_daemon_state_async(cfg_dir, cur_recv, persisted_folders, admin_only)
-                        .await;
+                    save_daemon_state_async(
+                        save_lock,
+                        cfg_dir,
+                        recv_dir_lock,
+                        folders,
+                        admin_only,
+                    )
+                    .await;
                     IpcResponse::Ok {
                         message: format!("Removed sync folder '{folder_id}'"),
                     }
@@ -1730,10 +1761,14 @@ pub(crate) async fn run_server_with_cancel(
                         if !paused {
                             f.trigger_notify.notify_one();
                         }
-                        let cur_recv = recv_dir_lock.read().clone();
-                        let persisted_folders = collect_persisted_folders(&folders.read());
-                        save_daemon_state_async(cfg_dir, cur_recv, persisted_folders, admin_only)
-                            .await;
+                        save_daemon_state_async(
+                            save_lock,
+                            cfg_dir,
+                            recv_dir_lock,
+                            folders,
+                            admin_only,
+                        )
+                        .await;
                         IpcResponse::Ok {
                             message: format!("Folder '{folder_id}' paused={paused}"),
                         }
@@ -1886,7 +1921,6 @@ pub(crate) async fn run_server_with_cancel(
     let meta_udp = session_meta.clone();
     let monitors_udp = fallback_monitors.clone();
     let udp_task = tokio::spawn(async move {
-        let mut seen_peers: HashMap<u32, SocketAddr> = HashMap::new();
         let mut udp_rx_buf = [0u8; 2048];
         let mut payload = Vec::with_capacity(2048);
         let mut tx_datagram = Vec::with_capacity(zerocast_protocol::UDP_MAX_PACKET_SIZE);
@@ -1895,8 +1929,15 @@ pub(crate) async fn run_server_with_cancel(
         loop {
             match udp_rx.recv_packet_into(&mut udp_rx_buf, &mut payload).await {
                 Ok((header, src)) => {
-                    if seen_peers.get(&header.session_token) != Some(&src) {
-                        seen_peers.insert(header.session_token, src);
+                    let already_same = meta_udp
+                        .read()
+                        .get(&header.session_token)
+                        .is_some_and(|m| m.udp_peer == Some(src));
+                    if !already_same
+                        && let Some(m) = meta_udp.write().get_mut(&header.session_token)
+                        && m.udp_peer != Some(src)
+                    {
+                        m.udp_peer = Some(src);
                         info!(
                             session_token = header.session_token,
                             %src,
@@ -2031,6 +2072,7 @@ pub(crate) async fn run_server_with_cancel(
                         SessionMeta {
                             role,
                             active_monitor: 0,
+                            udp_peer: None,
                         },
                     );
                     info!(

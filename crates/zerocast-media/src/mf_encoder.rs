@@ -582,14 +582,6 @@ impl MfVideoEncoder {
         }
     }
 
-    pub fn config(&self) -> &MfEncoderConfig {
-        &self.config
-    }
-
-    pub fn request_idr(&self) {
-        self.idr_pending.store(true, Ordering::Release);
-    }
-
     /// Encodes one GPU-resident NV12 texture with zero CPU pixel copy.
     pub fn encode_nv12(
         &mut self,

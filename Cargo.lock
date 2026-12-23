@@ -4303,7 +4303,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-app"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-daemon"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4360,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-input"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "blake3",
  "postcard",
@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-media"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "bytes",
  "opus-pure",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-net"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "directories",
  "hex",
@@ -4413,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-obs"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "parking_lot",
  "tokio",
@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-protocol"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4445,7 +4445,7 @@ dependencies = [
 
 [[package]]
 name = "zerocast-sync"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "blake3",
  "ignore",

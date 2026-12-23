@@ -8,7 +8,8 @@ use windows::Win32::{
         Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         Direct3D::D3D11_SRV_DIMENSION_TEXTURE2D,
         Direct3D11::{
-            D3D11_APPEND_ALIGNED_ELEMENT, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
+            D3D11_APPEND_ALIGNED_ELEMENT, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_FLAG,
+            D3D11_BIND_INDEX_BUFFER,
             D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
             D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BUFFER_DESC,
             D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
@@ -501,8 +502,20 @@ impl EguiD3D11Painter {
 
             let vb_bytes = self.scratch_vertices.len() * std::mem::size_of::<EguiVertex>();
             let ib_bytes = self.scratch_indices.len() * std::mem::size_of::<u32>();
-            let vb = self.ensure_dynamic_vb(device, vb_bytes)?;
-            let ib = self.ensure_dynamic_ib(device, ib_bytes)?;
+            let vb = Self::ensure_dynamic_buf(
+                &mut self.vb,
+                device,
+                vb_bytes,
+                D3D11_BIND_VERTEX_BUFFER,
+                "egui VB",
+            )?;
+            let ib = Self::ensure_dynamic_buf(
+                &mut self.ib,
+                device,
+                ib_bytes,
+                D3D11_BIND_INDEX_BUFFER,
+                "egui IB",
+            )?;
 
             let mut m_vb = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m_vb))?;
@@ -553,9 +566,15 @@ impl EguiD3D11Painter {
         }
     }
 
-    fn ensure_dynamic_vb(&mut self, device: &ID3D11Device, needed: usize) -> Result<ID3D11Buffer> {
+    fn ensure_dynamic_buf(
+        slot: &mut Option<(ID3D11Buffer, usize)>,
+        device: &ID3D11Device,
+        needed: usize,
+        bind_flag: D3D11_BIND_FLAG,
+        label: &str,
+    ) -> Result<ID3D11Buffer> {
         let alloc = needed.next_power_of_two().max(4096);
-        let recreate = match &self.vb {
+        let recreate = match slot {
             Some((_, cap)) => *cap < needed,
             None => true,
         };
@@ -564,39 +583,16 @@ impl EguiD3D11Painter {
                 let desc = D3D11_BUFFER_DESC {
                     ByteWidth: alloc as u32,
                     Usage: D3D11_USAGE_DYNAMIC,
-                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                    BindFlags: bind_flag.0 as u32,
                     CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                     ..Default::default()
                 };
                 let mut buf = None;
                 device.CreateBuffer(&desc, None, Some(&mut buf))?;
-                self.vb = Some((buf.context("egui VB")?, alloc));
+                *slot = Some((buf.with_context(|| label.to_string())?, alloc));
             }
         }
-        Ok(self.vb.as_ref().expect("vb").0.clone())
-    }
-
-    fn ensure_dynamic_ib(&mut self, device: &ID3D11Device, needed: usize) -> Result<ID3D11Buffer> {
-        let alloc = needed.next_power_of_two().max(4096);
-        let recreate = match &self.ib {
-            Some((_, cap)) => *cap < needed,
-            None => true,
-        };
-        if recreate {
-            unsafe {
-                let desc = D3D11_BUFFER_DESC {
-                    ByteWidth: alloc as u32,
-                    Usage: D3D11_USAGE_DYNAMIC,
-                    BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                    ..Default::default()
-                };
-                let mut buf = None;
-                device.CreateBuffer(&desc, None, Some(&mut buf))?;
-                self.ib = Some((buf.context("egui IB")?, alloc));
-            }
-        }
-        Ok(self.ib.as_ref().expect("ib").0.clone())
+        Ok(slot.as_ref().expect("dynamic buf").0.clone())
     }
 }
 

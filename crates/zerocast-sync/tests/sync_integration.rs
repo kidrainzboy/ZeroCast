@@ -307,7 +307,7 @@ async fn qos_governor_throttles_sync_during_active_stream() {
     std::fs::write(&src_file, &payload).unwrap();
 
     let (host, hconn, cconn) = setup_quic_pair(ClientRole::FileSync).await;
-    let gov = Arc::new(BandwidthGovernor::new(1_000_000, 250_000)); // 1 Mbps active cap
+    let gov = Arc::new(BandwidthGovernor::new(1_000_000)); // 1 Mbps active cap
 
     // Drain initial burst token allowance, then measure active-stream transfer time.
     gov.add_active_stream();

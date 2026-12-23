@@ -166,20 +166,14 @@ impl TofuStore {
         })
     }
 
-    pub fn get(&self, server_key: &str) -> Option<String> {
-        if let Some(val) = self.entries.read().get(server_key).cloned() {
-            return Some(val);
+    pub fn get(&self, server_key: &str) -> Result<Option<String>, NetError> {
+        if let Some(path) = self.backing_path.as_ref() {
+            let disk = Self::read_disk_map(path)?;
+            let found = disk.get(server_key).cloned();
+            *self.entries.write() = disk;
+            return Ok(found);
         }
-        let path = self.backing_path.as_ref()?;
-        let disk = Self::read_disk_map(path).ok()?;
-        let found = disk.get(server_key).cloned();
-        if let Some(val) = &found {
-            self.entries
-                .write()
-                .entry(server_key.to_string())
-                .or_insert_with(|| val.clone());
-        }
-        found
+        Ok(self.entries.read().get(server_key).cloned())
     }
 
     /// Atomically checks whether `server_key` is already pinned to a different fingerprint,
@@ -189,24 +183,24 @@ impl TofuStore {
         if let Some(path) = &self.backing_path {
             let lock_path = Self::lock_path(path);
             with_file_lock(&lock_path, || {
-                let disk = Self::read_disk_map(path)?;
-                for (k, v) in disk {
-                    guard.insert(k, v);
-                }
-                if let Some(expected) = guard.get(server_key) {
-                    if expected != actual_fp {
+                let mut disk = Self::read_disk_map(path)?;
+                if let Some(expected) = disk.get(server_key) {
+                    let expected_owned = expected.clone();
+                    *guard = disk;
+                    if expected_owned != actual_fp {
                         return Err(NetError::CertFingerprintMismatch {
                             server_key: server_key.to_string(),
-                            expected: expected.clone(),
+                            expected: expected_owned,
                             actual: actual_fp.to_string(),
                         });
                     }
                     return Ok(());
                 }
-                guard.insert(server_key.to_string(), actual_fp.to_string());
-                let json = serde_json::to_vec_pretty(&*guard)
+                disk.insert(server_key.to_string(), actual_fp.to_string());
+                let json = serde_json::to_vec_pretty(&disk)
                     .map_err(|e| NetError::Tls(format!("known_servers serialize failed: {e}")))?;
                 atomic_write_file(path, &json)?;
+                *guard = disk;
                 Ok(())
             })
         } else {
@@ -224,32 +218,13 @@ impl TofuStore {
             Ok(())
         }
     }
-
-    pub fn pin(&self, server_key: impl Into<String>, fingerprint_hex: String) -> Result<(), NetError> {
-        let key = server_key.into();
-        let mut guard = self.entries.write();
-        if let Some(path) = &self.backing_path {
-            let lock_path = Self::lock_path(path);
-            with_file_lock(&lock_path, || {
-                let mut disk = Self::read_disk_map(path)?;
-                disk.insert(key.clone(), fingerprint_hex.clone());
-                let json = serde_json::to_vec_pretty(&disk)
-                    .map_err(|e| NetError::Tls(format!("known_servers serialize failed: {e}")))?;
-                atomic_write_file(path, &json)?;
-                *guard = disk;
-                Ok(())
-            })
-        } else {
-            guard.insert(key, fingerprint_hex);
-            Ok(())
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum CertRejectReason {
     Mismatch { expected: String, actual: String },
     Untrusted { actual: String },
+    StoreError(String),
 }
 
 /// Custom `rustls` server certificate verifier implementing TOFU pinning by SHA-256 fingerprint.
@@ -297,7 +272,15 @@ impl ServerCertVerifier for TofuCertVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let actual_fp = hex::encode(cert_fingerprint_sha256(end_entity.as_ref()));
 
-        if let Some(expected_fp) = self.store.get(&self.server_key) {
+        let expected_opt = match self.store.get(&self.server_key) {
+            Ok(opt) => opt,
+            Err(err) => {
+                let msg = err.to_string();
+                *self.last_rejection.lock() = Some(CertRejectReason::StoreError(msg.clone()));
+                return Err(rustls::Error::General(msg));
+            }
+        };
+        if let Some(expected_fp) = expected_opt {
             if expected_fp == actual_fp {
                 return Ok(ServerCertVerified::assertion());
             }
@@ -424,21 +407,32 @@ mod tests {
 
         // Separate handle sees persisted pin and rejects mismatch without overwriting.
         let s2 = TofuStore::open(path.clone()).unwrap();
-        assert_eq!(s2.get("srv-a").as_deref(), Some("fp-a1"));
+        assert_eq!(s2.get("srv-a").unwrap().as_deref(), Some("fp-a1"));
         let mismatch = s2.check_or_pin("srv-a", "fp-evil").unwrap_err();
         assert!(matches!(mismatch, NetError::CertFingerprintMismatch { .. }));
-        assert_eq!(s2.get("srv-a").as_deref(), Some("fp-a1"));
+        assert_eq!(s2.get("srv-a").unwrap().as_deref(), Some("fp-a1"));
 
         // Sibling pin merges instead of clobbering srv-a.
         s2.check_or_pin("srv-b", "fp-b1").unwrap();
-        assert_eq!(s1.get("srv-b").as_deref(), Some("fp-b1"));
-        assert_eq!(s1.get("srv-a").as_deref(), Some("fp-a1"));
+        assert_eq!(s1.get("srv-b").unwrap().as_deref(), Some("fp-b1"));
+        assert_eq!(s1.get("srv-a").unwrap().as_deref(), Some("fp-a1"));
+
+        // Deleting a pin on disk must not be resurrected by a subsequent check_or_pin.
+        let mut on_disk: HashMap<String, String> =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        on_disk.remove("srv-a");
+        fs::write(&path, serde_json::to_vec_pretty(&on_disk).unwrap()).unwrap();
+        s1.check_or_pin("srv-c", "fp-c1").unwrap();
+        assert_eq!(s1.get("srv-a").unwrap(), None);
+        assert_eq!(s1.get("srv-b").unwrap().as_deref(), Some("fp-b1"));
+        assert_eq!(s1.get("srv-c").unwrap().as_deref(), Some("fp-c1"));
 
         // Corrupt JSON fails closed and preserves the original bytes on disk.
         let bad = b"{not-valid-json";
         fs::write(&path, bad).unwrap();
         assert!(TofuStore::open(path.clone()).is_err());
-        assert!(s1.check_or_pin("srv-c", "fp-c1").is_err());
+        assert!(s1.get("srv-b").is_err());
+        assert!(s1.check_or_pin("srv-d", "fp-d1").is_err());
         assert_eq!(fs::read(&path).unwrap(), bad);
     }
 

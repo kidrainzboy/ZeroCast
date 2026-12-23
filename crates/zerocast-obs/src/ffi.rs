@@ -242,16 +242,6 @@ pub struct ObsApi {
         range_min: *mut f32,
         range_max: *mut f32,
     ) -> bool,
-    // Optional libobs graphics symbols for Phase 5 zero-copy shared GPU textures.
-    pub obs_enter_graphics: Option<unsafe extern "C" fn()>,
-    pub obs_leave_graphics: Option<unsafe extern "C" fn()>,
-    pub gs_texture_open_shared: Option<unsafe extern "C" fn(handle: u32) -> *mut c_void>,
-    pub gs_texture_destroy: Option<unsafe extern "C" fn(tex: *mut c_void)>,
-    pub gs_effect_get_param_by_name:
-        Option<unsafe extern "C" fn(effect: *mut c_void, name: *const c_char) -> *mut c_void>,
-    pub gs_effect_set_texture: Option<unsafe extern "C" fn(param: *mut c_void, tex: *mut c_void)>,
-    pub gs_draw_sprite:
-        Option<unsafe extern "C" fn(tex: *mut c_void, flip: u32, width: u32, height: u32)>,
     pub blog: Option<unsafe extern "C" fn(log_level: c_int, format: *const c_char, ...)>,
 }
 
@@ -344,13 +334,6 @@ impl ObsApi {
                 obs_source_output_audio: resolve_sym(module, b"obs_source_output_audio\0")?,
                 os_gettime_ns: resolve_sym(module, b"os_gettime_ns\0")?,
                 video_format_get_parameters: resolve_sym(module, b"video_format_get_parameters\0")?,
-                obs_enter_graphics: resolve_sym(module, b"obs_enter_graphics\0").ok(),
-                obs_leave_graphics: resolve_sym(module, b"obs_leave_graphics\0").ok(),
-                gs_texture_open_shared: resolve_sym(module, b"gs_texture_open_shared\0").ok(),
-                gs_texture_destroy: resolve_sym(module, b"gs_texture_destroy\0").ok(),
-                gs_effect_get_param_by_name: resolve_sym(module, b"gs_effect_get_param_by_name\0").ok(),
-                gs_effect_set_texture: resolve_sym(module, b"gs_effect_set_texture\0").ok(),
-                gs_draw_sprite: resolve_sym(module, b"gs_draw_sprite\0").ok(),
                 blog: resolve_sym(module, b"blog\0").ok(),
             })
         }

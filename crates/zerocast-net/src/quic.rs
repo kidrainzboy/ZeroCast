@@ -121,6 +121,10 @@ pub async fn recv_control_frame(recv: &mut quinn::RecvStream) -> Result<ControlM
     Ok(decode_control_message(&buf)?)
 }
 
+fn sanitize_log_str(s: &str, max_chars: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max_chars).collect()
+}
+
 /// QUIC Server listener accepting TLS 1.3 + Argon2id PSK authenticated peers.
 pub struct QuicServer {
     endpoint: quinn::Endpoint,
@@ -411,7 +415,7 @@ impl QuicServer {
                     .await;
                     return Err(NetError::AuthRejected(reason));
                 }
-                (role, client_nonce, client_name)
+                (role, client_nonce, sanitize_log_str(&client_name, 64))
             }
             other => {
                 return Err(NetError::AuthRejected(format!(
@@ -447,7 +451,7 @@ impl QuicServer {
                 server_nonce,
                 salt,
                 server_name: self.server_name.clone(),
-                monitors: self.monitors.clone(),
+                monitors: Vec::new(),
             },
         )
         .await?;
@@ -720,6 +724,7 @@ impl QuicClient {
                             server_key: server_key.to_string(),
                             actual,
                         },
+                        CertRejectReason::StoreError(msg) => NetError::Tls(msg),
                     });
                 }
                 return Err(NetError::QuicConnect(err.to_string()));
@@ -802,11 +807,20 @@ impl QuicClient {
 
                 // Only pin the server certificate after verifying the server knows the PSK
                 // and bound the proof to this TLS 1.3 session.
-                if let Some(pending_fp) = verifier.take_pending_pin()
-                    && let Err(err) = tofu_store.check_or_pin(server_key, &pending_fp)
-                {
-                    connection.close(1u32.into(), b"tofu pin failed");
-                    return Err(err);
+                if let Some(pending_fp) = verifier.take_pending_pin() {
+                    let store = tofu_store.clone();
+                    let key = server_key.to_string();
+                    let pin_res =
+                        tokio::task::spawn_blocking(move || store.check_or_pin(&key, &pending_fp))
+                            .await
+                            .map_err(|e| NetError::Tls(format!("tofu pin task failed: {e}")));
+                    match pin_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) | Err(err) => {
+                            connection.close(1u32.into(), b"tofu pin failed");
+                            return Err(err);
+                        }
+                    }
                 }
 
                 let mut exporter = [0u8; 64];
@@ -968,5 +982,72 @@ mod tests {
             MAX_CONCURRENT_HANDSHAKES_PER_IP
         );
         assert!(!srv.active_handshakes_per_ip.lock().contains_key(&ip2));
+    }
+
+    #[test]
+    fn sanitize_log_str_strips_control_chars_and_truncates() {
+        let dirty = "ok\r\nFAKE\tLOG\x00".to_string() + &"x".repeat(100);
+        let clean = sanitize_log_str(&dirty, 64);
+        assert_eq!(clean.chars().count(), 64);
+        assert!(!clean.chars().any(|c| c.is_control()));
+        assert!(clean.starts_with("okFAKELOG"));
+    }
+
+    #[tokio::test]
+    async fn client_rejects_forged_server_hmac_and_does_not_pin_tofu() {
+        let id = ServerIdentity::generate("rogue-server").unwrap();
+        let server_cfg = build_server_config(&id).unwrap();
+        let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_ep.local_addr().unwrap();
+
+        let rogue_task = tokio::spawn(async move {
+            let inc = server_ep.accept().await.expect("incoming");
+            let conn = inc.await.expect("tls accept");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let _hello = recv_control_frame(&mut recv).await.expect("hello");
+            send_control_frame(
+                &mut send,
+                &ControlMessage::AuthChallenge {
+                    server_nonce: [1u8; 32],
+                    salt: [2u8; 16],
+                    server_name: "rogue-server".into(),
+                    monitors: Vec::new(),
+                },
+            )
+            .await
+            .expect("send challenge");
+            let _proof = recv_control_frame(&mut recv).await.expect("proof");
+            send_control_frame(
+                &mut send,
+                &ControlMessage::AuthOk {
+                    udp_port: 27801,
+                    session_token: 42,
+                    session_id: [3u8; 16],
+                    active_monitors: Vec::new(),
+                    codecs: Vec::new(),
+                    server_hmac: [0xAB; 32],
+                },
+            )
+            .await
+            .expect("send forged AuthOk");
+            let _ = conn.closed().await;
+        });
+
+        let tofu = TofuStore::in_memory();
+        let client_ep = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+        let res = QuicClient::connect_and_authenticate_on_endpoint(
+            &client_ep,
+            addr,
+            "rogue-server",
+            "secret-pw",
+            ClientRole::Control,
+            "client",
+            tofu.clone(),
+            true,
+        )
+        .await;
+        assert!(matches!(res, Err(NetError::AuthRejected(_))));
+        assert!(tofu.get("rogue-server").unwrap().is_none());
+        let _ = rogue_task.await;
     }
 }

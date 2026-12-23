@@ -165,7 +165,7 @@ async fn tofu_does_not_pin_on_failed_auth() {
     .await;
     assert!(matches!(bad, Err(NetError::AuthRejected(_))));
     assert!(
-        tofu.get("defer-key").is_none(),
+        tofu.get("defer-key").unwrap().is_none(),
         "server cert must not be pinned before mutual auth succeeds"
     );
 
@@ -180,7 +180,7 @@ async fn tofu_does_not_pin_on_failed_auth() {
     )
     .await
     .expect("valid auth should succeed and pin cert");
-    assert!(tofu.get("defer-key").is_some());
+    assert!(tofu.get("defer-key").unwrap().is_some());
 
     let (r1, r2) = accept_task.await.unwrap();
     assert!(r1.is_err() && r2.is_ok());
@@ -608,7 +608,7 @@ async fn mdns_advertise_and_discover() {
 
 #[tokio::test]
 async fn qos_bandwidth_governor_idle_active_and_backoff() {
-    let gov = Arc::new(BandwidthGovernor::new(1_000_000, 250_000)); // 1 Mbps active, 250 kbps floor
+    let gov = Arc::new(BandwidthGovernor::new(1_000_000)); // 1 Mbps active
     assert_eq!(gov.effective_limit_bps(), None);
 
     // Idle must be uncapped (< 50ms for 5MB).

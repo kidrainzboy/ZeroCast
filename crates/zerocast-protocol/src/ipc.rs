@@ -6,11 +6,21 @@ use crate::{MAX_CONTROL_FRAME_SIZE, ProtocolError};
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\zerocast-ipc";
 
 /// Configured remote peer for a registered sync folder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPeerConfig {
     pub addr: String,
     pub password: String,
     pub display_name: String,
+}
+
+impl std::fmt::Debug for SyncPeerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncPeerConfig")
+            .field("addr", &self.addr)
+            .field("password", &"<redacted>")
+            .field("display_name", &self.display_name)
+            .finish()
+    }
 }
 
 /// Live per-peer sync status reported by `zerocast-daemon`.
@@ -56,7 +66,7 @@ pub struct DaemonTransferSummary {
 }
 
 /// Request sent from `zerocast-app` or CLI to `zerocast-daemon` over Named Pipe IPC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     GetStatus,
     SetCapabilities {
@@ -96,6 +106,75 @@ pub enum IpcRequest {
         file_path: String,
     },
     ShutdownDaemon,
+}
+
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GetStatus => write!(f, "GetStatus"),
+            Self::SetCapabilities {
+                screen_sharing_enabled,
+                file_sync_enabled,
+            } => f
+                .debug_struct("SetCapabilities")
+                .field("screen_sharing_enabled", screen_sharing_enabled)
+                .field("file_sync_enabled", file_sync_enabled)
+                .finish(),
+            Self::SetPasswords {
+                screen_password,
+                sync_password,
+            } => f
+                .debug_struct("SetPasswords")
+                .field("screen_password", &screen_password.as_ref().map(|_| "<redacted>"))
+                .field("sync_password", &sync_password.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::SetRecvDir { recv_dir } => f
+                .debug_struct("SetRecvDir")
+                .field("recv_dir", recv_dir)
+                .finish(),
+            Self::ListSyncFolders => write!(f, "ListSyncFolders"),
+            Self::UpsertSyncFolder {
+                folder_id,
+                root_dir,
+                mode,
+                paused,
+                peers,
+            } => f
+                .debug_struct("UpsertSyncFolder")
+                .field("folder_id", folder_id)
+                .field("root_dir", root_dir)
+                .field("mode", mode)
+                .field("paused", paused)
+                .field("peers", peers)
+                .finish(),
+            Self::RemoveSyncFolder { folder_id } => f
+                .debug_struct("RemoveSyncFolder")
+                .field("folder_id", folder_id)
+                .finish(),
+            Self::SetSyncFolderPaused { folder_id, paused } => f
+                .debug_struct("SetSyncFolderPaused")
+                .field("folder_id", folder_id)
+                .field("paused", paused)
+                .finish(),
+            Self::TriggerSyncNow { folder_id } => f
+                .debug_struct("TriggerSyncNow")
+                .field("folder_id", folder_id)
+                .finish(),
+            Self::ListTransfers => write!(f, "ListTransfers"),
+            Self::ClearTransfers => write!(f, "ClearTransfers"),
+            Self::TriggerAdHocSend {
+                peer_addr,
+                password: _,
+                file_path,
+            } => f
+                .debug_struct("TriggerAdHocSend")
+                .field("peer_addr", peer_addr)
+                .field("password", &"<redacted>")
+                .field("file_path", file_path)
+                .finish(),
+            Self::ShutdownDaemon => write!(f, "ShutdownDaemon"),
+        }
+    }
 }
 
 /// Response returned by `zerocast-daemon` over Named Pipe IPC.
@@ -182,5 +261,43 @@ mod tests {
         let req = IpcRequest::ClearTransfers;
         let decoded = decode_ipc_request(&encode_ipc_request(&req).unwrap()).unwrap();
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn ipc_debug_redacts_passwords() {
+        let peer = SyncPeerConfig {
+            addr: "127.0.0.1:27800".into(),
+            password: "peer-secret-value".into(),
+            display_name: "desk".into(),
+        };
+        assert!(!format!("{peer:?}").contains("peer-secret-value"));
+        assert!(format!("{peer:?}").contains("<redacted>"));
+
+        let set_pw = IpcRequest::SetPasswords {
+            screen_password: Some("scr-secret-value".into()),
+            sync_password: Some("syn-secret-value".into()),
+        };
+        let set_dbg = format!("{set_pw:?}");
+        assert!(!set_dbg.contains("scr-secret-value"));
+        assert!(!set_dbg.contains("syn-secret-value"));
+        assert!(set_dbg.contains("<redacted>"));
+
+        let upsert = IpcRequest::UpsertSyncFolder {
+            folder_id: "docs".into(),
+            root_dir: "C:\\docs".into(),
+            mode: "two_way".into(),
+            paused: false,
+            peers: vec![peer],
+        };
+        assert!(!format!("{upsert:?}").contains("peer-secret-value"));
+
+        let adhoc = IpcRequest::TriggerAdHocSend {
+            peer_addr: "127.0.0.1:27800".into(),
+            password: "adhoc-secret-value".into(),
+            file_path: "a.bin".into(),
+        };
+        let adhoc_dbg = format!("{adhoc:?}");
+        assert!(!adhoc_dbg.contains("adhoc-secret-value"));
+        assert!(adhoc_dbg.contains("<redacted>"));
     }
 }

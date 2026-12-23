@@ -6,13 +6,13 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
-Push-Location $RepoRoot
+Push-Location -LiteralPath $RepoRoot
 try {
     $SiblingObsDll = Join-Path $RepoRoot "obs-plugin\zerocast-obs.dll"
     $SiblingLocale = Join-Path $RepoRoot "obs-plugin\data\locale\en-US.ini"
     $RepoLocale = Join-Path $RepoRoot "crates\zerocast-obs\data\locale\en-US.ini"
 
-    if (Test-Path $SiblingObsDll) {
+    if (Test-Path -LiteralPath $SiblingObsDll) {
         $DllPath = $SiblingObsDll
         $LocalePath = $SiblingLocale
     } else {
@@ -32,23 +32,23 @@ try {
         $LocalePath = $RepoLocale
     }
 
-    if (-not (Test-Path $DllPath)) {
+    if (-not (Test-Path -LiteralPath $DllPath)) {
         throw "Built plugin DLL not found at $DllPath"
     }
 
     $DestDir = Join-Path $ObsPluginsDir "zerocast-obs\bin\64bit"
     $LocaleDestDir = Join-Path $ObsPluginsDir "zerocast-obs\data\locale"
-    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
-    New-Item -ItemType Directory -Force -Path $LocaleDestDir | Out-Null
+    [System.IO.Directory]::CreateDirectory($DestDir) | Out-Null
+    [System.IO.Directory]::CreateDirectory($LocaleDestDir) | Out-Null
 
     $LegacyDll = Join-Path $DestDir "zerocast_obs.dll"
-    if (Test-Path $LegacyDll) {
-        Remove-Item -Force $LegacyDll -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $LegacyDll) {
+        Remove-Item -Force -LiteralPath $LegacyDll -ErrorAction SilentlyContinue
     }
 
-    Copy-Item -Force $DllPath (Join-Path $DestDir "zerocast-obs.dll")
-    if (Test-Path $LocalePath) {
-        Copy-Item -Force $LocalePath (Join-Path $LocaleDestDir "en-US.ini")
+    Copy-Item -Force -LiteralPath $DllPath -Destination (Join-Path $DestDir "zerocast-obs.dll")
+    if (Test-Path -LiteralPath $LocalePath) {
+        Copy-Item -Force -LiteralPath $LocalePath -Destination (Join-Path $LocaleDestDir "en-US.ini")
     }
 
     Write-Host "Installed zerocast-obs.dll + locale data to $ObsPluginsDir\zerocast-obs" -ForegroundColor Green

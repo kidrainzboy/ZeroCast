@@ -19,7 +19,7 @@ use windows::Win32::{
         WAVEFORMATEXTENSIBLE, eConsole, eRender,
     },
     System::{
-        Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree},
+        Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
         Threading::{CreateEventW, SetEvent, WaitForSingleObject},
     },
 };
@@ -111,22 +111,6 @@ impl OpusAudioDecoder {
             .decode(packet, AUDIO_FRAME_SAMPLES * 2, &mut self.scratch)
             .map_err(|e| MediaError::AudioError(format!("opus decode failed: {e}")))?;
         Ok(&self.scratch[..samples_per_ch * AUDIO_CHANNELS as usize])
-    }
-
-    /// Decodes `packet` directly into a caller-provided reusable buffer.
-    pub fn decode_frame_into(
-        &mut self,
-        packet: &[u8],
-        out: &mut Vec<f32>,
-    ) -> Result<(), MediaError> {
-        let max_samples = AUDIO_FRAME_SAMPLES * AUDIO_CHANNELS as usize * 2;
-        out.resize(max_samples, 0.0);
-        let samples_per_ch = self
-            .decoder
-            .decode(packet, AUDIO_FRAME_SAMPLES * 2, out)
-            .map_err(|e| MediaError::AudioError(format!("opus decode failed: {e}")))?;
-        out.truncate(samples_per_ch * AUDIO_CHANNELS as usize);
-        Ok(())
     }
 }
 
@@ -484,7 +468,6 @@ unsafe fn open_render_device() -> Result<(IAudioClient, IAudioRenderClient, u32)
         let buffer_frames = client.GetBufferSize()?;
         let render: IAudioRenderClient = client.GetService()?;
         client.Start()?;
-        let _ = CoTaskMemFree;
 
         Ok((client, render, buffer_frames))
     }

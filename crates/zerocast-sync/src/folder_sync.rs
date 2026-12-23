@@ -1095,23 +1095,7 @@ impl FolderSyncEngine {
                     let mut missing_set: HashSet<u32> = missing.iter().copied().collect();
                     let mut verified_chunks = vec![false; remote_chunks.len()];
 
-                    if let Some(parent) = tmp_prep.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    if let Ok(meta) = std::fs::symlink_metadata(&tmp_prep)
-                        && is_symlink_or_reparse(&meta)
-                    {
-                        return Err(SyncError::InvalidPath(format!(
-                            "refusing to write through symlink temp file: {}",
-                            tmp_prep.display()
-                        )));
-                    }
-                    let mut tmp_file = OpenOptions::new()
-                        .create(true)
-                        .truncate(true)
-                        .read(true)
-                        .write(true)
-                        .open(&tmp_prep)?;
+                    let mut tmp_file = open_checked_tmp_file(&tmp_prep)?;
 
                     let mut rbuf = local_reuse_buf;
                     if dest_exists && missing.len() < remote_chunks.len() {
@@ -1466,6 +1450,26 @@ fn collect_files_recursive(
     Ok(())
 }
 
+fn open_checked_tmp_file(tmp_prep: &Path) -> Result<std::fs::File, SyncError> {
+    if let Some(parent) = tmp_prep.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(tmp_prep)
+        && is_symlink_or_reparse(&meta)
+    {
+        return Err(SyncError::InvalidPath(format!(
+            "refusing to write through symlink temp file: {}",
+            tmp_prep.display()
+        )));
+    }
+    Ok(OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(tmp_prep)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,6 +1675,27 @@ mod tests {
         assert!(!new.deleted);
         assert!(!exact_filename_exists_on_disk(dir.path(), "notes.txt"));
         assert!(exact_filename_exists_on_disk(dir.path(), "Notes.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_checked_tmp_file_rejects_reparse_point_tmp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let tmp_path = dir.path().join("target.txt.zerocast.tmp");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &tmp_path.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+        let res = open_checked_tmp_file(&tmp_path);
+        assert!(matches!(res, Err(SyncError::InvalidPath(_))), "got {res:?}");
     }
 }
 

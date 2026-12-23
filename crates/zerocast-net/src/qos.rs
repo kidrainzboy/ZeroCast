@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -9,7 +9,6 @@ use std::{
 use tokio::sync::Mutex;
 
 const DEFAULT_ACTIVE_CEILING_BPS: u64 = 10_000_000; // 10 Mbps
-const DEFAULT_FLOOR_BPS: u64 = 1_000_000; // 1 Mbps
 const DEFAULT_BURST_BYTES: f64 = 128.0 * 1024.0;
 
 struct BucketState {
@@ -35,25 +34,21 @@ impl Drop for ActiveStreamGuard {
 /// - When a remote desktop or OBS stream is active, traffic is throttled to `active_ceiling_bps`.
 pub struct BandwidthGovernor {
     active_streams: AtomicU32,
-    active_ceiling_bps: AtomicU64,
-    effective_limit_bps: AtomicU64,
+    active_ceiling_bps: u64,
     bucket: Mutex<BucketState>,
 }
 
 impl Default for BandwidthGovernor {
     fn default() -> Self {
-        Self::new(DEFAULT_ACTIVE_CEILING_BPS, DEFAULT_FLOOR_BPS)
+        Self::new(DEFAULT_ACTIVE_CEILING_BPS)
     }
 }
 
 impl BandwidthGovernor {
-    pub fn new(active_ceiling_bps: u64, floor_bps: u64) -> Self {
-        let floor = floor_bps.max(64_000);
-        let ceiling = active_ceiling_bps.max(floor);
+    pub fn new(active_ceiling_bps: u64) -> Self {
         Self {
             active_streams: AtomicU32::new(0),
-            active_ceiling_bps: AtomicU64::new(ceiling),
-            effective_limit_bps: AtomicU64::new(ceiling),
+            active_ceiling_bps: active_ceiling_bps.max(64_000),
             bucket: Mutex::new(BucketState {
                 tokens_bytes: DEFAULT_BURST_BYTES,
                 last_refill: Instant::now(),
@@ -74,7 +69,7 @@ impl BandwidthGovernor {
 
     pub fn remove_active_stream(&self) -> u32 {
         let mut cur = self.active_streams.load(Ordering::SeqCst);
-        let now = loop {
+        loop {
             let next = cur.saturating_sub(1);
             match self.active_streams.compare_exchange_weak(
                 cur,
@@ -85,12 +80,7 @@ impl BandwidthGovernor {
                 Ok(_) => break next,
                 Err(actual) => cur = actual,
             }
-        };
-        if now == 0 {
-            let ceiling = self.active_ceiling_bps.load(Ordering::Relaxed);
-            self.effective_limit_bps.store(ceiling, Ordering::Relaxed);
         }
-        now
     }
 
     pub fn active_streams(&self) -> u32 {
@@ -102,7 +92,7 @@ impl BandwidthGovernor {
         if self.active_streams() == 0 {
             None
         } else {
-            Some(self.effective_limit_bps.load(Ordering::Relaxed))
+            Some(self.active_ceiling_bps)
         }
     }
 

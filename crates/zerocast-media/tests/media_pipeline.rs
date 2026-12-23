@@ -265,7 +265,8 @@ fn fanout_single_encode_multiple_subscribers() {
     assert_eq!(broker.subscriber_count(0), 1);
 
     // Clear initial IDR flag, then attach subscriber #2 -> must reuse encoder and re-arm IDR!
-    broker.is_idr_pending(0);
+    assert!(broker.take_idr_pending(0));
+    assert!(!broker.is_idr_pending(0));
     let sub2 = broker
         .subscribe(0, VideoCodec::H264, 60, 20_000, false)
         .unwrap();

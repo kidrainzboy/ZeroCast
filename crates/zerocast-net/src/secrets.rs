@@ -49,17 +49,32 @@ const DPAPI_ENTROPY: &[u8] = b"ZeroCast-DPAPI-v1";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonSecrets {
     pub screen_password: String,
     pub sync_password: String,
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+impl std::fmt::Debug for DaemonSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonSecrets")
+            .field("screen_password", &"<redacted>")
+            .field("sync_password", &"<redacted>")
+            .finish()
+    }
+}
+
+unsafe fn zero_bytes(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        for i in 0..len {
+            unsafe { std::ptr::write_volatile(ptr.add(i), 0) };
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+fn to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Returns `true` if the current process token is elevated (Administrator or LocalSystem).
@@ -100,7 +115,7 @@ pub fn current_user_sid_string() -> std::io::Result<String> {
             ));
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
         let ok = GetTokenInformation(
             token,
             TokenUser,
@@ -146,10 +161,6 @@ pub fn build_restricted_file_sddl(admin_only: bool) -> std::io::Result<String> {
     }
 }
 
-pub fn is_dpapi_protected(stored: &str) -> bool {
-    stored.starts_with(USER_DPAPI_PREFIX) || stored.starts_with(MACHINE_DPAPI_PREFIX)
-}
-
 fn dpapi_protect(plaintext: &str, machine_scope: bool) -> std::io::Result<String> {
     if plaintext.is_empty() {
         return Ok(String::new());
@@ -172,7 +183,7 @@ fn dpapi_protect(plaintext: &str, machine_scope: bool) -> std::io::Result<String
             0
         };
 
-    unsafe {
+    let protect_res = unsafe {
         CryptProtectData(
             &in_blob,
             PCWSTR::null(),
@@ -182,9 +193,16 @@ fn dpapi_protect(plaintext: &str, machine_scope: bool) -> std::io::Result<String
             flags,
             &mut out_blob,
         )
-        .map_err(|e| std::io::Error::other(format!("CryptProtectData failed: {e}")))?;
+    };
+    unsafe {
+        zero_bytes(data_bytes.as_mut_ptr(), data_bytes.len());
+    }
+    protect_res.map_err(|e| std::io::Error::other(format!("CryptProtectData failed: {e}")))?;
+
+    unsafe {
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let encoded = hex::encode(slice);
+        zero_bytes(out_blob.pbData, out_blob.cbData as usize);
         let _ = LocalFree(HLOCAL(out_blob.pbData.cast::<c_void>()));
         let prefix = if machine_scope {
             MACHINE_DPAPI_PREFIX
@@ -241,6 +259,7 @@ pub fn unprotect_secret(stored: &str) -> std::io::Result<String> {
         .map_err(|e| std::io::Error::other(format!("CryptUnprotectData failed: {e}")))?;
         let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
         let decoded = String::from_utf8(slice.to_vec());
+        zero_bytes(out_blob.pbData, out_blob.cbData as usize);
         let _ = LocalFree(HLOCAL(out_blob.pbData.cast::<c_void>()));
         decoded.map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
     }
@@ -344,7 +363,7 @@ pub fn atomic_write_restricted_file(
         fs::create_dir_all(parent)?;
     }
     let sddl = build_restricted_file_sddl(admin_only)?;
-    let sddl_wide = to_wide_null(&sddl);
+    let sddl_wide = to_wide_null(OsStr::new(&sddl));
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -389,7 +408,7 @@ pub fn atomic_write_restricted_file(
     let mut file = None;
     for attempt in 0..16 {
         let candidate = temp_sibling_path(path);
-        let tmp_wide = to_wide_null(&candidate.to_string_lossy());
+        let tmp_wide = to_wide_null(candidate.as_os_str());
         let handle_res = unsafe {
             CreateFileW(
                 PCWSTR(tmp_wide.as_ptr()),
@@ -572,22 +591,53 @@ mod tests {
         let u = protect_secret_user(secret).unwrap();
         assert!(u.starts_with(USER_DPAPI_PREFIX));
         assert!(!u.contains(secret));
-        assert!(is_dpapi_protected(&u));
         assert_eq!(unprotect_secret(&u).unwrap(), secret);
 
         let m = protect_secret_machine(secret).unwrap();
         assert!(m.starts_with(MACHINE_DPAPI_PREFIX));
         assert!(!m.contains(secret));
-        assert!(is_dpapi_protected(&m));
         assert_eq!(unprotect_secret(&m).unwrap(), secret);
 
         // Legacy plaintext passthrough.
-        assert!(!is_dpapi_protected("legacy-plain"));
         assert_eq!(unprotect_secret("legacy-plain").unwrap(), "legacy-plain");
 
         // Empty string stays empty.
         assert_eq!(protect_secret_user("").unwrap(), "");
         assert_eq!(protect_secret_machine("").unwrap(), "");
+    }
+
+    #[test]
+    fn daemon_secrets_debug_redacts_passwords() {
+        let secrets = DaemonSecrets {
+            screen_password: "super-secret-screen-pw".into(),
+            sync_password: "super-secret-sync-pw".into(),
+        };
+        let dbg = format!("{secrets:?}");
+        assert!(!dbg.contains("super-secret-screen-pw"));
+        assert!(!dbg.contains("super-secret-sync-pw"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn dpapi_decrypt_failure_returns_error_on_corrupt_or_tampered_ciphertext() {
+        assert!(unprotect_secret("dpapi:u1:not-hex!!").is_err());
+        assert!(unprotect_secret("dpapi:u1:deadbeef").is_err());
+
+        let valid = protect_secret_user("sensitive-value").unwrap();
+        let mut chars: Vec<char> = valid.chars().collect();
+        let last = chars.last_mut().unwrap();
+        *last = if *last == '0' { '1' } else { '0' };
+        let tampered: String = chars.into_iter().collect();
+        assert!(unprotect_secret(&tampered).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("daemon_secrets.json");
+        fs::write(
+            &path,
+            r#"{"screen_password":"dpapi:m1:deadbeef","sync_password":"ok"}"#,
+        )
+        .unwrap();
+        assert!(load_daemon_secrets(&path).is_err());
     }
 
     #[test]

@@ -192,6 +192,15 @@ impl MediaFanoutBroker {
             .any(|(&(mon, _), p)| mon == monitor_index && p.idr_flag.load(Ordering::Acquire))
     }
 
+    /// Atomically clears and returns whether an IDR was pending for `monitor_index` (testing).
+    pub fn take_idr_pending(&self, monitor_index: u32) -> bool {
+        self.pipelines
+            .lock()
+            .iter()
+            .filter(|&(&(mon, _), _)| mon == monitor_index)
+            .fold(false, |acc, (_, p)| p.idr_flag.swap(false, Ordering::AcqRel) || acc)
+    }
+
     pub fn subscriber_count(&self, monitor_index: u32) -> usize {
         self.pipelines
             .lock()

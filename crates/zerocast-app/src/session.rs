@@ -759,6 +759,109 @@ async fn query_ipc_into(
     }
 }
 
+struct PollInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for PollInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_ipc_poll(
+    in_flight: &Arc<AtomicBool>,
+    daemon_info: &Arc<RwLock<DaemonStatusInfo>>,
+    sync_folders: &Arc<RwLock<Vec<SyncFolderSummary>>>,
+    daemon_transfers: &Arc<RwLock<Vec<DaemonTransferSummary>>>,
+    proxy: &EventLoopProxy<AppWakeup>,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let flag = in_flight.clone();
+    let d_w = daemon_info.clone();
+    let fl_w = sync_folders.clone();
+    let tr_w = daemon_transfers.clone();
+    let p = proxy.clone();
+    tokio::spawn(async move {
+        let _guard = PollInFlightGuard(flag);
+        query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_daemon_async(
+    screen_password: &str,
+    sync_password: &str,
+    quic_port: u16,
+    udp_port: u16,
+    recv_dir: &str,
+    screen_sharing: bool,
+    file_sync: bool,
+    elevated: bool,
+) -> Result<Option<Child>, String> {
+    if elevated {
+        let sp = screen_password.to_string();
+        let syp = sync_password.to_string();
+        let rd = recv_dir.to_string();
+        tokio::task::spawn_blocking(move || {
+            spawn_daemon_process_elevated(
+                &sp,
+                &syp,
+                quic_port,
+                udp_port,
+                &rd,
+                screen_sharing,
+                file_sync,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("Elevation task failed: {e}")))
+        .map(|()| None)
+    } else {
+        spawn_daemon_process(
+            screen_password,
+            sync_password,
+            quic_port,
+            udp_port,
+            recv_dir,
+            screen_sharing,
+            file_sync,
+        )
+        .map(Some)
+    }
+}
+
+async fn poll_daemon_ipc_ready(attempts: usize) -> Result<(), String> {
+    let mut last_err = None;
+    for _ in 0..attempts {
+        match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus).await {
+            Ok(_) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(format_daemon_launch_poll_error(last_err))
+}
+
+async fn shutdown_daemon_and_kill_child(
+    owned_child: &mut Option<Child>,
+) -> Result<IpcResponse, zerocast_net::NetError> {
+    let child_opt = owned_child.take();
+    let shutdown_res = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon).await;
+    if let Some(mut c) = child_opt {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = c.kill();
+            let _ = c.wait();
+        })
+        .await;
+    }
+    shutdown_res
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_supervisor(
     d3d11_ctx: Arc<RwLock<Option<D3D11Context>>>,
@@ -787,7 +890,9 @@ async fn run_session_supervisor(
     let mut active_tasks: HashMap<SessionId, tokio::task::JoinHandle<()>> = HashMap::new();
     let daemon_lifecycle: Arc<tokio::sync::Mutex<Option<Child>>> =
         Arc::new(tokio::sync::Mutex::new(None));
+    let ipc_poll_in_flight = Arc::new(AtomicBool::new(false));
     let mut hub_visible = true;
+    let mut offline_ticks: u32 = 0;
     let mut ipc_tick = tokio::time::interval(Duration::from_secs(2));
     ipc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -795,13 +900,26 @@ async fn run_session_supervisor(
         tokio::select! {
             _ = ipc_tick.tick(), if hub_visible => {
                 if daemon_info.read().online {
-                    let d_w = daemon_info.clone();
-                    let fl_w = sync_folders.clone();
-                    let tr_w = daemon_transfers.clone();
-                    let p = proxy.clone();
-                    tokio::spawn(async move {
-                        query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
-                    });
+                    offline_ticks = 0;
+                    spawn_ipc_poll(
+                        &ipc_poll_in_flight,
+                        &daemon_info,
+                        &sync_folders,
+                        &daemon_transfers,
+                        &proxy,
+                    );
+                } else {
+                    offline_ticks = offline_ticks.saturating_add(1);
+                    if offline_ticks >= 3 {
+                        offline_ticks = 0;
+                        spawn_ipc_poll(
+                            &ipc_poll_in_flight,
+                            &daemon_info,
+                            &sync_folders,
+                            &daemon_transfers,
+                            &proxy,
+                        );
+                    }
                 }
             }
             maybe_cmd = cmd_rx.recv() => {
@@ -839,28 +957,28 @@ async fn run_session_supervisor(
                         let _ = proxy.send_event(AppWakeup::HubStateChanged);
                     }
                     SupervisorCmd::RefreshIpc => {
-                        let d_w = daemon_info.clone();
-                        let fl_w = sync_folders.clone();
-                        let tr_w = daemon_transfers.clone();
-                        let p = proxy.clone();
-                        tokio::spawn(async move {
-                            query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
-                        });
+                        offline_ticks = 0;
+                        spawn_ipc_poll(
+                            &ipc_poll_in_flight,
+                            &daemon_info,
+                            &sync_folders,
+                            &daemon_transfers,
+                            &proxy,
+                        );
                     }
                     SupervisorCmd::SetHubVisible(vis) => {
                         if vis != hub_visible {
                             hub_visible = vis;
                             if hub_visible {
                                 ipc_tick.reset();
-                                if daemon_info.read().online {
-                                    let d_w = daemon_info.clone();
-                                    let fl_w = sync_folders.clone();
-                                    let tr_w = daemon_transfers.clone();
-                                    let p = proxy.clone();
-                                    tokio::spawn(async move {
-                                        query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
-                                    });
-                                }
+                                offline_ticks = 0;
+                                spawn_ipc_poll(
+                                    &ipc_poll_in_flight,
+                                    &daemon_info,
+                                    &sync_folders,
+                                    &daemon_transfers,
+                                    &proxy,
+                                );
                             }
                         }
                     }
@@ -911,38 +1029,24 @@ async fn run_session_supervisor(
                                         d_w.write().last_ipc_error =
                                             Some(IPC_ACCESS_DENIED_MSG.to_string());
                                         let _ = p.send_event(AppWakeup::HubStateChanged);
-                                        drop(owned_child);
                                         return;
                                     }
                                     Err(_) => false,
                                 }
                             };
                             if !already_live {
-                                let spawn_res = if run_as_admin {
-                                    let sp = screen_password.clone();
-                                    let syp = sync_password.clone();
-                                    let rd = recv_dir.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        spawn_daemon_process_elevated(
-                                            &sp, &syp, quic_port, udp_port, &rd, false, true,
-                                        )
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| Err(format!("Elevation task failed: {e}")))
-                                    .map(|()| None)
-                                } else {
-                                    spawn_daemon_process(
-                                        &screen_password,
-                                        &sync_password,
-                                        quic_port,
-                                        udp_port,
-                                        &recv_dir,
-                                        false,
-                                        true,
-                                    )
-                                    .map(Some)
-                                };
-                                match spawn_res {
+                                match spawn_daemon_async(
+                                    &screen_password,
+                                    &sync_password,
+                                    quic_port,
+                                    udp_port,
+                                    &recv_dir,
+                                    false,
+                                    true,
+                                    run_as_admin,
+                                )
+                                .await
+                                {
                                     Ok(maybe_child) => {
                                         if let Some(child) = maybe_child {
                                             *owned_child = Some(child);
@@ -955,23 +1059,8 @@ async fn run_session_supervisor(
                                     }
                                 }
                                 let attempts = if run_as_admin { 24 } else { 12 };
-                                let mut reached = false;
-                                let mut last_err = None;
-                                for _ in 0..attempts {
-                                    match send_ipc_request(IPC_PIPE_NAME, &IpcRequest::GetStatus)
-                                        .await
-                                    {
-                                        Ok(_) => {
-                                            reached = true;
-                                            break;
-                                        }
-                                        Err(err) => last_err = Some(err),
-                                    }
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                }
-                                if !reached {
-                                    d_w.write().last_ipc_error =
-                                        Some(format_daemon_launch_poll_error(last_err));
+                                if let Err(msg) = poll_daemon_ipc_ready(attempts).await {
+                                    d_w.write().last_ipc_error = Some(msg);
                                     let _ = p.send_event(AppWakeup::HubStateChanged);
                                     drop(owned_child);
                                     query_ipc_into(&d_w, &fl_w, &tr_w, &p).await;
@@ -1039,18 +1128,8 @@ async fn run_session_supervisor(
                             let mut owned_child = lifecycle.lock().await;
                             let _ = has_live_child(&mut owned_child);
                             if !screen_sharing && !file_sync {
-                                let child_opt = owned_child.take();
                                 let shutdown_res =
-                                    send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon)
-                                        .await;
-                                if let Some(mut c) = child_opt {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = c.kill();
-                                        let _ = c.wait();
-                                    })
-                                    .await;
-                                }
+                                    shutdown_daemon_and_kill_child(&mut owned_child).await;
                                 if let Err(err) = shutdown_res
                                     && is_ipc_permission_denied(&err)
                                 {
@@ -1097,46 +1176,24 @@ async fn run_session_supervisor(
                                             d_w.write().last_ipc_error =
                                                 Some(IPC_ACCESS_DENIED_MSG.to_string());
                                             let _ = p.send_event(AppWakeup::HubStateChanged);
-                                            drop(owned_child);
                                             return;
                                         }
                                         Err(_) => false,
                                     }
                                 };
                                 if !already_live {
-                                    let spawn_res = if run_as_admin {
-                                        let sp = screen_password.clone();
-                                        let syp = sync_password.clone();
-                                        let rd = recv_dir.clone();
-                                        tokio::task::spawn_blocking(move || {
-                                            spawn_daemon_process_elevated(
-                                                &sp,
-                                                &syp,
-                                                quic_port,
-                                                udp_port,
-                                                &rd,
-                                                screen_sharing,
-                                                file_sync,
-                                            )
-                                        })
-                                        .await
-                                        .unwrap_or_else(|e| {
-                                            Err(format!("Elevation task failed: {e}"))
-                                        })
-                                        .map(|()| None)
-                                    } else {
-                                        spawn_daemon_process(
-                                            &screen_password,
-                                            &sync_password,
-                                            quic_port,
-                                            udp_port,
-                                            &recv_dir,
-                                            screen_sharing,
-                                            file_sync,
-                                        )
-                                        .map(Some)
-                                    };
-                                    match spawn_res {
+                                    match spawn_daemon_async(
+                                        &screen_password,
+                                        &sync_password,
+                                        quic_port,
+                                        udp_port,
+                                        &recv_dir,
+                                        screen_sharing,
+                                        file_sync,
+                                        run_as_admin,
+                                    )
+                                    .await
+                                    {
                                         Ok(maybe_child) => {
                                             if let Some(child) = maybe_child {
                                                 *owned_child = Some(child);
@@ -1150,26 +1207,8 @@ async fn run_session_supervisor(
                                         }
                                     }
                                     let attempts = if run_as_admin { 24 } else { 12 };
-                                    let mut reached = false;
-                                    let mut last_err = None;
-                                    for _ in 0..attempts {
-                                        match send_ipc_request(
-                                            IPC_PIPE_NAME,
-                                            &IpcRequest::GetStatus,
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => {
-                                                reached = true;
-                                                break;
-                                            }
-                                            Err(err) => last_err = Some(err),
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(250)).await;
-                                    }
-                                    if !reached {
-                                        d_w.write().last_ipc_error =
-                                            Some(format_daemon_launch_poll_error(last_err));
+                                    if let Err(msg) = poll_daemon_ipc_ready(attempts).await {
+                                        d_w.write().last_ipc_error = Some(msg);
                                         let _ = p.send_event(AppWakeup::HubStateChanged);
                                     }
                                 } else {
@@ -1228,76 +1267,28 @@ async fn run_session_supervisor(
                         let p = proxy.clone();
                         tokio::spawn(async move {
                             let mut owned_child = lifecycle.lock().await;
-                            let child_opt = owned_child.take();
-                            let _ = send_ipc_request(IPC_PIPE_NAME, &IpcRequest::ShutdownDaemon)
-                                .await;
-                            if let Some(mut c) = child_opt {
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = c.kill();
-                                    let _ = c.wait();
-                                })
-                                .await;
-                            }
+                            let _ = shutdown_daemon_and_kill_child(&mut owned_child).await;
                             tokio::time::sleep(Duration::from_millis(350)).await;
 
-                            let sp = screen_password.clone();
-                            let syp = sync_password.clone();
-                            let rd = recv_dir.clone();
-                            let launch_res = if elevated {
-                                tokio::task::spawn_blocking(move || {
-                                    spawn_daemon_process_elevated(
-                                        &sp,
-                                        &syp,
-                                        quic_port,
-                                        udp_port,
-                                        &rd,
-                                        screen_sharing,
-                                        file_sync,
-                                    )
-                                })
-                                .await
-                                .unwrap_or_else(|e| Err(format!("Elevation task failed: {e}")))
-                                .map(|()| None)
-                            } else {
-                                spawn_daemon_process(
-                                    &sp,
-                                    &syp,
-                                    quic_port,
-                                    udp_port,
-                                    &rd,
-                                    screen_sharing,
-                                    file_sync,
-                                )
-                                .map(Some)
-                            };
-
-                            match launch_res {
+                            match spawn_daemon_async(
+                                &screen_password,
+                                &sync_password,
+                                quic_port,
+                                udp_port,
+                                &recv_dir,
+                                screen_sharing,
+                                file_sync,
+                                elevated,
+                            )
+                            .await
+                            {
                                 Ok(maybe_child) => {
                                     if let Some(child) = maybe_child {
                                         *owned_child = Some(child);
                                     }
                                     d_w.write().last_ipc_error = None;
-                                    let mut reached = false;
-                                    let mut last_err = None;
-                                    for _ in 0..24 {
-                                        match send_ipc_request(
-                                            IPC_PIPE_NAME,
-                                            &IpcRequest::GetStatus,
-                                        )
-                                        .await
-                                        {
-                                            Ok(_) => {
-                                                reached = true;
-                                                break;
-                                            }
-                                            Err(err) => last_err = Some(err),
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(250)).await;
-                                    }
-                                    if !reached {
-                                        d_w.write().last_ipc_error =
-                                            Some(format_daemon_launch_poll_error(last_err));
+                                    if let Err(msg) = poll_daemon_ipc_ready(24).await {
+                                        d_w.write().last_ipc_error = Some(msg);
                                         let _ = p.send_event(AppWakeup::HubStateChanged);
                                     }
                                     drop(owned_child);
@@ -1305,7 +1296,7 @@ async fn run_session_supervisor(
                                 }
                                 Err(err) => {
                                     if elevated && (screen_sharing || file_sync)
-                                        && let Ok(fallback_child) = spawn_daemon_process(
+                                        && let Ok(Some(fallback_child)) = spawn_daemon_async(
                                             &screen_password,
                                             &sync_password,
                                             quic_port,
@@ -1313,7 +1304,9 @@ async fn run_session_supervisor(
                                             &recv_dir,
                                             screen_sharing,
                                             file_sync,
+                                            false,
                                         )
+                                        .await
                                     {
                                         *owned_child = Some(fallback_child);
                                         tokio::time::sleep(Duration::from_millis(450)).await;

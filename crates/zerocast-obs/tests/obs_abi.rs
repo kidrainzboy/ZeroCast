@@ -208,13 +208,6 @@ async fn obs_c_abi_lifecycle_and_live_stream_loopback() {
         obs_source_output_audio: mock_output_audio,
         os_gettime_ns: mock_gettime_ns,
         video_format_get_parameters: mock_video_format_get_parameters,
-        obs_enter_graphics: None,
-        obs_leave_graphics: None,
-        gs_texture_open_shared: None,
-        gs_texture_destroy: None,
-        gs_effect_get_param_by_name: None,
-        gs_effect_set_texture: None,
-        gs_draw_sprite: None,
         blog: None,
     });
 

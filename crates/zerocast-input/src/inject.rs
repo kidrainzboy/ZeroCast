@@ -468,11 +468,6 @@ fn enqueue_injector_msg(
     }
 }
 
-/// Platform-agnostic remote input injection trait.
-pub trait InputInjector: Send + Sync {
-    fn inject(&self, event: &InputEventPayload) -> Result<(), InputError>;
-}
-
 /// Win32 `SendInput` injector hosted on a dedicated OS thread so `SetThreadDesktop` never mutates Tokio workers.
 pub struct Win32InputInjector {
     queue: Arc<(Mutex<InjectorQueue>, Condvar)>,
@@ -614,12 +609,6 @@ impl Win32InputInjector {
         if res.is_ok() {
             cvar.notify_one();
         }
-    }
-}
-
-impl InputInjector for Win32InputInjector {
-    fn inject(&self, event: &InputEventPayload) -> Result<(), InputError> {
-        self.inject_for_session(0, event, None)
     }
 }
 

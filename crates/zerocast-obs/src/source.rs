@@ -1193,7 +1193,7 @@ unsafe extern "C" fn obs_get_properties(_data: *mut c_void) -> *mut ObsPropertie
             if let Some(browser) = SHARED_BROWSER.read().as_ref() {
                 for srv in browser.snapshot().into_iter().filter(|s| s.screen_sharing) {
                     if let Some(ip) = srv.addresses.first() {
-                        let addr = format!("{ip}:{}", srv.port);
+                        let addr = SocketAddr::new(*ip, srv.port).to_string();
                         let label = format!("{} ({addr})", srv.server_name);
                         if let (Ok(c_lbl), Ok(c_val)) = (CString::new(label), CString::new(addr)) {
                             (api.obs_property_list_add_string)(

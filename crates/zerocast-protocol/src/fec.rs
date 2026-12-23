@@ -355,7 +355,7 @@ pub struct VideoReassembler {
     inflight: BTreeMap<u32, InFlightFrame>,
     last_completed_frame: Option<u32>,
     last_completed_pts_us: Option<u64>,
-    recent_keyframes: [(u32, u64); 4],
+    recent_keyframes: [Option<(u32, u64)>; 4],
     recent_kf_idx: usize,
 }
 
@@ -371,7 +371,7 @@ impl VideoReassembler {
             inflight: BTreeMap::new(),
             last_completed_frame: None,
             last_completed_pts_us: None,
-            recent_keyframes: [(0, 0); 4],
+            recent_keyframes: [None; 4],
             recent_kf_idx: 0,
         }
     }
@@ -385,7 +385,7 @@ impl VideoReassembler {
         self.inflight.clear();
         self.last_completed_frame = None;
         self.last_completed_pts_us = None;
-        self.recent_keyframes = [(0, 0); 4];
+        self.recent_keyframes = [None; 4];
         self.recent_kf_idx = 0;
     }
 
@@ -452,12 +452,11 @@ impl VideoReassembler {
                 && (header.flags & VIDEO_FLAG_KEYFRAME) != 0
                 && !self
                     .recent_keyframes
-                    .contains(&(header.frame_id, header.pts_us));
+                    .contains(&Some((header.frame_id, header.pts_us)));
             let looks_like_reset = header.frame_id == 1
                 || self
                     .last_completed_pts_us
-                    .is_some_and(|p| header.pts_us > p)
-                || last.saturating_sub(header.frame_id) > 16;
+                    .is_some_and(|p| header.pts_us > p);
             if is_fresh_keyframe && looks_like_reset {
                 self.inflight.clear();
                 self.last_completed_frame = None;
@@ -484,10 +483,10 @@ impl VideoReassembler {
                 }
             }
         } else if let Some(existing) = self.inflight.get(&header.frame_id)
-            && existing.frag_total != header.frag_total
+            && (existing.frag_total != header.frag_total || existing.fec_total != header.fec_total)
         {
             return Err(ProtocolError::ReassemblyError(
-                "mismatched frag_total for in-flight frame".into(),
+                "mismatched frag_total or fec_total for in-flight frame".into(),
             ));
         }
 
@@ -531,7 +530,7 @@ impl VideoReassembler {
             self.last_completed_frame = Some(header.frame_id);
             self.last_completed_pts_us = Some(frame.pts_us);
             if frame.is_keyframe {
-                self.recent_keyframes[self.recent_kf_idx] = (frame.frame_id, frame.pts_us);
+                self.recent_keyframes[self.recent_kf_idx] = Some((frame.frame_id, frame.pts_us));
                 self.recent_kf_idx = (self.recent_kf_idx + 1) % self.recent_keyframes.len();
             }
             output.completed = Some(frame);
@@ -806,5 +805,60 @@ mod tests {
         let recovered = got.expect("early encoder reset IDR should complete");
         assert_eq!(recovered.frame_id, 1);
         assert_eq!(recovered.data, new_idr);
+    }
+
+    #[test]
+    fn reassembler_rejects_mismatched_fec_total_for_inflight_frame() {
+        let mut reassembler = VideoReassembler::new();
+        let h1 = VideoChunkHeader {
+            frame_id: 7,
+            pts_us: 7000,
+            frag_idx: 0,
+            frag_total: 2,
+            fec_total: 1,
+            flags: VIDEO_FLAG_H264,
+        };
+        let h2 = VideoChunkHeader {
+            frame_id: 7,
+            pts_us: 7000,
+            frag_idx: 1,
+            frag_total: 2,
+            fec_total: 2,
+            flags: VIDEO_FLAG_H264,
+        };
+        let payload = [0u8, 4, 1, 2, 3, 4];
+        assert!(reassembler.push_chunk(false, h1, &payload).is_ok());
+        assert!(reassembler.push_chunk(false, h2, &payload).is_err());
+    }
+
+    #[test]
+    fn reassembler_accepts_frame0_pts0_and_ignores_stale_delayed_keyframe() {
+        let mut reassembler = VideoReassembler::new();
+        // Prime with frame 20 at pts 20000.
+        let f20 = vec![0x20u8; 400];
+        for c in packetize_video_frame(20, 20_000, true, VideoCodec::H264, &f20, 0).unwrap() {
+            let _ = reassembler.push_chunk(c.is_parity, c.header, &c.payload).unwrap();
+        }
+        assert_eq!(reassembler.last_good_frame(), 20);
+
+        // Stale delayed keyframe (frame_id=0, pts_us=0; last - frame_id > 16, pts <= 20000) must be ignored.
+        let stale = packetize_video_frame(0, 0, true, VideoCodec::H264, &[0xAAu8; 200], 0).unwrap();
+        let out = reassembler
+            .push_chunk(stale[0].is_parity, stale[0].header, &stale[0].payload)
+            .unwrap();
+        assert!(out.completed.is_none());
+        assert_eq!(reassembler.last_good_frame(), 20);
+
+        // On a fresh reassembler, (frame_id=0, pts_us=0) keyframe must be accepted and not treated as seen.
+        let mut fresh = VideoReassembler::new();
+        let mut got = None;
+        for c in stale {
+            if let Some(f) = fresh.push_chunk(c.is_parity, c.header, &c.payload).unwrap().completed {
+                got = Some(f);
+            }
+        }
+        let completed = got.expect("frame 0 pts 0 keyframe should complete");
+        assert_eq!(completed.frame_id, 0);
+        assert_eq!(completed.pts_us, 0);
     }
 }

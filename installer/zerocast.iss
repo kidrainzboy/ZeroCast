@@ -1,5 +1,5 @@
 #define MyAppName "ZeroCast"
-#define MyAppVersion "0.6.1"
+#define MyAppVersion "0.6.2"
 #define MyAppPublisher "ZeroCast"
 #define MyAppExeName "zerocast.exe"
 
@@ -61,7 +61,6 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""ZeroCast QUIC/UDP"" dir=in action=allow protocol=UDP localport=27800-27801"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ZeroCast mDNS"""; Tasks: firewall_rules; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""ZeroCast mDNS"" dir=in action=allow protocol=UDP localport=5353"; Tasks: firewall_rules; Flags: runhidden waituntilterminated
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /TN ""ZeroCastServerAutoStart"" /SC ONLOGON /TR ""\""{app}\zerocast-daemon.exe\"" --user-daemon"" /RL LIMITED /F"; Tasks: autostart_daemon; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -71,3 +70,99 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM zerocast.exe"; Flags: runhid
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM zerocast-daemon.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillZeroCastDaemon"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ZeroCast QUIC/UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastFwUdp"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""ZeroCast mDNS"""; Flags: runhidden waituntilterminated; RunOnceId: "DelZeroCastFwMdns"
+
+[Code]
+function EscapeXml(const Input: String): String;
+begin
+  Result := Input;
+  StringChangeEx(Result, '&', '&amp;', True);
+  StringChangeEx(Result, '<', '&lt;', True);
+  StringChangeEx(Result, '>', '&gt;', True);
+  StringChangeEx(Result, '"', '&quot;', True);
+  StringChangeEx(Result, '''', '&apos;', True);
+end;
+
+procedure WriteUtf16LeBomFile(const Path: String; const Text: String);
+var
+  Bytes: AnsiString;
+  I, Code: Integer;
+begin
+  SetLength(Bytes, 2 + Length(Text) * 2);
+  Bytes[1] := Chr($FF);
+  Bytes[2] := Chr($FE);
+  for I := 1 to Length(Text) do
+  begin
+    Code := Ord(Text[I]);
+    Bytes[1 + I * 2] := Chr(Code and $FF);
+    Bytes[2 + I * 2] := Chr((Code shr 8) and $FF);
+  end;
+  SaveStringToFile(Path, Bytes, False);
+end;
+
+function BuildAutostartTaskXml(const DaemonExe: String): String;
+var
+  EscapedExe: String;
+begin
+  EscapedExe := EscapeXml(DaemonExe);
+  Result :=
+    '<?xml version="1.0" encoding="UTF-16"?>' + #13#10 +
+    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' + #13#10 +
+    '  <RegistrationInfo>' + #13#10 +
+    '    <Description>Start ZeroCast Server daemon automatically at Windows logon.</Description>' + #13#10 +
+    '  </RegistrationInfo>' + #13#10 +
+    '  <Triggers>' + #13#10 +
+    '    <LogonTrigger>' + #13#10 +
+    '      <Enabled>true</Enabled>' + #13#10 +
+    '    </LogonTrigger>' + #13#10 +
+    '  </Triggers>' + #13#10 +
+    '  <Principals>' + #13#10 +
+    '    <Principal id="Author">' + #13#10 +
+    '      <LogonType>InteractiveToken</LogonType>' + #13#10 +
+    '      <RunLevel>LeastPrivilege</RunLevel>' + #13#10 +
+    '    </Principal>' + #13#10 +
+    '  </Principals>' + #13#10 +
+    '  <Settings>' + #13#10 +
+    '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>' + #13#10 +
+    '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>' + #13#10 +
+    '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>' + #13#10 +
+    '    <AllowHardTerminate>true</AllowHardTerminate>' + #13#10 +
+    '    <StartWhenAvailable>true</StartWhenAvailable>' + #13#10 +
+    '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>' + #13#10 +
+    '    <AllowStartOnDemand>true</AllowStartOnDemand>' + #13#10 +
+    '    <Enabled>true</Enabled>' + #13#10 +
+    '    <Hidden>false</Hidden>' + #13#10 +
+    '    <RunOnlyIfIdle>false</RunOnlyIfIdle>' + #13#10 +
+    '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>' + #13#10 +
+    '    <Priority>7</Priority>' + #13#10 +
+    '  </Settings>' + #13#10 +
+    '  <Actions Context="Author">' + #13#10 +
+    '    <Exec>' + #13#10 +
+    '      <Command>' + EscapedExe + '</Command>' + #13#10 +
+    '      <Arguments>--user-daemon</Arguments>' + #13#10 +
+    '    </Exec>' + #13#10 +
+    '  </Actions>' + #13#10 +
+    '</Task>' + #13#10;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  XmlPath: String;
+  XmlContent: String;
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('autostart_daemon') then
+  begin
+    XmlPath := ExpandConstant('{tmp}\zerocast-autostart.xml');
+    XmlContent := BuildAutostartTaskXml(ExpandConstant('{app}\zerocast-daemon.exe'));
+    WriteUtf16LeBomFile(XmlPath, XmlContent);
+    Exec(
+      ExpandConstant('{sys}\schtasks.exe'),
+      '/Create /TN "ZeroCastServerAutoStart" /XML "' + XmlPath + '" /F',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      ResultCode
+    );
+    DeleteFile(XmlPath);
+  end;
+end;

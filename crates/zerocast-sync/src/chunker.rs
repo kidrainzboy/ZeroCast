@@ -57,7 +57,7 @@ pub fn is_sharing_or_lock_io_error(err: &std::io::Error) -> bool {
 
 #[cfg(windows)]
 fn is_replace_lock_win32_code(code: u32) -> bool {
-    matches!(code, 5 | 32 | 33 | 1175 | 1176 | 1177)
+    matches!(code, 32 | 33 | 1175 | 1176 | 1177)
 }
 
 #[cfg(windows)]
@@ -366,8 +366,10 @@ pub fn atomic_replace_file(tmp_path: &Path, dest_path: &Path) -> Result<(), Sync
             match res {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    let is_locked = win32_code_from_windows_err(&err)
-                        .is_some_and(is_replace_lock_win32_code);
+                    let is_locked = win32_code_from_windows_err(&err).is_some_and(|code| {
+                        is_replace_lock_win32_code(code)
+                            || (code == 5 && is_file_locked_for_replace(dest_path))
+                    });
                     if is_locked {
                         if let Some(&delay_ms) = BACKOFF_MS.get(attempt) {
                             attempt += 1;
@@ -626,6 +628,8 @@ mod tests {
             "LPT9.log",
             "foo.",
             "foo ",
+            "CON .txt",
+            "sub/CON .txt",
             "a\0b",
             "bad*name.txt",
         ] {
@@ -710,6 +714,30 @@ mod tests {
             atomic_replace_file(&tmp, &target),
             Err(SyncError::FileLocked { .. })
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replace_readonly_and_directory_are_not_file_locked() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let ro_target = dir.path().join("readonly.txt");
+        let ro_tmp = dir.path().join("readonly.txt.zerocast.tmp");
+        std::fs::write(&ro_target, b"old").unwrap();
+        std::fs::write(&ro_tmp, b"new").unwrap();
+        let mut perms = std::fs::metadata(&ro_target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_target, perms).unwrap();
+        assert!(!is_file_locked_for_replace(&ro_target));
+        let ro_res = atomic_replace_file(&ro_tmp, &ro_target);
+        assert!(matches!(ro_res, Err(SyncError::Io(_))), "got {ro_res:?}");
+
+        let dir_target = dir.path().join("folder_dest");
+        let dir_tmp = dir.path().join("folder_dest.zerocast.tmp");
+        std::fs::create_dir(&dir_target).unwrap();
+        std::fs::write(&dir_tmp, b"new").unwrap();
+        let dir_res = atomic_replace_file(&dir_tmp, &dir_target);
+        assert!(matches!(dir_res, Err(SyncError::Io(_))), "got {dir_res:?}");
     }
 
     #[test]

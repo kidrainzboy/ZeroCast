@@ -207,6 +207,18 @@ enum FileDialogResult {
     RecvDir(PathBuf),
 }
 
+enum UacTaskResult {
+    ObsInstall(Result<PathBuf, String>),
+    AutostartToggle {
+        target_enabled: bool,
+        res: Result<(), String>,
+    },
+    RunAsAdminToggle {
+        target_admin: bool,
+        res: Result<(), String>,
+    },
+}
+
 pub struct AppUiState {
     pub active_tab: DashboardTab,
     pub settings: UiSettings,
@@ -233,6 +245,7 @@ pub struct AppUiState {
     pub lan_ip_cached: String,
     pub settings_dirty_at: Option<Instant>,
     pending_dialog_rx: Option<std::sync::mpsc::Receiver<Option<FileDialogResult>>>,
+    pending_uac_rx: Option<std::sync::mpsc::Receiver<UacTaskResult>>,
 }
 
 impl Default for AppUiState {
@@ -273,6 +286,7 @@ impl Default for AppUiState {
             lan_ip_cached: detect_local_lan_ip(),
             settings_dirty_at: None,
             pending_dialog_rx: None,
+            pending_uac_rx: None,
         }
     }
 }
@@ -358,6 +372,95 @@ impl AppUiState {
             }
             Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending_dialog_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn spawn_uac_task(
+        &mut self,
+        bridge: &SessionBridge,
+        work: impl FnOnce() -> UacTaskResult + Send + 'static,
+    ) {
+        if self.pending_uac_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<UacTaskResult>(1);
+        let proxy = bridge.proxy_clone();
+        self.pending_uac_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("zerocast-uac-task".into())
+            .spawn(move || {
+                let res = work();
+                let _ = tx.send(res);
+                if let Some(p) = proxy {
+                    let _ = p.send_event(crate::session::AppWakeup::HubRepaint);
+                }
+            });
+    }
+
+    fn poll_uac_task(&mut self, bridge: &SessionBridge) {
+        let Some(rx) = &self.pending_uac_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(UacTaskResult::ObsInstall(res)) => {
+                self.pending_uac_rx = None;
+                match res {
+                    Ok(p) => {
+                        self.obs_installed = p.exists();
+                        self.obs_install_feedback = Some((true, p.display().to_string()));
+                    }
+                    Err(err) => {
+                        self.obs_installed = self.obs_plugin_path.exists();
+                        self.obs_install_feedback = Some((false, err));
+                    }
+                }
+            }
+            Ok(UacTaskResult::AutostartToggle {
+                target_enabled,
+                res,
+            }) => {
+                self.pending_uac_rx = None;
+                match res {
+                    Ok(()) => {
+                        self.settings.start_server_with_windows = target_enabled;
+                        self.autostart_feedback = None;
+                        self.mark_settings_dirty();
+                    }
+                    Err(err) => {
+                        self.autostart_feedback = Some(err);
+                    }
+                }
+            }
+            Ok(UacTaskResult::RunAsAdminToggle { target_admin, res }) => {
+                self.pending_uac_rx = None;
+                match res {
+                    Ok(()) => {
+                        self.settings.run_server_as_admin = target_admin;
+                        self.autostart_feedback = None;
+                        self.mark_settings_dirty();
+                        let d = bridge.daemon_info.read().clone();
+                        if d.online && !d.running_as_service {
+                            bridge.restart_daemon_with_elevation(
+                                d.screen_sharing_enabled,
+                                d.file_sync_enabled,
+                                self.settings.server_password.clone(),
+                                self.settings.sync_server_password.clone(),
+                                self.settings.server_quic_port,
+                                self.settings.server_udp_port,
+                                self.settings.server_recv_dir.clone(),
+                                target_admin,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.autostart_feedback = Some(err);
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_uac_rx = None;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
@@ -697,6 +800,7 @@ impl AppUiState {
 
     pub fn draw(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) -> UiFrameActions {
         self.poll_file_dialog(bridge);
+        self.poll_uac_task(bridge);
         let mut actions = UiFrameActions::default();
         self.draw_dashboard_shell(ui, bridge, &mut actions);
         self.draw_auth_dialog(ui.ctx(), &mut actions);
@@ -1498,7 +1602,7 @@ impl AppUiState {
                                                 self.draw_files_sync_tab(ui, bridge);
                                             }
                                             DashboardTab::ObsPlugin => {
-                                                self.draw_obs_tab(ui);
+                                                self.draw_obs_tab(ui, bridge);
                                             }
                                             DashboardTab::Settings => {
                                                 self.draw_settings_tab(ui, bridge, actions);
@@ -3305,11 +3409,12 @@ impl AppUiState {
         });
     }
 
-    fn draw_obs_tab(&mut self, ui: &mut egui::Ui) {
+    fn draw_obs_tab(&mut self, ui: &mut egui::Ui, bridge: &SessionBridge) {
         let s = tr(self.settings.language);
         let obs_path_str = self.obs_plugin_path.display().to_string();
         let installed = self.obs_installed;
         let path_copied = self.is_copied(ui.ctx(), CopyTarget::ObsPath);
+        let uac_busy = self.pending_uac_rx.is_some();
 
         let mut do_refresh_obs = false;
         let mut do_install_obs = false;
@@ -3335,7 +3440,10 @@ impl AppUiState {
                         },
                         |ui| {
                             if ui
-                                .add(Button::new(s.obs_install_btn).icon(lucide::CLAPPERBOARD))
+                                .add_enabled(
+                                    !uac_busy,
+                                    Button::new(s.obs_install_btn).icon(lucide::CLAPPERBOARD),
+                                )
                                 .clicked()
                             {
                                 do_install_obs = true;
@@ -3426,16 +3534,9 @@ impl AppUiState {
             self.obs_installed = self.obs_plugin_path.exists();
         }
         if do_install_obs {
-            match install_obs_plugin_from_app() {
-                Ok(p) => {
-                    self.obs_installed = p.exists();
-                    self.obs_install_feedback = Some((true, p.display().to_string()));
-                }
-                Err(err) => {
-                    self.obs_installed = self.obs_plugin_path.exists();
-                    self.obs_install_feedback = Some((false, err));
-                }
-            }
+            self.spawn_uac_task(bridge, || {
+                UacTaskResult::ObsInstall(install_obs_plugin_from_app())
+            });
         }
     }
 
@@ -3460,67 +3561,77 @@ impl AppUiState {
                 card_content(ui, |ui| {
                     layout::vstack(ui, CARD_GAP, |ui| {
                         FieldGroup::new().show(ui, |ui| {
+                            let uac_busy = self.pending_uac_rx.is_some();
                             let mut autostart = self.settings.start_server_with_windows;
+                            let mut toggle_autostart = None;
                             Field::new()
                                 .horizontal()
                                 .label(s.autostart_server_label)
                                 .description(s.autostart_server_desc)
                                 .show(ui, |ui| {
-                                    if ui.add(Switch::new(&mut autostart)).changed() {
-                                        match crate::autostart::apply_server_autostart(
-                                            autostart,
-                                            self.settings.run_server_as_admin,
-                                        ) {
-                                            Ok(()) => {
-                                                self.settings.start_server_with_windows = autostart;
-                                                self.autostart_feedback = None;
-                                                self.mark_settings_dirty();
-                                            }
-                                            Err(err) => {
-                                                self.autostart_feedback = Some(err);
-                                            }
-                                        }
+                                    if ui
+                                        .add_enabled(!uac_busy, Switch::new(&mut autostart))
+                                        .changed()
+                                    {
+                                        toggle_autostart = Some(autostart);
                                     }
                                 });
 
                             let mut run_admin = self.settings.run_server_as_admin;
+                            let mut toggle_run_admin = None;
                             Field::new()
                                 .horizontal()
                                 .label(s.run_as_admin_label)
                                 .description(s.run_as_admin_desc)
                                 .show(ui, |ui| {
-                                    if ui.add(Switch::new(&mut run_admin)).changed() {
-                                        let task_res = if self.settings.start_server_with_windows {
-                                            crate::autostart::apply_server_autostart(
-                                                true, run_admin,
-                                            )
-                                        } else {
-                                            Ok(())
-                                        };
-                                        match task_res {
-                                            Ok(()) => {
-                                                self.settings.run_server_as_admin = run_admin;
-                                                self.autostart_feedback = None;
-                                                self.mark_settings_dirty();
-                                                if d.online && !d.running_as_service {
-                                                    bridge.restart_daemon_with_elevation(
-                                                        d.screen_sharing_enabled,
-                                                        d.file_sync_enabled,
-                                                        self.settings.server_password.clone(),
-                                                        self.settings.sync_server_password.clone(),
-                                                        self.settings.server_quic_port,
-                                                        self.settings.server_udp_port,
-                                                        self.settings.server_recv_dir.clone(),
-                                                        run_admin,
-                                                    );
-                                                }
-                                            }
-                                            Err(err) => {
-                                                self.autostart_feedback = Some(err);
-                                            }
-                                        }
+                                    if ui
+                                        .add_enabled(!uac_busy, Switch::new(&mut run_admin))
+                                        .changed()
+                                    {
+                                        toggle_run_admin = Some(run_admin);
                                     }
                                 });
+
+                            if let Some(target_enabled) = toggle_autostart {
+                                let run_as_admin = self.settings.run_server_as_admin;
+                                self.spawn_uac_task(bridge, move || {
+                                    UacTaskResult::AutostartToggle {
+                                        target_enabled,
+                                        res: crate::autostart::apply_server_autostart(
+                                            target_enabled,
+                                            run_as_admin,
+                                        ),
+                                    }
+                                });
+                            } else if let Some(target_admin) = toggle_run_admin {
+                                if self.settings.start_server_with_windows {
+                                    self.spawn_uac_task(bridge, move || {
+                                        UacTaskResult::RunAsAdminToggle {
+                                            target_admin,
+                                            res: crate::autostart::apply_server_autostart(
+                                                true,
+                                                target_admin,
+                                            ),
+                                        }
+                                    });
+                                } else {
+                                    self.settings.run_server_as_admin = target_admin;
+                                    self.autostart_feedback = None;
+                                    self.mark_settings_dirty();
+                                    if d.online && !d.running_as_service {
+                                        bridge.restart_daemon_with_elevation(
+                                            d.screen_sharing_enabled,
+                                            d.file_sync_enabled,
+                                            self.settings.server_password.clone(),
+                                            self.settings.sync_server_password.clone(),
+                                            self.settings.server_quic_port,
+                                            self.settings.server_udp_port,
+                                            self.settings.server_recv_dir.clone(),
+                                            target_admin,
+                                        );
+                                    }
+                                }
+                            }
                         });
 
                         if let Some(err) = &self.autostart_feedback {
